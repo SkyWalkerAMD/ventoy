@@ -214,7 +214,7 @@ async function refreshReports() {
     $('#installer-cache-state').textContent = cache.enabled ? `中心安装依赖缓存：${(cache.bytes/1073741824).toFixed(2)} / ${(cache.max_bytes/1073741824).toFixed(1)} GiB。APT 验证原厂签名；未命中的依赖仍需要上游软件源。红帽系安装依赖优先使用 DVD。` : '中心安装依赖缓存未启用。';
     if(!reports.length){empty($('#installation-report-table'),'尚无安装报告','更新后的入口会在失败或首次硬盘启动时上传；没有报告不代表已经验收通过。');return;}
     const kinds={failure:'失败回报',observed:'疑似错误（待核对）',result:'硬盘启动报告'};
-    table($('#installation-report-table'),['时间','来源','类型 / 归类','建议','报告'],reports.map(r=>[stamp(r.time),r.source,`${kinds[r.kind]||r.kind} / ${r.category}`,r.advice,button('查看 / 下载',async()=>{
+    table($('#installation-report-table'),['时间','来源','类型 / 归类','失败阶段','建议','报告'],reports.map(r=>[stamp(r.time),r.source,`${kinds[r.kind]||r.kind} / ${r.category}`,r.metadata?.failure_stage||'—',r.advice,button('查看 / 下载',async()=>{
       const report=await (await api(`/api/installation-reports/${r.id}`)).json();
       const box=$('#job-detail');box.replaceChildren(el('h3',kinds[report.kind]||report.kind),el('p','报告编号：'+report.id),el('p',report.advice));
       for(const [key,value] of Object.entries(report.metadata||{}))box.append(el('p',`${key}: ${value}`,'hash-value'));

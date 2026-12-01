@@ -112,6 +112,30 @@ with tempfile.TemporaryDirectory() as directory:
     source = re.sub(r'(?<![\w/])/(var|run|etc|proc|usr|dev)(?=/)', lambda m: str(target)+m[0], source)
     script = base/'report.sh'; script.write_text(source)
     env = dict(os.environ, PATH=str(target/'fake-bin')+':'+os.environ['PATH'])
+    (target/'tmp').mkdir()
+    (target/'tmp/ventoy-center-menu.log').write_text(
+        'fatal EARLY-FAILURE\nPASSWORD=redaction-check\n' + 'late progress\n' * 90 + 'RECENT-FAILURE\n')
+    diag_dir = target/'usr/local/lib/ventoy-install-support'
+    diagnostic = (ASSETS/'support-diagnostic.sh').read_text()
+    diagnostic = re.sub(r'(?<![\w/])/(var|tmp|run|sys|proc|usr|dev|root)(?=/)', lambda m: str(target)+m[0], diagnostic)
+    real_diag = diag_dir/'test-diagnostic.sh'
+    real_diag.write_text(diagnostic)
+    (diag_dir/'support-url').write_text('https://test.invalid/diagnostics/v1/report\n')
+    for name, body in {'curl': 'exit 7', 'journalctl': 'echo first-boot-journal'}.items():
+        p = target/'fake-bin'/name
+        p.write_text('#!/bin/sh\n'+body+'\n')
+        p.chmod(0o755)
+    failed = run(real_diag, 'failure', 'First boot failed', 'first-boot-root-ssh', 7, env=env, ok=False)
+    assert failed.returncode == 7
+    saved = target/'var/lib/ventoy-center/installation-failure.log'
+    report = saved.read_text()
+    for entry in ('EARLY-FAILURE', 'RECENT-FAILURE', 'first-boot-journal',
+                  'failure_stage=first-boot-root-ssh', 'exit_status=7'):
+        assert entry in report
+    assert 'redaction-check' not in report and saved.stat().st_mode & 0o777 == 0o600
+    assert run(real_diag, 'observed', 'Installer warning', env=env, ok=False).returncode == 7
+    assert (target/'tmp/ventoy-install-observed.log').exists() and saved.read_text() == report
+    (diag_dir/'support-url').unlink()
     console = target/'dev/tty1'
     console.write_text('operator console content\n')
     reported = run(script, env=env)

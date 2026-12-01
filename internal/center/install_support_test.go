@@ -256,7 +256,7 @@ func TestDiagnosticCapabilityRedactionAndObservationDoesNotChangeJob(t *testing.
 	mustCode(t, request(s, "GET", "/api/overview", cap, nil), 401)
 	mustCode(t, submit(cap, "unknown", "error"), 400)
 	mustCode(t, submit(cap, "failure", strings.Repeat("x", 65537)), 400)
-	body := "Existing LVM members require manual storage preparation\nAuthorization: Bearer SECRET\n" + s.admin + "\n" + cap + "\n" + j.Request.Password + "\nPane is dead\n"
+	body := "Existing LVM members require manual storage preparation\nVC_META failure_stage=storage-guard\nVC_META exit_status=7\nAuthorization: Bearer SECRET\n" + s.admin + "\n" + cap + "\n" + j.Request.Password + "\nPane is dead\n"
 	w := submit(cap, "observed", body)
 	mustCode(t, w, 201)
 	var receipt map[string]string
@@ -272,6 +272,13 @@ func TestDiagnosticCapabilityRedactionAndObservationDoesNotChangeJob(t *testing.
 	}
 	if !strings.Contains(report.Body.String(), "Existing LVM") || receipt["category"] != "storage" {
 		t.Fatal("original reason lost")
+	}
+	var stored InstallationReport
+	if err := json.Unmarshal(report.Body.Bytes(), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Metadata["failure_stage"] != "storage-guard" || stored.Metadata["exit_status"] != "7" {
+		t.Fatal("failure stage or exit status missing from the report")
 	}
 	after, _ := json.Marshal(s.store.snapshot())
 	if string(before) != string(after) {

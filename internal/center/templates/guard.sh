@@ -1,7 +1,7 @@
 set -eu
 umask 077
 {{.FailureShell}}
-trap 'vc_result=$?; [ "$vc_result" = 0 ] || vc_install_failed' EXIT
+trap 'vc_result=$?; [ "$vc_result" = 0 ] || vc_install_failed storage-guard "$vc_result"' EXIT
 {{.VersionCheck}}
 udevadm settle
 test -d /sys/class/net

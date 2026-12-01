@@ -4,12 +4,18 @@ set -eu
 umask 077
 export LC_ALL=C
 {{.StoragePreview}}
+report_failure() {
+    echo "Ventoy Center stopped: $1" >&2
+    if [ "${console_open:-}" = yes ]; then printf '\nVentoy Center stopped: %s\nNo installation will start. Boot PXE again after correcting this condition.\n' "$1" >&9; fi
+    [ ! -f /ventoy-manual-preload/support-diagnostic.sh ] || /bin/sh /ventoy-manual-preload/support-diagnostic.sh failure "$1" "$stage" "${2:-1}" || true
+}
 fail() {
-    echo "Ventoy Center stopped: $*" >&2
-    if [ "${console_open:-}" = yes ]; then printf '\nVentoy Center stopped: %s\nNo installation will start. Boot PXE again after correcting this condition.\n' "$*" >&9; fi
-    [ ! -f /ventoy-manual-preload/support-diagnostic.sh ] || /bin/sh /ventoy-manual-preload/support-diagnostic.sh failure "$*" || true
+    trap - EXIT
+    report_failure "$@"
     exit 1
 }
+stage=debian-tools
+trap 'vc_status=$?; [ "$vc_status" -eq 0 ] || report_failure "Debian installer hook exited at $stage" "$vc_status"' EXIT
 work=$(mktemp -d /tmp/ventoy-pxe.XXXXXX)
 anna-install wget-udeb || fail 'Cannot load the Debian installer HTTPS client (wget-udeb)'
 wget --version | grep -q 'GNU Wget' || fail 'GNU Wget is unavailable in the Debian installer'
@@ -288,6 +294,7 @@ api() {
         --header='Content-Type: application/json' --header='Accept: text/x-ventoy-preseed' \
         --post-file="$work/request.json" -O "$work/response" "$base/$1"
 }
+stage=pxe-network
 base={{sh .Base}}
 {{if .PXEBase6}}probe_controller() {
     wget --ca-certificate="$work/ca.crt" --tries=1 --timeout=4 --spider "${1%/pxe/*}/healthz"
@@ -301,6 +308,7 @@ mac=$(boot_mac | tr A-F a-f)
 printf '%s\n' "$mac" | grep -Eq '^[0-9a-f]{2}(:[0-9a-f]{2}){5}$' || fail 'Invalid boot MAC'
 grep -qx "$mac" /sys/class/net/*/address || fail 'Boot MAC does not belong to this machine'
 firmware=bios; [ ! -d /sys/firmware/efi ] || firmware=uefi
+stage=pxe-storage-discovery
 inventory > "$work/before.json"
 attempt=1
 while [ "$verified_internal" -eq 0 ] && [ "$attempt" -le 3 ]; do
@@ -319,7 +327,8 @@ uptime_seconds() {
     printf '%s\n' "${seconds%%.*}"
 }
 issued_at=$(uptime_seconds)
-api discover || fail 'PXE discovery failed; check network, TLS and controller logs'
+stage=pxe-controller-discovery
+api discover || fail 'PXE discovery failed; check network, TLS and controller logs' "$?"
 sed '/^ticket=/d' "$work/response" > "$work/discovered"
 ticket=$(sed -n 's/^ticket=//p' "$work/response")
 serial=$(sed -n 's/^preset_disk=//p' "$work/response")
@@ -329,6 +338,7 @@ case "$policy" in single-internal|single-or-console) ;; *) fail 'Disk policy cha
 printf '%s\n' "$ticket" | grep -Eq '^[0-9a-f]{48}$' || fail 'Invalid authorization ticket'
 confirmation=
 storage_plan=
+stage=pxe-console-selection
 filesystem=$(sed -n 's/^filesystem=//p' "$work/response")
 filesystem=${filesystem:-ext4}
 if [ -n "$serial" ]; then
@@ -364,19 +374,23 @@ fi
 case "$serial" in ''|*[!A-Za-z0-9_.:/-]*) fail 'No authorized target disk';; esac
 [ "${#serial}" -le 120 ] || fail 'Invalid target serial'
 inventory > "$work/rechecked.json"
+stage=pxe-storage-recheck
 cmp -s "$work/before.json" "$work/rechecked.json" || fail 'Hardware or mount state changed before authorization'
 # Long console sessions may outlast the controller's 15-minute ticket.
 now=$(uptime_seconds)
 if [ "$((now - issued_at))" -ge 720 ]; then
+    stage=pxe-ticket-refresh
     cp "$work/rechecked.json" "$work/request.json"
-    api discover || fail 'PXE authorization refresh failed; check network, TLS and controller logs'
+    api discover || fail 'PXE authorization refresh failed; check network, TLS and controller logs' "$?"
     sed '/^ticket=/d' "$work/response" > "$work/rediscovered"
     cmp -s "$work/discovered" "$work/rediscovered" || fail 'PXE authorization changed while waiting at the console; boot the entry again'
     ticket=$(sed -n 's/^ticket=//p' "$work/response")
     printf '%s\n' "$ticket" | grep -Eq '^[0-9a-f]{48}$' || fail 'Invalid refreshed authorization ticket'
 fi
 printf '{"ticket":"%s","disk_serial":"%s","confirmation":"%s","filesystem":"%s"%s}\n' "$ticket" "$serial" "$confirmation" "$filesystem" "$storage_plan" > "$work/request.json"
-api install || fail 'PXE installation authorization failed; check the installer and controller logs'
+stage=pxe-controller-install
+api install || fail 'PXE installation authorization failed; check the installer and controller logs' "$?"
+stage=pxe-configuration
 inventory > "$work/rechecked.json"
 cmp -s "$work/before.json" "$work/rechecked.json" || fail 'Hardware or mount state changed while fetching configuration'
 grep -q '^d-i partman-auto/disk string /dev/ventoy-center-not-authorized$' "$work/response" || fail 'Incomplete preseed response'
@@ -385,6 +399,7 @@ grep -q '^d-i partman-auto/disk string /dev/ventoy-center-not-authorized$' "$wor
 debconf-set-selections "$work/response"
 guard=$(debconf-get partman/early_command)
 [ -n "$guard" ] || fail 'Missing installation guard'
+stage=storage-guard
 sh -c "$guard"
 if [ "${console_open:-}" = yes ]; then
     printf '\nChecks passed. Automatic installation is starting.\n' >&9

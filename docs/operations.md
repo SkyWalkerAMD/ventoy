@@ -115,3 +115,5 @@ python3 deploy/maintenance.py --releases /home/ventoy-center/releases --apply --
 “实机验收”按系统、手动/自动、Intel/AMD/VM、单盘/硬 RAID/软件 RAID1+LVM 保存操作员确认。登记实际 setup 版本，不能用新管理端版本冒充旧安装的验收版本。通过需确认首次硬盘启动、再次重启、SSH、带外登录、DHCP、内核/更新策略、分区和 setup 八项。
 
 安装报告会带 machine ID、安装 attempt ID、boot ID、版本和平台等观察信息；两次不同 boot ID 的报告便于核对重启。报告可关联，但不会自动变成实机验收通过。可导出 JSON；新版本缺少记录时显示待验收，历史通过单独标识。本轮实机验收由操作员执行。
+
+失败报告包含失败阶段、可用的退出状态、日志中的早期错误和近期输出。安装器内的失败报告保存在 `/tmp/ventoy-install-diagnostic.log`，首启失败报告保存在 `/var/lib/ventoy-center/installation-failure.log`。这两份文件在尝试上传前先保存，且仅 root 可读。监控观察到的疑似错误另存到 `/tmp/ventoy-install-observed.log`。
