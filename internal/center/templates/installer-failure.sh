@@ -4,7 +4,7 @@ vc_install_failed() (
     umask 077
     for vc_support in /usr/local/lib/ventoy-preload /ventoy-manual-preload /usr/local/lib/ventoy-install-support; do
         if [ -f "$vc_support/support-diagnostic.sh" ]; then
-            /bin/sh "$vc_support/support-diagnostic.sh" failure 'Installer command failed; inspect original logs below' || true
+            /bin/sh "$vc_support/support-diagnostic.sh" failure 'Installer command failed; inspect original logs below' "${1:-installer}" "${2:-}" || true
             break
         fi
     done

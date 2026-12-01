@@ -25,6 +25,7 @@ CONSOLE_PATH = '/dev/tty' + CONSOLE_VT
 CONSOLE_HINT = 'Ventoy Center: answer the installation prompts on tty%s (Ctrl+Alt+F%s).' % (CONSOLE_VT, CONSOLE_VT)
 # Leave three minutes of the controller's 15-minute ticket for final requests.
 TICKET_REFRESH_AFTER = 12 * 60
+failure_stage = 'pxe-initialize'
 UNSUPPORTED_STORAGE = frozenset(('isw_raid_member', 'ddf_raid_member', 'zfs_member', 'bcache'))
 
 def reserve_console():
@@ -453,15 +454,20 @@ def current_ticket(work, inv, info, issued_at):
     return refreshed['ticket']
 
 def main():
+    global failure_stage
     os.umask(0o077)
     work = tempfile.mkdtemp(prefix='ventoy-pxe-',dir='/tmp')
     write(work + '/ca.crt',SETTINGS['ca'])
     # Never fall back after sending a one-use authorization request.
+    failure_stage = 'pxe-network'
     SETTINGS['url'] = preferred_controller(SETTINGS['url'], SETTINGS.get('url6'))
     mac = boot_mac()
+    failure_stage = 'pxe-storage-discovery'
     inv = wait_for_inventory(mac)
     issued_at = uptime_seconds()
+    failure_stage = 'pxe-controller-discovery'
     info = api(work,'discover',inv)
+    failure_stage = 'pxe-console-selection'
     policy = SETTINGS['disk_policy']
     if info.get('disk_policy') != policy:
         raise RuntimeError('PXE disk policy changed. Refresh the menu and boot again.')
@@ -499,13 +505,17 @@ def main():
         # Keep installer UI and keyboard input separate. No dependency on the
         # caller having a controlling terminal (Subiquity runs as a service).
         serial, confirmation, storage_plan = choose(inv,info,console,filesystem)
+    failure_stage = 'pxe-storage-recheck'
     if inventory(mac) != inv:
         raise RuntimeError('Hardware or mount state changed before installation')
+    failure_stage = 'pxe-ticket-refresh'
     ticket = current_ticket(work, inv, info, issued_at)
     body = dict(ticket=ticket, disk_serial=serial, confirmation=confirmation, filesystem=filesystem)
     if storage_plan:
         body['storage_plan'] = storage_plan
+    failure_stage = 'pxe-controller-install'
     result = api(work, 'install', body)
+    failure_stage = 'pxe-configuration'
     installer = SETTINGS['installer']
     if result['installer'] != installer:
         raise RuntimeError('Installer type mismatch')
@@ -524,6 +534,7 @@ def main():
         raise RuntimeError('Hardware or mount state changed while obtaining installation config')
     # Guard rechecks OS, MAC, serial, storage and firmware, then atomically claims
     # the job. The real installer cannot run before this returns successfully.
+    failure_stage = 'storage-guard'
     with open('/tmp/ventoy-center-guard.log', 'w') as guardlog:
         subprocess.check_call(['/bin/bash',work + '/preinstall.sh'], stdout=guardlog, stderr=subprocess.STDOUT)
     if installer == 'ubiquity':
@@ -551,6 +562,7 @@ if __name__ == '__main__':
             pass
         for support in ('/usr/local/lib/ventoy-preload', '/ventoy-manual-preload'):
             if os.path.isfile(support + '/support-diagnostic.sh'):
-                subprocess.call(['/bin/sh', support + '/support-diagnostic.sh', 'failure', str(exc)])
+                subprocess.call(['/bin/sh', support + '/support-diagnostic.sh', 'failure', str(exc),
+                                 failure_stage, str(getattr(exc, 'returncode', 1))])
                 break
         sys.exit(1)

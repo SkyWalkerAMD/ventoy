@@ -3,7 +3,7 @@ set -eu
 umask 077
 {{.FailureShell}}
 # d-i may continue after a failed hook. Block the hook instead of returning on error.
-trap 'vc_install_failed; echo "Ventoy Center: installation blocked; inspect /var/log/ventoy-center-guard.log" >&2; while :; do sleep 60; done' EXIT
+trap 'vc_result=$?; vc_install_failed storage-guard "$vc_result"; echo "Ventoy Center: installation blocked; inspect /var/log/ventoy-center-guard.log" >&2; while :; do sleep 60; done' EXIT
 . /etc/lsb-release
 [ "$DISTRIB_ID" = Debian ] || { echo 'Debian Installer required' >&2; exit 1; }
 case "$DISTRIB_RELEASE" in {{.Target.Version}}\ *) ;; *) echo 'Debian Installer version mismatch' >&2; exit 1;; esac

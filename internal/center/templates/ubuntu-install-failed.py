@@ -12,7 +12,7 @@ import urllib.request
 def report_failure():
     support = '/usr/local/lib/ventoy-preload/support-diagnostic.sh'
     if os.path.isfile(support):
-        subprocess.call(['/bin/sh', support, 'failure', 'Subiquity installation failed'])
+        subprocess.call(['/bin/sh', support, 'failure', 'Subiquity installation failed', 'subiquity-install'])
     ca = {{yaml .CA}}
     context = ssl.create_default_context(cadata=ca or None)
     request = urllib.request.Request(
