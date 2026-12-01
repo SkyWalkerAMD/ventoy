@@ -86,6 +86,8 @@ python3 deploy/release.py rollback --releases /home/ventoy-center/releases --nam
 
 缓存默认最多 4 个并行下载（`installer_cache_concurrency` 可设 1–16）；同一文件合并请求。下载体开始前预留空间，失败和不完整内容不发布。容量默认 8 GiB，受限对象最大 256 MiB。APT 仍验证官方签名与包哈希；缓存不改变原始内容、不放宽过期检查。
 
+索引缓存超过 10 分钟后会向上游刷新。有 48 小时内缓存副本时，刷新最多等待 15 秒。连接中断、上游限流、服务端故障或下载中断时，可返回最近一次完整副本（`X-Ventoy-Cache: STALE`）。上游明确返回文件不存在时，缓存保留该响应语义。断开上游仍需要预热所用发行版、仓库组件和软件包，APT 会继续拒绝过期索引和哈希不一致的内容。
+
 预热在独立、可丢弃的 Linux 根目录执行，不在中心系统安装 APT 包。根目录需已有 apt-get、对应官方 keyring 和可用 DNS；需准备其正常运行所需的 `/dev`、`/proc`，并建议用私有 mount namespace。不要使用中心根目录或正在运行的目标机根目录。确认后在隔离根目录建立 `.ventoy-cache-disposable` 标记。
 
 ```bash
