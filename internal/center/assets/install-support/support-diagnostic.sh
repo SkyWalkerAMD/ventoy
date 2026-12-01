@@ -13,7 +13,8 @@ case "$status" in *[!0-9]*) status=;; esac
 tmp=$(mktemp -d /tmp/ventoy-diagnostic.XXXXXX) || exit 1
 trap 'rm -rf -- "$tmp"' EXIT HUP INT TERM
 redact() {
-    sed -E '/authorization|bearer |password|passwd|token|secret|--key|ssh-(rsa|ed25519)|private.key|\$[1256y]\$/Ic\[credential-bearing line redacted]' |
+    # Older installation media use BusyBox sed without the I modifier.
+    sed -E '/[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]|[Bb][Ee][Aa][Rr][Ee][Rr] |[Pp][Aa][Ss][Ss]([Ww][Oo][Rr][Dd]|[Ww][Dd])|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|--key|ssh-(rsa|ed25519)|[Pp][Rr][Ii][Vv][Aa][Tt][Ee].[Kk][Ee][Yy]|\$[1256y]\$/c\[credential-bearing line redacted]' |
         sed -E '/[A-Za-z0-9+\/=_-]{160}/c\[encoded content redacted]'
 }
 save_report() {
