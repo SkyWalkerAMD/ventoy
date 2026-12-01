@@ -22,7 +22,7 @@ def check_debian_client(wrapper):
     source = debian_client_source(wrapper)
     if os.name == "nt":
         return
-    for scenario in ("single", "xfs", "bad-fs", "cancel-fs", "usb", "multiple", "second-blocked", "unknown", "no-disk", "late-disk", "unsupported-storage", "mounted", "swap", "swap-mounted", "swap-readonly", "swap-cancel", "readonly", "raid", "preset", "changed", "mismatch", "select-second", "bad-choice", "cancel", "blank", "blocked-choice", "local-changed", "local-mismatch", "legacy-multiple", "no-stty", "raid-pair", "raid-duplicate", "raid-cancel", "raid-small", "raid-readonly", "single-rebuild", "rebuild-cancel", "rebuild-changed", "rebuild-usb"):
+    for scenario in ("single", "xfs", "bad-fs", "cancel-fs", "usb", "multiple", "second-blocked", "unknown", "no-disk", "late-disk", "unsupported-storage", "mounted", "swap", "swap-mounted", "swap-readonly", "swap-cancel", "readonly", "raid", "preset", "changed", "mismatch", "select-second", "bad-choice", "cancel", "blank", "blocked-choice", "local-changed", "local-mismatch", "legacy-multiple", "no-stty", "raid-pair", "raid-duplicate", "raid-cancel", "raid-small", "raid-readonly", "single-rebuild", "rebuild-cancel", "rebuild-changed", "rebuild-usb", "slow-choice", "auth-changed", "install-unreachable"):
         with tempfile.TemporaryDirectory(prefix="vc-debian-") as directory:
             root = Path(directory)
             devices = root / "devices/pci0000:00"
@@ -33,6 +33,7 @@ def check_debian_client(wrapper):
             (proc / "mountinfo").write_text("")
             (root / "proc/swaps").write_text("Filename Type Size Used Priority\n")
             (root / "proc/cmdline").write_text("BOOTIF=01-02-00-00-00-01-01\n")
+            (root / "proc/uptime").write_text("12.50 0.00\n")
             net = root / "sys/class/net/eth0"
             net.mkdir(parents=True)
             (net / "address").write_text("02:00:00:00:01:01\n")
@@ -46,7 +47,7 @@ def check_debian_client(wrapper):
             first = disk("sda", "FIRST")
             if scenario in ("no-disk", "late-disk"):
                 (blocks / "sda").unlink()
-            multi = scenario.startswith('raid-') or scenario in ("multiple", "second-blocked", "preset", "usb", "select-second", "bad-choice", "cancel", "blank", "blocked-choice", "local-changed", "local-mismatch", "legacy-multiple", "no-stty", "rebuild-usb")
+            multi = scenario.startswith('raid-') or scenario in ("multiple", "second-blocked", "preset", "usb", "select-second", "bad-choice", "cancel", "blank", "blocked-choice", "local-changed", "local-mismatch", "legacy-multiple", "no-stty", "rebuild-usb", "slow-choice", "auth-changed")
             if multi:
                 second = disk("sdb", "SECOND", scenario in ("usb", "rebuild-usb"))
                 if scenario in ("second-blocked", "blocked-choice"): (second / "ro").write_text("1\n")
@@ -85,9 +86,17 @@ for arg; do
   case "$arg" in --post-file=*) request=${arg#--post-file=};; */discover) endpoint=discover;; */install) endpoint=install;; esac
 done
 while [ "$1" != -O ]; do shift; done; response=$2
+if [ "$endpoint" = install ] && [ "$SCENARIO" = install-unreachable ]; then exit 4; fi
 cp "$request" "$ROOT/$endpoint.json"
 if [ "$endpoint" = discover ]; then
-  printf 'ticket=%s\\npreset_disk=%s\\nautomatic_disk=%s\\ndisk_policy=%s\\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa "$PRESET" "$AUTOMATIC" "$POLICY" > "$response"
+  ticket=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  if [ -f "$ROOT/discovered" ]; then
+    ticket=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    if [ "$SCENARIO" = auth-changed ]; then PRESET=SECOND; fi
+  fi
+  touch "$ROOT/discovered"
+  case "$SCENARIO" in slow-choice|auth-changed) printf '1001.50 0.00\\n' > "$ROOT/proc/uptime";; esac
+  printf 'ticket=%s\\npreset_disk=%s\\nautomatic_disk=%s\\ndisk_policy=%s\\n' "$ticket" "$PRESET" "$AUTOMATIC" "$POLICY" > "$response"
   if [ "$SCENARIO" = changed ]; then echo 1 > "$ROOT/sys/block/sda/ro"; fi
 else
   printf 'd-i partman-auto/disk string /dev/ventoy-center-not-authorized\\n' > "$response"
@@ -135,7 +144,11 @@ fi''',
                 continue
             inv=json.loads((root/'discover.json').read_text())
             assert inv['disks'][0]['serial']=='FIRST' and inv['disks'][0]['model']=='Model "quoted"', inv
-            success=scenario in ('single','late-disk','xfs','usb','preset','multiple','second-blocked','select-second','bad-choice','no-stty','raid-pair','single-rebuild','rebuild-usb','swap')
+            success=scenario in ('single','late-disk','xfs','usb','preset','multiple','second-blocked','select-second','bad-choice','no-stty','raid-pair','single-rebuild','rebuild-usb','swap','slow-choice')
+            if scenario == 'auth-changed':
+                assert 'authorization changed' in result.stderr and not (root/'install.json').exists(), result
+            if scenario == 'install-unreachable':
+                assert 'installation authorization failed' in result.stderr, result
             if scenario == 'unsupported-storage':
                 assert 'Unsupported storage metadata: isw_raid_member' in result.stderr
             assert (result.returncode==0)==success, (scenario,result.stdout,result.stderr)
@@ -146,6 +159,7 @@ fi''',
                 assert (root/'original-error').read_text()=='preserved-error\n', scenario
                 # Inventory runs multiple times; the last disk must never overwrite the preset serial.
                 installed=json.loads((root/'install.json').read_text())
+                assert installed['ticket'] == ('b' if scenario == 'slow-choice' else 'a') * 48
                 assert installed['filesystem'] == ('xfs' if scenario == 'xfs' else 'ext4')
                 assert installed['disk_serial']==('SECOND' if scenario in ('select-second','bad-choice') else 'FIRST')
                 if scenario=='raid-pair':

@@ -11,9 +11,9 @@ fail() {
     exit 1
 }
 work=$(mktemp -d /tmp/ventoy-pxe.XXXXXX)
-anna-install wget-udeb
-wget --version | grep -q 'GNU Wget'
-command -v blkid >/dev/null
+anna-install wget-udeb || fail 'Cannot load the Debian installer HTTPS client (wget-udeb)'
+wget --version | grep -q 'GNU Wget' || fail 'GNU Wget is unavailable in the Debian installer'
+command -v blkid >/dev/null || fail 'Debian installer is missing blkid for storage discovery'
 printf '%s' {{sh .CA}} > "$work/ca.crt"
 test -s "$work/ca.crt"
 printf 'header = Authorization: Bearer %s\n' {{sh .Token}} > "$work/wget.conf"
@@ -314,7 +314,13 @@ if [ "$detected_internal" -eq 0 ]; then
     fail 'No verified internal disk detected. Check firmware storage settings, the controller driver and disk connections.'
 fi
 cp "$work/before.json" "$work/request.json"
-api discover
+uptime_seconds() {
+    IFS=' ' read -r seconds rest < /proc/uptime || fail 'Cannot read installer uptime'
+    printf '%s\n' "${seconds%%.*}"
+}
+issued_at=$(uptime_seconds)
+api discover || fail 'PXE discovery failed; check network, TLS and controller logs'
+sed '/^ticket=/d' "$work/response" > "$work/discovered"
 ticket=$(sed -n 's/^ticket=//p' "$work/response")
 serial=$(sed -n 's/^preset_disk=//p' "$work/response")
 automatic=$(sed -n 's/^automatic_disk=//p' "$work/response")
@@ -359,8 +365,18 @@ case "$serial" in ''|*[!A-Za-z0-9_.:/-]*) fail 'No authorized target disk';; esa
 [ "${#serial}" -le 120 ] || fail 'Invalid target serial'
 inventory > "$work/rechecked.json"
 cmp -s "$work/before.json" "$work/rechecked.json" || fail 'Hardware or mount state changed before authorization'
+# Long console sessions may outlast the controller's 15-minute ticket.
+now=$(uptime_seconds)
+if [ "$((now - issued_at))" -ge 720 ]; then
+    cp "$work/rechecked.json" "$work/request.json"
+    api discover || fail 'PXE authorization refresh failed; check network, TLS and controller logs'
+    sed '/^ticket=/d' "$work/response" > "$work/rediscovered"
+    cmp -s "$work/discovered" "$work/rediscovered" || fail 'PXE authorization changed while waiting at the console; boot the entry again'
+    ticket=$(sed -n 's/^ticket=//p' "$work/response")
+    printf '%s\n' "$ticket" | grep -Eq '^[0-9a-f]{48}$' || fail 'Invalid refreshed authorization ticket'
+fi
 printf '{"ticket":"%s","disk_serial":"%s","confirmation":"%s","filesystem":"%s"%s}\n' "$ticket" "$serial" "$confirmation" "$filesystem" "$storage_plan" > "$work/request.json"
-api install
+api install || fail 'PXE installation authorization failed; check the installer and controller logs'
 inventory > "$work/rechecked.json"
 cmp -s "$work/before.json" "$work/rechecked.json" || fail 'Hardware or mount state changed while fetching configuration'
 grep -q '^d-i partman-auto/disk string /dev/ventoy-center-not-authorized$' "$work/response" || fail 'Incomplete preseed response'

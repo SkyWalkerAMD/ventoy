@@ -314,6 +314,24 @@ for values in (["q"], ["99", "", "-1"], ["1", "q"], ["1", "no"], ["1", "NO"], ["
         else:
             raise AssertionError("invalid confirmation accepted")
 
+# Refresh only aged tickets and stop if the selection assumptions changed.
+original_auth = dict(ticket="first", disk_policy="console", preset_disk="", automatic_disk="", filesystem="xfs", preset_filesystem="")
+renewed_auth = dict(original_auth, ticket="renewed")
+with patch.object(client, "uptime_seconds", return_value=100), patch.object(client, "api") as renew:
+    assert client.current_ticket("/mock", inv, original_auth, 0) == "first"
+    renew.assert_not_called()
+with patch.object(client, "uptime_seconds", return_value=1200):
+    with patch.object(client, "api", return_value=renewed_auth) as renew:
+        assert client.current_ticket("/mock", inv, original_auth, 0) == "renewed"
+        renew.assert_called_once_with("/mock", "discover", inv)
+    with patch.object(client, "api", return_value=dict(renewed_auth, preset_disk="NEW-DISK")):
+        try:
+            client.current_ticket("/mock", inv, original_auth, 0)
+        except RuntimeError as exc:
+            assert "authorization changed" in str(exc)
+        else:
+            raise AssertionError("changed authorization accepted")
+
 # A timeout must identify the unanswered prompt.
 with patch.object(client.select, "select", return_value=([], [], [])):
     for phase in ("filesystem selection", "target disk selection", "RAID member selection", "erase confirmation"):
