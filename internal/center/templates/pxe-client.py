@@ -23,6 +23,8 @@ SETTINGS = json.loads(base64.b64decode('{{.PXESettings}}').decode('utf-8'))
 CONSOLE_VT = '9'
 CONSOLE_PATH = '/dev/tty' + CONSOLE_VT
 CONSOLE_HINT = 'Ventoy Center: answer the installation prompts on tty%s (Ctrl+Alt+F%s).' % (CONSOLE_VT, CONSOLE_VT)
+# Leave three minutes of the controller's 15-minute ticket for final requests.
+TICKET_REFRESH_AFTER = 12 * 60
 UNSUPPORTED_STORAGE = frozenset(('isw_raid_member', 'ddf_raid_member', 'zfs_member', 'bcache'))
 
 def reserve_console():
@@ -438,6 +440,18 @@ def selected_config(installer, source):
         raise RuntimeError('Incomplete autoinstall response; refusing installer defaults')
     return yaml.safe_dump(config, default_flow_style=False)
 
+def uptime_seconds():
+    return int(read('/proc/uptime').split()[0].split('.')[0])
+
+def current_ticket(work, inv, info, issued_at):
+    if uptime_seconds() - issued_at < TICKET_REFRESH_AFTER:
+        return info['ticket']
+    refreshed = api(work, 'discover', inv)
+    for field in ('disk_policy', 'preset_disk', 'automatic_disk', 'filesystem', 'preset_filesystem'):
+        if refreshed.get(field) != info.get(field):
+            raise RuntimeError('PXE authorization changed while waiting at the console; boot the entry again')
+    return refreshed['ticket']
+
 def main():
     os.umask(0o077)
     work = tempfile.mkdtemp(prefix='ventoy-pxe-',dir='/tmp')
@@ -446,6 +460,7 @@ def main():
     SETTINGS['url'] = preferred_controller(SETTINGS['url'], SETTINGS.get('url6'))
     mac = boot_mac()
     inv = wait_for_inventory(mac)
+    issued_at = uptime_seconds()
     info = api(work,'discover',inv)
     policy = SETTINGS['disk_policy']
     if info.get('disk_policy') != policy:
@@ -486,7 +501,8 @@ def main():
         serial, confirmation, storage_plan = choose(inv,info,console,filesystem)
     if inventory(mac) != inv:
         raise RuntimeError('Hardware or mount state changed before installation')
-    body = dict(ticket=info['ticket'], disk_serial=serial, confirmation=confirmation, filesystem=filesystem)
+    ticket = current_ticket(work, inv, info, issued_at)
+    body = dict(ticket=ticket, disk_serial=serial, confirmation=confirmation, filesystem=filesystem)
     if storage_plan:
         body['storage_plan'] = storage_plan
     result = api(work, 'install', body)
