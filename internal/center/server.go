@@ -41,7 +41,7 @@ type Server struct {
 	lastReport     time.Time
 	cacheMu        sync.Mutex
 	cacheClient    *http.Client
-	cacheFlights   map[string]chan struct{}
+	cacheFlights   map[string]*cacheFlight
 	cacheReserved  int64
 	cacheHits      uint64
 	cacheDownloads uint64

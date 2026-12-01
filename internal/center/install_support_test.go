@@ -184,22 +184,59 @@ func TestInstallerCacheRejectsPartialDownloadsAndExternalRedirects(t *testing.T)
 	}
 }
 
-func TestInstallerCacheMetadataExpiresButPackagesDoNot(t *testing.T) {
+func TestInstallerCacheMetadataFallsBackOnlyOnTemporaryFailure(t *testing.T) {
 	s := fixture(t)
 	s.config.InstallerCacheDir = t.TempDir()
+	const index = "/installer-cache/ubuntu/dists/noble/InRelease"
+	const pkg = "/installer-cache/ubuntu/pool/a.deb"
 	s.cacheClient = &http.Client{Transport: repositoryTransport(func(r *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Header: make(http.Header), ContentLength: 3, Body: io.NopCloser(strings.NewReader("abc"))}, nil
 	})}
-	for _, p := range []string{"dists/jammy/InRelease", "pool/a.deb"} {
-		mustCode(t, request(s, "GET", "/installer-cache/ubuntu/"+p, "", nil), 200)
+	for _, p := range []string{index, pkg} {
+		mustCode(t, request(s, "GET", p, "", nil), 200)
 	}
-	entries, _ := os.ReadDir(s.config.InstallerCacheDir)
-	for _, e := range entries {
-		os.Chtimes(filepath.Join(s.config.InstallerCacheDir, e.Name()), time.Now().Add(-time.Hour), time.Now().Add(-time.Hour))
+	ageEntries := func(age time.Duration) {
+		t.Helper()
+		entries, err := os.ReadDir(s.config.InstallerCacheDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		when := time.Now().Add(-age)
+		for _, e := range entries {
+			if err = os.Chtimes(filepath.Join(s.config.InstallerCacheDir, e.Name()), when, when); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
-	s.cacheClient = &http.Client{Transport: repositoryTransport(func(r *http.Request) (*http.Response, error) { return nil, errors.New("offline") })}
-	mustCode(t, request(s, "GET", "/installer-cache/ubuntu/dists/jammy/InRelease", "", nil), 502)
-	mustCode(t, request(s, "GET", "/installer-cache/ubuntu/pool/a.deb", "", nil), 200)
+	ageEntries(time.Hour)
+	for _, code := range []int{0, 429, 503, 200, 404} {
+		s.cacheClient = &http.Client{Transport: repositoryTransport(func(r *http.Request) (*http.Response, error) {
+			deadline, ok := r.Context().Deadline()
+			if !ok || time.Until(deadline) > installerMetadataRefreshTimeout {
+				t.Error("refresh is missing its short deadline")
+			}
+			if code == 0 {
+				return nil, errors.New("offline")
+			}
+			// A 200 with a truncated body also keeps the last complete index.
+			return &http.Response{StatusCode: code, Header: make(http.Header), ContentLength: 99, Body: io.NopCloser(strings.NewReader("partial"))}, nil
+		})}
+		w := request(s, "GET", index, "", nil)
+		if code == 404 {
+			mustCode(t, w, 404)
+			continue
+		}
+		mustCode(t, w, 200)
+		if w.Header().Get("X-Ventoy-Cache") != "STALE" || w.Body.String() != "abc" {
+			t.Fatal("previous index was modified or fallback was not identified")
+		}
+	}
+	ageEntries(installerMetadataFallbackAge + time.Hour)
+	s.cacheClient = &http.Client{Transport: repositoryTransport(func(r *http.Request) (*http.Response, error) {
+		return nil, errors.New("offline")
+	})}
+	mustCode(t, request(s, "GET", index, "", nil), 502)
+	mustCode(t, request(s, "GET", pkg, "", nil), 200)
 }
 
 func TestDiagnosticCapabilityRedactionAndObservationDoesNotChangeJob(t *testing.T) {

@@ -29,6 +29,15 @@ var installerOrigins = map[string]string{
 
 const installerObjectLimit = 256 << 20
 const installerDownloadTimeout = 10 * time.Minute
+const installerMetadataTTL = 10 * time.Minute
+const installerMetadataFallbackAge = 48 * time.Hour
+const installerMetadataRefreshTimeout = 15 * time.Second
+
+type cacheFlight struct {
+	done chan struct{}
+	// Waiters read this field after done is closed.
+	allowFallback bool
+}
 
 var cacheObjectRE = regexp.MustCompile(`^[a-f0-9]{64}\.data$`)
 
@@ -156,17 +165,24 @@ func (s *Server) installerCache(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	immutable := strings.HasPrefix(name, "pool/") || strings.Contains(name, "/by-hash/")
-	serve := func() bool {
+	serve := func(allowFallback bool) bool {
 		f, e := safeOpen(dir, key, ".data")
 		if e != nil {
 			return false
 		}
 		defer f.Close()
 		st, e := f.Stat()
-		if e != nil || (!immutable && time.Since(st.ModTime()) > 10*time.Minute) {
+		if e != nil {
 			return false
 		}
-		w.Header().Set("X-Ventoy-Cache", "HIT")
+		status := "HIT"
+		if age := time.Since(st.ModTime()); !immutable && age > installerMetadataTTL {
+			if !allowFallback || age > installerMetadataFallbackAge {
+				return false
+			}
+			status = "STALE"
+		}
+		w.Header().Set("X-Ventoy-Cache", status)
 		s.cacheMu.Lock()
 		s.cacheHits++
 		s.cacheMu.Unlock()
@@ -174,7 +190,7 @@ func (s *Server) installerCache(w http.ResponseWriter, r *http.Request) {
 		http.ServeContent(w, r, path.Base(name), st.ModTime(), f)
 		return true
 	}
-	if serve() {
+	if serve(false) {
 		return
 	}
 	// One transfer per object; unrelated objects can progress concurrently.
@@ -188,20 +204,24 @@ func (s *Server) installerCache(w http.ResponseWriter, r *http.Request) {
 	if s.cacheLimit() < limit {
 		limit = s.cacheLimit()
 	}
-	var completed chan struct{}
+	var flight *cacheFlight
 	var reserved int64
-	for completed == nil {
+	for flight == nil {
 		s.cacheMu.Lock()
 		other := s.cacheFlights[key]
+		var done <-chan struct{}
+		if other != nil {
+			done = other.done
+		}
 		if other == nil && len(s.cacheFlights) < s.cacheConcurrency() {
 			if s.cacheFlights == nil {
-				s.cacheFlights = make(map[string]chan struct{})
+				s.cacheFlights = make(map[string]*cacheFlight)
 			}
-			completed = make(chan struct{})
-			s.cacheFlights[key] = completed
+			flight = &cacheFlight{done: make(chan struct{})}
+			s.cacheFlights[key] = flight
 		}
 		s.cacheMu.Unlock()
-		if completed != nil {
+		if flight != nil {
 			break
 		}
 		select {
@@ -211,13 +231,13 @@ func (s *Server) installerCache(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Retry-After", "2")
 			fail(w, 503, "缓存正在下载其他依赖，请重试")
 			return
-		case <-other:
-			if !serve() {
+		case <-done:
+			if !serve(other.allowFallback) {
 				fail(w, 502, "同一依赖的下载失败，请重试")
 			}
 			return
 		case <-poll.C:
-			if serve() {
+			if serve(false) {
 				return
 			}
 		}
@@ -232,14 +252,29 @@ func (s *Server) installerCache(w http.ResponseWriter, r *http.Request) {
 		} else {
 			s.cacheFailures++
 		}
-		close(completed)
+		close(flight.done)
 		s.cacheMu.Unlock()
 	}()
-	if serve() {
+	if serve(false) {
 		success = true
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), installerDownloadTimeout)
+	refreshTimeout := installerDownloadTimeout
+	if !immutable {
+		// A cold cache still needs time to download large package lists.
+		if cached, err := safeOpen(dir, key, ".data"); err == nil {
+			st, err := cached.Stat()
+			cached.Close()
+			if err == nil && time.Since(st.ModTime()) <= installerMetadataFallbackAge {
+				refreshTimeout = installerMetadataRefreshTimeout
+			}
+		}
+	}
+	fallback := func() bool {
+		flight.allowFallback = !immutable && r.Context().Err() == nil
+		return flight.allowFallback && serve(true)
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), refreshTimeout)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, upstream, nil)
 	client := s.cacheClient
@@ -248,11 +283,16 @@ func (s *Server) installerCache(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := client.Do(req)
 	if err != nil {
-		fail(w, 502, "软件源暂时不可达；已缓存的软件包仍可读取")
+		if !fallback() {
+			fail(w, 502, "软件源暂时不可达；已缓存的软件包仍可读取")
+		}
 		return
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
+		if (res.StatusCode == 429 || res.StatusCode >= 500) && fallback() {
+			return
+		}
 		code := http.StatusBadGateway
 		if res.StatusCode == 404 {
 			code = 404
@@ -277,10 +317,17 @@ func (s *Server) installerCache(w http.ResponseWriter, r *http.Request) {
 	}
 	files, total := cacheFiles(dir)
 	for _, old := range files {
+		if old.name == key {
+			// Keep the previous object until its replacement is complete.
+			total -= old.size
+			break
+		}
+	}
+	for _, old := range files {
 		if total+s.cacheReserved+allocation <= s.cacheLimit() {
 			break
 		}
-		if s.cacheFlights[old.name] != nil && old.name != key {
+		if s.cacheFlights[old.name] != nil {
 			continue
 		}
 		if os.Remove(filepath.Join(dir, old.name)) == nil {
@@ -305,6 +352,9 @@ func (s *Server) installerCache(w http.ResponseWriter, r *http.Request) {
 	syncErr := tmp.Sync()
 	closeErr := tmp.Close()
 	if err != nil || syncErr != nil || closeErr != nil || n > allocation || (res.ContentLength >= 0 && n != res.ContentLength) {
+		if syncErr == nil && closeErr == nil && n <= allocation && fallback() {
+			return
+		}
 		fail(w, 502, "依赖下载不完整；未发布缓存文件")
 		return
 	}
@@ -314,7 +364,7 @@ func (s *Server) installerCache(w http.ResponseWriter, r *http.Request) {
 	}
 	success = true
 	// Do not rewrite Release/Packages or bypass APT signatures/hash checks.
-	if !serve() {
+	if !serve(false) {
 		fail(w, 500, "缓存读取失败")
 	}
 }
