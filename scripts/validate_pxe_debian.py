@@ -22,7 +22,7 @@ def check_debian_client(wrapper):
     source = debian_client_source(wrapper)
     if os.name == "nt":
         return
-    for scenario in ("single", "xfs", "bad-fs", "cancel-fs", "usb", "multiple", "second-blocked", "unknown", "mounted", "swap", "swap-mounted", "swap-readonly", "swap-cancel", "readonly", "raid", "preset", "changed", "mismatch", "select-second", "bad-choice", "cancel", "blank", "blocked-choice", "local-changed", "local-mismatch", "legacy-multiple", "no-stty", "raid-pair", "raid-duplicate", "raid-cancel", "raid-small", "raid-readonly", "single-rebuild", "rebuild-cancel", "rebuild-changed", "rebuild-usb"):
+    for scenario in ("single", "xfs", "bad-fs", "cancel-fs", "usb", "multiple", "second-blocked", "unknown", "no-disk", "late-disk", "unsupported-storage", "mounted", "swap", "swap-mounted", "swap-readonly", "swap-cancel", "readonly", "raid", "preset", "changed", "mismatch", "select-second", "bad-choice", "cancel", "blank", "blocked-choice", "local-changed", "local-mismatch", "legacy-multiple", "no-stty", "raid-pair", "raid-duplicate", "raid-cancel", "raid-small", "raid-readonly", "single-rebuild", "rebuild-cancel", "rebuild-changed", "rebuild-usb"):
         with tempfile.TemporaryDirectory(prefix="vc-debian-") as directory:
             root = Path(directory)
             devices = root / "devices/pci0000:00"
@@ -44,6 +44,8 @@ def check_debian_client(wrapper):
                 (blocks / name).symlink_to(p)
                 return p
             first = disk("sda", "FIRST")
+            if scenario in ("no-disk", "late-disk"):
+                (blocks / "sda").unlink()
             multi = scenario.startswith('raid-') or scenario in ("multiple", "second-blocked", "preset", "usb", "select-second", "bad-choice", "cancel", "blank", "blocked-choice", "local-changed", "local-mismatch", "legacy-multiple", "no-stty", "rebuild-usb")
             if multi:
                 second = disk("sdb", "SECOND", scenario in ("usb", "rebuild-usb"))
@@ -64,7 +66,8 @@ def check_debian_client(wrapper):
             commands = {
                 "anna-install":"exit 0",
                 "udevadm":'case "$1" in settle) exit 0;; esac\nprintf \'ID_MODEL=Model "quoted"\\nID_BUS=ata\\n\'',
-                "blkid":'''case "$SCENARIO" in raid) echo linux_raid_member;; single-rebuild|rebuild-*) for arg; do last=$arg; done; case "$last" in */sda) echo LVM2_member;; esac;; esac''',
+                "blkid":'''case "$SCENARIO" in unsupported-storage) echo isw_raid_member;; raid) echo linux_raid_member;; single-rebuild|rebuild-*) for arg; do last=$arg; done; case "$last" in */sda) echo LVM2_member;; esac;; esac''',
+                "sleep":'''if [ "$SCENARIO" = late-disk ]; then ln -s "$ROOT/devices/pci0000:00/sda/sda" "$ROOT/sys/block/sda"; fi''',
                 # cdebconf sends protocol commands on inherited fd 3 and keeps
                 # original stdio on 4-6. The local chooser must preserve these.
                 "debconf-set-selections":'''set -eu
@@ -126,9 +129,15 @@ fi''',
             (root/'original-input').write_text('preserved-input\n')
             runner='exec 3>"$ROOT/protocol" 4<"$ROOT/original-input" 5>"$ROOT/original-output" 6>"$ROOT/original-error"; exec /bin/sh "$ROOT/client.sh"'
             result=subprocess.run(['/bin/sh','-c',runner],text=True,capture_output=True,env=env,timeout=15)
+            if scenario in ('no-disk', 'unknown'):
+                assert result.returncode != 0 and 'controller driver' in result.stderr, result
+                assert not (root/'discover.json').exists() and not (root/'guard-passed').exists()
+                continue
             inv=json.loads((root/'discover.json').read_text())
             assert inv['disks'][0]['serial']=='FIRST' and inv['disks'][0]['model']=='Model "quoted"', inv
-            success=scenario in ('single','xfs','usb','preset','multiple','second-blocked','select-second','bad-choice','no-stty','raid-pair','single-rebuild','rebuild-usb','swap')
+            success=scenario in ('single','late-disk','xfs','usb','preset','multiple','second-blocked','select-second','bad-choice','no-stty','raid-pair','single-rebuild','rebuild-usb','swap')
+            if scenario == 'unsupported-storage':
+                assert 'Unsupported storage metadata: isw_raid_member' in result.stderr
             assert (result.returncode==0)==success, (scenario,result.stdout,result.stderr)
             assert (root/'guard-passed').exists()==success, scenario
             if success:

@@ -16,8 +16,13 @@ done
     # Examine every whole disk so the fallback cannot hide duplicate serials.
     for candidate in $(lsblk -dn -o NAME,TYPE | awk '$2 == "disk" {print $1}'); do
         serial=$(lsblk -dn -o SERIAL "/dev/$candidate" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-        if [ -z "$serial" ] && [ -r "/sys/block/$candidate/serial" ]; then
-            serial=$(cat "/sys/block/$candidate/serial" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        for fallback in "/sys/block/$candidate/device/serial" "/sys/block/$candidate/serial"; do
+            if [ -z "$serial" ] && [ -r "$fallback" ]; then
+                serial=$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//' "$fallback")
+            fi
+        done
+        if [ -z "$serial" ]; then
+            serial=$(udevadm info --query=property --name="/dev/$candidate" 2>/dev/null | sed -n 's/^ID_SERIAL_SHORT=//p')
         fi
         if [ "$serial" = "$1" ]; then printf '%s\n' "$candidate"; fi
     done
@@ -28,11 +33,20 @@ case "$disk" in *[!a-zA-Z0-9_-]*) echo 'Invalid disk name' >&2; exit 1;; esac
 [ -b "/dev/$disk" ] || exit 1
 [ "$(lsblk -dn -o TYPE "/dev/$disk" | tr -d ' ')" = disk ] || { echo 'Whole physical disk required' >&2; exit 1; }
 [ "$(lsblk -dn -o TRAN "/dev/$disk" | tr -d ' ')" != usb ] || { echo 'USB disk rejected' >&2; exit 1; }
-if lsblk -nr -o MOUNTPOINT "/dev/$disk" | grep -q '[^[:space:]]'; then
+case "$(readlink -f "/sys/block/$disk")" in
+    */usb*/*|*/session*/*|*/virtual/*) echo 'External or virtual target rejected' >&2; exit 1;;
+esac
+[ "$(cat "/sys/block/$disk/ro")" = 0 ] && [ "$(cat "/sys/block/$disk/removable")" = 0 ] || { echo 'Read-only or removable target rejected' >&2; exit 1; }
+mounts=$(lsblk -nr -o MOUNTPOINT "/dev/$disk")
+if printf '%s\n' "$mounts" | grep -q '[^[:space:]]'; then
     echo 'Mounted disk or active swap; installation stopped' >&2; exit 1
 fi
 # Existing multi-device storage needs an explicit storage plan, not this template.
-if lsblk -n -o FSTYPE "/dev/$disk" | grep -Eq 'LVM2_member|linux_raid_member'; then
+signatures=$(lsblk -nr -o FSTYPE "/dev/$disk")
+if printf '%s\n' "$signatures" | grep -Eq '^(isw_raid_member|ddf_raid_member|zfs_member|bcache)$'; then
+    echo 'Unsupported storage metadata on target; inspect the existing array or pool before retrying' >&2; exit 1
+fi
+if printf '%s\n' "$signatures" | grep -Eq '^(LVM2_member|linux_raid_member)$'; then
     echo 'Existing LVM/RAID members require manual storage preparation' >&2; exit 1
 fi
 {{end}}{{if eq .Machine.Firmware "uefi"}}[ -d /sys/firmware/efi ] || { echo 'UEFI boot required' >&2; exit 1; }

@@ -34,7 +34,9 @@ for block in /sys/block/*; do
     fi
 done
 [ "$count" -eq 1 ] && [ -b "/dev/$disk" ] || { echo 'Target disk not uniquely identified' >&2; exit 1; }
-case "$(readlink -f "/sys/block/$disk")" in */usb*/*) echo 'USB disk rejected' >&2; exit 1;; esac
+case "$(readlink -f "/sys/block/$disk")" in
+    */usb*/*|*/session*/*|*/virtual/*) echo 'External or virtual target rejected' >&2; exit 1;;
+esac
 [ "$(cat "/sys/block/$disk/ro")" = 0 ] && [ "$(cat "/sys/block/$disk/removable")" = 0 ] || { echo 'Read-only or removable target rejected' >&2; exit 1; }
 for node in "/sys/block/$disk" /sys/block/"$disk"/"$disk"*; do
     [ -r "$node/dev" ] || continue
@@ -55,7 +57,10 @@ done
 for device in "/dev/$disk" /dev/"$disk"[0-9]* /dev/"$disk"p[0-9]*; do
     [ -b "$device" ] || continue
     fs_type=$(blkid -o value -s TYPE "$device" || true)
-    case "$fs_type" in LVM2_member|linux_raid_member) echo 'Existing LVM/RAID requires manual preparation' >&2; exit 1;; esac
+    case "$fs_type" in
+        isw_raid_member|ddf_raid_member|zfs_member|bcache) echo "Unsupported storage metadata: $fs_type" >&2; exit 1;;
+        LVM2_member|linux_raid_member) echo 'Existing LVM/RAID requires manual preparation' >&2; exit 1;;
+    esac
 done
 {{end}}{{if eq .Machine.Firmware "uefi"}}[ -d /sys/firmware/efi ] || { echo 'UEFI boot required' >&2; exit 1; }
 {{else}}[ ! -d /sys/firmware/efi ] || { echo 'Legacy BIOS boot required' >&2; exit 1; }
