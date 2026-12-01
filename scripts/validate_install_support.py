@@ -102,7 +102,7 @@ with tempfile.TemporaryDirectory() as directory:
     commands = target/'commands'
     stubs = {
         'findmnt': 'echo ext4', 'hostname': 'echo user-host',
-        'ip': 'echo "2: eno1 inet 192.0.2.1/24 scope global dynamic eno1"',
+        'ip': 'case "$1" in -4) echo "2: eno1 inet 192.0.2.1/24 scope global";; -6) echo "2: eno1 inet6 2001:db8::1/64 scope global";; esac',
         'systemctl': 'echo "$*" >> "'+str(commands)+'"; case "$1" in show) echo ActiveState=inactive;; esac',
         'agetty': 'echo "agetty $*" >> "'+str(commands)+'"; exit 1',
     }
@@ -119,6 +119,7 @@ with tempfile.TemporaryDirectory() as directory:
     report = (target/'run/ventoy-install-report.txt').read_text()
     assert 'PENDING / FAILED' in report and 'PRELOADED, NOT EXECUTED' in report
     assert '192.0.2.1/24' in report and 'user-host' in report and 'VERIFIED' in report
+    assert 'IPv6: eno1 2001:db8::1/64' in report
     run(script, env=env)
     assert not profile_banner.exists() and not issue_banner.exists()
     assert console.read_text() == 'operator console content\n'

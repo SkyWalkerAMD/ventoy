@@ -29,11 +29,12 @@ boot_mac() {
     for arg in $(cat /proc/cmdline); do
         case "$arg" in BOOTIF=01-*) printf '%s\n' "${arg#BOOTIF=01-}" | tr 'A-F-' 'a-f:'; return;; esac
     done
-    # The deployment URL is validated by the server config. ip route accepts
-    # the numeric IPv4 endpoint used by this installer network.
-    host={{sh .Base}}
-    host=${host#https://}; host=${host%%/*}; host=${host%%:*}
-    nic=$(ip route get "$host" | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)
+    host=${base#https://}; host=${host%%/*}
+    case "$host" in
+        \[*) host=${host#\[}; host=${host%%\]*}; family=-6;;
+        *) host=${host%%:*}; family=-4;;
+    esac
+    nic=$(ip "$family" route get "$host" | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)
     case "$nic" in ''|*[!a-zA-Z0-9_.:-]*) fail 'Cannot determine deployment interface';; esac
     cat "/sys/class/net/$nic/address"
 }
@@ -285,8 +286,17 @@ VC_MEMBERS
 api() {
     WGETRC="$work/wget.conf" wget --ca-certificate="$work/ca.crt" --tries=1 --timeout=45 \
         --header='Content-Type: application/json' --header='Accept: text/x-ventoy-preseed' \
-        --post-file="$work/request.json" -O "$work/response" {{sh .Base}}/"$1"
+        --post-file="$work/request.json" -O "$work/response" "$base/$1"
 }
+base={{sh .Base}}
+{{if .PXEBase6}}probe_controller() {
+    wget --ca-certificate="$work/ca.crt" --tries=1 --timeout=4 --spider "${1%/pxe/*}/healthz"
+}
+if ! probe_controller "$base"; then
+    base={{sh .PXEBase6}}
+    probe_controller "$base" || fail 'Cannot reach the PXE controller over IPv4 or IPv6'
+fi
+{{end}}
 mac=$(boot_mac | tr A-F a-f)
 printf '%s\n' "$mac" | grep -Eq '^[0-9a-f]{2}(:[0-9a-f]{2}){5}$' || fail 'Invalid boot MAC'
 grep -qx "$mac" /sys/class/net/*/address || fail 'Boot MAC does not belong to this machine'

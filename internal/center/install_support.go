@@ -31,6 +31,9 @@ func (s *Server) supportSettings() map[string][]byte {
 	if s.config.InstallerCacheDir != "" && s.config.InstallerCacheURL != "" {
 		files["support-cache-url"] = []byte(s.config.InstallerCacheURL + "/installer-cache\n")
 	}
+	if s.config.PXEIPv6URL != "" {
+		files["support-url6"] = []byte(s.config.PXEIPv6URL + "/diagnostics/v1/report\n")
+	}
 	return files
 }
 

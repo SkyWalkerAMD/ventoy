@@ -49,6 +49,23 @@ fi
 [ -s "$src/support-url" ] || exit 0
 url=$(cat "$src/support-url")
 case "$url" in https://*/diagnostics/v1/report) ;; *) exit 0;; esac
+if [ -s "$src/support-url6" ]; then
+    probe() {
+        health="${1%/diagnostics/v1/report}/healthz"
+        if command -v curl >/dev/null 2>&1; then
+            curl --cacert "$src/support-ca.crt" --proto '=https' --silent --fail --connect-timeout 3 --max-time 5 "$health" >/dev/null 2>&1
+        elif command -v wget >/dev/null 2>&1; then
+            wget --ca-certificate="$src/support-ca.crt" --tries=1 --timeout=4 --spider "$health" >/dev/null 2>&1
+        else
+            return 1
+        fi
+    }
+    if ! probe "$url"; then
+        url=$(cat "$src/support-url6")
+        case "$url" in https://*/diagnostics/v1/report) ;; *) exit 1;; esac
+        probe "$url" || exit 1
+    fi
+fi
 if command -v curl >/dev/null 2>&1; then
     curl --config "$src/support-curl.conf" --cacert "$src/support-ca.crt" --proto '=https' \
         --silent --show-error --fail --connect-timeout 5 --max-time 15 \
@@ -56,7 +73,7 @@ if command -v curl >/dev/null 2>&1; then
 elif command -v wget >/dev/null 2>&1; then
     WGETRC="$src/support-wget.conf" wget --ca-certificate="$src/support-ca.crt" --tries=1 --timeout=15 \
         --header='Content-Type: text/plain' --header="X-Ventoy-Report-Kind: $kind" --post-file="$tmp/report" -O "$tmp/receipt" "$url" 2>/dev/null
-else exit 0
+else exit 1
 fi
 rc=$?
 if [ "$rc" = 0 ]; then printf 'Diagnostic report saved in Ventoy Center.\n'; fi

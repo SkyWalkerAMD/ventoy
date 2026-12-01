@@ -26,6 +26,8 @@ type renderData struct {
 	PrivateJob
 	Target          Profile
 	Base            string
+	PXEBase6        string
+	PXEIPv6         bool
 	CA              string
 	Guard           string
 	Bootstrap       string
@@ -112,12 +114,16 @@ func render(name string, data renderData) (string, error) {
 }
 
 func (s *Server) renderFiles(j PrivateJob) (map[string]string, error) {
+	return s.renderFilesAt(j, s.config.PublicURL, false)
+}
+
+func (s *Server) renderFilesAt(j PrivateJob, origin string, ipv6 bool) (map[string]string, error) {
 	p, err := resolveProfile(j.Profile, j.OS)
 	if err != nil {
 		return nil, err
 	}
-	d := renderData{PrivateJob: j, Target: p, Base: s.config.PublicURL + "/bootstrap/" + j.ID, CA: string(s.ca), Partition: 3, OfflineMedia: debianDVD(p, j.ISO)}
-	s.cacheRenderSettings(&d)
+	d := renderData{PrivateJob: j, Target: p, Base: origin + "/bootstrap/" + j.ID, CA: string(s.ca), Partition: 3, OfflineMedia: debianDVD(p, j.ISO), PXEIPv6: ipv6}
+	s.cacheRenderSettingsAt(&d, ipv6)
 	if p.OS != "windows" {
 		d.DataFilesystem, err = linuxFilesystem(j.Request.Filesystem)
 		if err != nil {

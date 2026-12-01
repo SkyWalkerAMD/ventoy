@@ -22,6 +22,7 @@ except ImportError:
 SETTINGS = json.loads(base64.b64decode('{{.PXESettings}}').decode('utf-8'))
 CONSOLE_VT = '9'
 CONSOLE_PATH = '/dev/tty' + CONSOLE_VT
+CONSOLE_HINT = 'Ventoy Center: answer the installation prompts on tty%s (Ctrl+Alt+F%s).' % (CONSOLE_VT, CONSOLE_VT)
 UNSUPPORTED_STORAGE = frozenset(('isw_raid_member', 'ddf_raid_member', 'zfs_member', 'bcache'))
 
 def reserve_console():
@@ -31,6 +32,18 @@ def reserve_console():
     units = [kind + '@tty' + CONSOLE_VT + '.service' for kind in ('getty', 'autovt')]
     subprocess.check_call(['systemctl', 'mask', '--runtime'] + units)
     subprocess.check_call(['systemctl', 'stop'] + units)
+
+def announce_console():
+    print(CONSOLE_HINT, file=sys.stderr)
+    try:
+        fd = os.open('/dev/tty1', os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            os.write(fd, ('\n' + CONSOLE_HINT + '\n').encode('ascii'))
+        finally:
+            os.close(fd)
+    except OSError:
+        # An installer may have no local display, but the log is still useful.
+        pass
 
 def output(args):
     return subprocess.check_output(args).decode('utf-8', 'replace').strip()
@@ -68,12 +81,28 @@ def boot_mac():
             return arg[len('BOOTIF=01-'):].replace('-', ':').lower()
     # Some iVentoy firmware paths do not set BOOTIF. The live system's route
     # back to this controller identifies the working deployment interface.
-    host = socket.gethostbyname(urlsplit(SETTINGS['url']).hostname)
-    route = output(['ip', '-o', 'route', 'get', host]).split()
+    host = urlsplit(SETTINGS['url']).hostname
+    family = '-6' if ':' in host else '-4'
+    if family == '-4':
+        host = socket.gethostbyname(host)
+    route = output(['ip', family, '-o', 'route', 'get', host]).split()
     nic = route[route.index('dev') + 1]
     if not re.match(r'^[A-Za-z0-9_.:-]+$', nic):
         raise RuntimeError('Cannot determine deployment interface')
     return read('/sys/class/net/' + nic + '/address').lower()
+
+def preferred_controller(primary, alternate):
+    if not alternate:
+        return primary
+    for url in (primary, alternate):
+        endpoint = urlsplit(url)
+        try:
+            conn = socket.create_connection((endpoint.hostname, endpoint.port or 443), 3)
+        except socket.error:
+            continue
+        conn.close()
+        return url
+    raise RuntimeError('Cannot reach the PXE controller over IPv4 or IPv6')
 
 class Console(object):
     def __init__(self):
@@ -235,7 +264,7 @@ def confirm_erase(console, message):
     for attempt in range(1, 4):
         print('Type yes to erase and install, or no / q to cancel. Attempt %d/3:' % attempt, file=console)
         console.flush()
-        value = prompt(console).lower()
+        value = prompt(console, 'erase confirmation').lower()
         if value in ('no', 'q'):
             raise RuntimeError('Installation canceled at the console')
         if value == 'yes':
@@ -251,7 +280,7 @@ def choose_filesystem(console, default='ext4'):
     for attempt in range(1, 4):
         print('Select 1/ext4 or 2/xfs; Enter keeps %s; q cancels. Attempt %d/3:' % (default, attempt), file=console)
         console.flush()
-        value = prompt(console).lower()
+        value = prompt(console, 'filesystem selection').lower()
         if value == 'q':
             raise RuntimeError('Installation canceled at the console')
         if value == '':
@@ -295,7 +324,7 @@ def choose_raid(inv, console, filesystem='ext4'):
     for attempt in range(1, 4):
         print('RAID1 + LVM: enter TWO disk numbers separated by a space (example: 1 2), or q:', file=console)
         console.flush()
-        value = prompt(console)
+        value = prompt(console, 'RAID member selection')
         if value.lower() == 'q':
             raise RuntimeError('Installation canceled at the console')
         numbers = value.split()
@@ -336,7 +365,7 @@ def choose(inv, info, console, filesystem='ext4'):
         print('\nSelect a disk number for single-disk installation%s, or q to stop. Attempt %d/3:' %
               (', r for TWO-DISK RAID1 + LVM' if raid else '', attempt), file=console)
         console.flush()
-        value = prompt(console)
+        value = prompt(console, 'target disk selection')
         if value.lower() == 'q':
             raise RuntimeError('Installation canceled at the console')
         if value.lower() == 'r' and raid:
@@ -363,7 +392,7 @@ def choose(inv, info, console, filesystem='ext4'):
     for attempt in range(1, 4):
         print('Type yes to erase and install, or no / q to cancel. Attempt %d/3:' % attempt, file=console)
         console.flush()
-        confirmation = prompt(console)
+        confirmation = prompt(console, 'erase confirmation')
         if confirmation.lower() in ('no', 'q'):
             raise RuntimeError('Installation canceled at the console')
         if confirmation.lower() == 'yes':
@@ -374,9 +403,9 @@ def choose(inv, info, console, filesystem='ext4'):
         print('Please type yes, no or q. Empty Enter does not confirm. Nothing has been erased.', file=console)
     raise RuntimeError('Erase confirmation did not match after 3 attempts; stopped')
 
-def prompt(console):
+def prompt(console, phase):
     if not select.select([console], [], [], 600)[0]:
-        raise RuntimeError('Console confirmation timed out')
+        raise RuntimeError('Console confirmation timed out during %s on tty%s' % (phase, CONSOLE_VT))
     value = console.readline(256)
     if not value or len(value) >= 255:
         raise RuntimeError('Invalid console input')
@@ -413,6 +442,8 @@ def main():
     os.umask(0o077)
     work = tempfile.mkdtemp(prefix='ventoy-pxe-',dir='/tmp')
     write(work + '/ca.crt',SETTINGS['ca'])
+    # Never fall back after sending a one-use authorization request.
+    SETTINGS['url'] = preferred_controller(SETTINGS['url'], SETTINGS.get('url6'))
     mac = boot_mac()
     inv = wait_for_inventory(mac)
     info = api(work,'discover',inv)
@@ -439,8 +470,10 @@ def main():
     else:
         reserve_console()
         console = Console()
+        announce_console()
         subprocess.check_call(['chvt', CONSOLE_VT])
         print('\nVentoy Center - ' + SETTINGS['iso'], file=console)
+        print(CONSOLE_HINT, file=console)
         filesystem = choose_filesystem(console, info.get('filesystem', 'ext4'))
         print('Selected filesystem: ' + filesystem, file=console)
         console.flush()
@@ -492,10 +525,6 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as exc:
-        for support in ('/usr/local/lib/ventoy-preload', '/ventoy-manual-preload'):
-            if os.path.isfile(support + '/support-diagnostic.sh'):
-                subprocess.call(['/bin/sh', support + '/support-diagnostic.sh', 'failure', str(exc)])
-                break
         message = 'Ventoy Center stopped: ' + str(exc)
         print(message,file=sys.stderr)
         try:
@@ -504,4 +533,8 @@ if __name__ == '__main__':
             subprocess.call(['chvt', CONSOLE_VT])
         except Exception:
             pass
+        for support in ('/usr/local/lib/ventoy-preload', '/ventoy-manual-preload'):
+            if os.path.isfile(support + '/support-diagnostic.sh'):
+                subprocess.call(['/bin/sh', support + '/support-diagnostic.sh', 'failure', str(exc)])
+                break
         sys.exit(1)

@@ -12,7 +12,7 @@ done
 dest=$target/usr/local/lib/ventoy-install-support
 mkdir -p "$dest" "$target/var/lib/ventoy-center" "$target/etc/systemd/system/timers.target.wants"
 chmod 0700 "$dest"
-for name in acceptance.sh support-metadata.sh support-report.sh support-diagnostic.sh support-watch.sh support-version support-url support-ca.crt support-curl.conf support-wget.conf support-cache-url; do
+for name in acceptance.sh support-metadata.sh support-report.sh support-diagnostic.sh support-watch.sh support-version support-url support-url6 support-ca.crt support-curl.conf support-wget.conf support-cache-url; do
     [ ! -f "$src/$name" ] || { cp "$src/$name" "$dest/$name"; chmod 0600 "$dest/$name"; }
 done
 chmod 0700 "$dest/acceptance.sh"

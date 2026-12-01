@@ -37,8 +37,12 @@ autoinstall:
       deployment:
         match:
           macaddress: {{yaml .Machine.MAC}}
-        dhcp4: true
+{{if .PXEIPv6}}        dhcp4: false
+        dhcp6: true
+        accept-ra: true
+{{else}}        dhcp4: true
         dhcp-identifier: mac
+{{end}}
 {{if eq .Request.Username "admin"}}  # Subiquity reserves admin in identity; cloud-init supports an explicit user.
   user-data:
     hostname: {{yaml .Machine.Name}}

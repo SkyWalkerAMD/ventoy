@@ -15,6 +15,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -116,6 +117,37 @@ func serve(path string, staging bool) error {
 	h := &http.Server{Addr: c.Listen, Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	auxiliary := func(server *http.Server, encrypted bool) error {
+		listener, err := net.Listen("tcp", server.Addr)
+		if err != nil {
+			return err
+		}
+		if encrypted {
+			cert, err := tls.LoadX509KeyPair(c.TLSCert, c.TLSKey)
+			if err != nil {
+				listener.Close()
+				return err
+			}
+			server.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
+			listener = tls.NewListener(listener, server.TLSConfig)
+		}
+		go func() {
+			if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("Auxiliary listener %s stopped: %v", server.Addr, err)
+				stop()
+			}
+		}()
+		return nil
+	}
+	var pxe6, cache6 *http.Server
+	if c.PXEIPv6URL != "" && !staging {
+		origin, _ := url.Parse(c.PXEIPv6URL)
+		pxe6 = &http.Server{Addr: origin.Host, Handler: pxeIPv6Handler(h.Handler), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+		if err := auxiliary(pxe6, true); err != nil {
+			return fmt.Errorf("IPv6 PXE controller: %w", err)
+		}
+		defer pxe6.Close()
+	}
 	var cacheServer *http.Server
 	if c.InstallerCacheListen != "" {
 		// Only public, originally signed repository objects use this listener.
@@ -134,6 +166,15 @@ func serve(path string, staging bool) error {
 				stop()
 			}
 		}()
+		if pxe6 != nil {
+			origin, _ := url.Parse(c.PXEIPv6URL)
+			_, port, _ := net.SplitHostPort(c.InstallerCacheListen)
+			cache6 = &http.Server{Addr: net.JoinHostPort(origin.Hostname(), port), Handler: mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 8 << 10}
+			if err := auxiliary(cache6, false); err != nil {
+				return fmt.Errorf("IPv6 installer cache: %w", err)
+			}
+			defer cache6.Close()
+		}
 	}
 	go func() {
 		<-ctx.Done()
@@ -142,6 +183,12 @@ func serve(path string, staging bool) error {
 		h.Shutdown(shutdown)
 		if cacheServer != nil {
 			cacheServer.Shutdown(shutdown)
+		}
+		if pxe6 != nil {
+			pxe6.Shutdown(shutdown)
+		}
+		if cache6 != nil {
+			cache6.Shutdown(shutdown)
 		}
 	}()
 	log.Printf("Ventoy Center %s listening on %s", Version, c.Listen)
@@ -154,6 +201,27 @@ func serve(path string, staging bool) error {
 		return nil
 	}
 	return err
+}
+
+func pxeIPv6Handler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		if p == "/healthz" || p == "/diagnostics/v1/report" || strings.HasPrefix(p, "/pxe/") ||
+			strings.HasPrefix(p, "/bootstrap/") || strings.HasPrefix(p, "/software/v1/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		http.NotFound(w, r)
+	})
+}
+
+func (s *Server) pxeRequestOrigin(r *http.Request) (string, bool) {
+	if r.TLS != nil && s.config.PXEIPv6URL != "" {
+		if local, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && "https://" + local.String() == s.config.PXEIPv6URL {
+			return s.config.PXEIPv6URL, true
+		}
+	}
+	return s.config.PublicURL, false
 }
 
 func (s *Server) Handler() http.Handler {
