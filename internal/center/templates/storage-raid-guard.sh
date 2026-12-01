@@ -84,7 +84,12 @@ while IFS='|' read -r vc_pv vc_vg vc_vg_uuid; do
     fi
 done < "$vc_scope/pvs"
 while read -r vc_node; do
-    if [ "$(blkid -o value -s TYPE "/dev/$vc_node" 2>/dev/null || true)" = LVM2_member ]; then
+    vc_signature=$(blkid -o value -s TYPE "/dev/$vc_node" 2>/dev/null || true)
+    case "$vc_signature" in
+        isw_raid_member|ddf_raid_member|zfs_member|bcache)
+            vc_storage_fail "Unsupported storage metadata on /dev/$vc_node: $vc_signature";;
+    esac
+    if [ "$vc_signature" = LVM2_member ]; then
         grep -Fxq "/dev/$vc_node" "$vc_scope/known-pvs" || vc_storage_fail 'An existing LVM member could not be fully inspected'
     fi
 done < "$vc_nodes"

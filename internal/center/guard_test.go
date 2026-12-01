@@ -116,7 +116,7 @@ func TestLinuxGuardDiskIdentity(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("requires Linux /bin/bash")
 	}
-	for _, mode := range []string{"legacy-virtio", "modern-virtio", "sata", "missing-serial", "wrong-serial", "conflicting-serial", "duplicate-mixed", "duplicate-virtio", "wrong-mac", "wrong-version", "wrong-firmware", "usb", "raid", "claim-rejected", "ubuntu-sata", "ubuntu-binding-failed", "ubuntu-kernel-failed", "ubuntu-duplicate", "ubuntu-raid"} {
+	for _, mode := range []string{"legacy-virtio", "modern-virtio", "sata", "missing-serial", "wrong-serial", "conflicting-serial", "duplicate-mixed", "duplicate-virtio", "wrong-mac", "wrong-version", "wrong-firmware", "usb", "raid", "unsupported-storage", "mount-probe-failed", "claim-rejected", "ubuntu-sata", "ubuntu-binding-failed", "ubuntu-kernel-failed", "ubuntu-duplicate", "ubuntu-raid"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			write := func(name, content string, perm os.FileMode) {
@@ -151,6 +151,8 @@ func TestLinuxGuardDiskIdentity(t *testing.T) {
 			}
 			for _, disk := range []string{"sda", "vda", "vdb"} {
 				write("dev/"+disk, "fixture disk", 0600)
+				write("sys/block/"+disk+"/ro", "0\n", 0600)
+				write("sys/block/"+disk+"/removable", "0\n", 0600)
 			}
 			write("etc/os-release", "ID=centos\nVERSION_ID=7\n", 0600)
 			release := "CentOS Linux release 7.9.2009 (Core)"
@@ -176,7 +178,8 @@ case "$3" in
   esac ;;
  TYPE) echo disk ;;
  TRAN) if [ "$GUARD_TEST_MODE" = usb ]; then echo usb; fi ;;
- FSTYPE) case "$GUARD_TEST_MODE" in raid|ubuntu-raid) echo linux_raid_member;; esac ;;
+ MOUNTPOINT) if [ "$GUARD_TEST_MODE" = mount-probe-failed ]; then exit 2; fi ;;
+ FSTYPE) case "$GUARD_TEST_MODE" in raid|ubuntu-raid) echo linux_raid_member;; unsupported-storage) echo zfs_member;; esac ;;
  *) exit 2 ;;
 esac
 exit 0

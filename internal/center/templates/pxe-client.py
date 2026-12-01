@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 try:
     from urllib.parse import urlsplit
 except ImportError:
@@ -21,6 +22,7 @@ except ImportError:
 SETTINGS = json.loads(base64.b64decode('{{.PXESettings}}').decode('utf-8'))
 CONSOLE_VT = '9'
 CONSOLE_PATH = '/dev/tty' + CONSOLE_VT
+UNSUPPORTED_STORAGE = frozenset(('isw_raid_member', 'ddf_raid_member', 'zfs_member', 'bcache'))
 
 def reserve_console():
     # logind starts autovt@ when changing VTs; masking only getty@ does not
@@ -117,12 +119,20 @@ def inventory(mac):
                 os.path.realpath('/sys/class/block/' + name) ==
                 '/sys/devices/virtual/block/' + name):
             continue
-        serial = row['SERIAL'].strip()
-        fallback = '/sys/block/' + name + '/serial'
-        if not serial and os.path.isfile(fallback):
-            serial = read(fallback)
-        blocked = ''
         location = disk_location(row)
+        serial = row['SERIAL'].strip()
+        for relative in ('device/serial', 'serial'):
+            fallback = '/sys/block/' + name + '/' + relative
+            if not serial and os.path.isfile(fallback):
+                serial = read(fallback)
+        if not serial and row['RO'] == '0' and location == 'internal':
+            try:
+                properties = output(['udevadm', 'info', '--query=property', '--name=/dev/' + name])
+            except subprocess.CalledProcessError:
+                properties = ''
+            serial = next((line.split('=', 1)[1].strip() for line in properties.splitlines()
+                           if line.startswith('ID_SERIAL_SHORT=')), '')
+        blocked = ''
         if location != 'internal':
             blocked = 'External disk or unverified internal connection'
         elif row['RO'] != '0':
@@ -135,13 +145,29 @@ def inventory(mac):
                 blocked = 'Mounted disk'
             elif mounts:
                 blocked = 'Active swap'
-            elif re.search(r'LVM2_member|linux_raid_member', output(['lsblk', '-nr', '-o', 'FSTYPE', '/dev/' + name])):
-                blocked = 'Existing LVM/RAID: prepare storage separately'
+            else:
+                signatures = set(output(['lsblk', '-nr', '-o', 'FSTYPE', '/dev/' + name]).split())
+                if signatures & UNSUPPORTED_STORAGE:
+                    blocked = 'Unsupported storage metadata: ' + ', '.join(sorted(signatures & UNSUPPORTED_STORAGE))
+                elif signatures & {'LVM2_member', 'linux_raid_member'}:
+                    blocked = 'Existing LVM/RAID: prepare storage separately'
         disks.append(dict(name=name,serial=serial,model=row['MODEL'],size=int(row['SIZE']),blocked=blocked,location=location))
     for disk in disks:
         if sum(d['serial'] == disk['serial'] for d in disks) != 1:
             disk['blocked'] = 'Duplicate disk serial'
     return dict(version=2,mac=mac,firmware='uefi' if os.path.isdir('/sys/firmware/efi') else 'bios',disks=disks)
+
+def wait_for_inventory(mac):
+    for attempt in range(4):
+        inv = inventory(mac)
+        if any(d['location'] == 'internal' and d['serial'] for d in inv['disks']):
+            return inv
+        if attempt < 3:
+            print('Waiting for internal storage to enumerate (%d/3)...' % (attempt + 1), file=sys.stderr)
+            time.sleep(3)
+    if not any(d['location'] == 'internal' for d in inv['disks']):
+        raise RuntimeError('No internal disk detected. Check firmware storage settings, the controller driver and disk connections.')
+    return inv
 
 def single_internal_disk(inv):
     disks = [d for d in inv['disks'] if d.get('location') != 'external']
@@ -388,7 +414,7 @@ def main():
     work = tempfile.mkdtemp(prefix='ventoy-pxe-',dir='/tmp')
     write(work + '/ca.crt',SETTINGS['ca'])
     mac = boot_mac()
-    inv = inventory(mac)
+    inv = wait_for_inventory(mac)
     info = api(work,'discover',inv)
     policy = SETTINGS['disk_policy']
     if info.get('disk_policy') != policy:

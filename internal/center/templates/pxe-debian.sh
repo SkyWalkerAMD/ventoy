@@ -44,10 +44,14 @@ inventory() {
     only_blocked=
     only_location=
     disk_count=0
+    detected_internal=0
+    verified_internal=0
     mkdir -p "$work/disks"
+    rm -f "$work"/disks/[0-9]*
     printf '{"version":2,"mac":"%s","firmware":"%s","disks":[' "$mac" "$firmware"
     separator=
     for block in /sys/block/*; do
+        [ -r "$block/size" ] || continue
         name=${block##*/}
         case "$name" in loop*|ram*|zram*|sr*|fd*|dm-*|md*) continue;; esac
         case "$name" in ''|*[!A-Za-z0-9_-]*) fail 'Unexpected block device name';; esac
@@ -91,7 +95,11 @@ inventory() {
             if [ -f "$work/active-swap" ]; then storage_blocked='Active swap'; rm -f "$work/active-swap"; fi
             for holder in "$node"/holders/*; do [ ! -e "$holder" ] || storage_blocked='Active RAID or LVM'; done
             fs=$(blkid -o value -s TYPE "$dev" || true)
-            case "$fs" in LVM2_member|linux_raid_member) storage_blocked='Existing LVM or RAID';; esac
+            case "$fs" in
+                isw_raid_member|ddf_raid_member|zfs_member|bcache)
+                    [ -n "$blocked" ] || blocked="Unsupported storage metadata: $fs";;
+                LVM2_member|linux_raid_member) storage_blocked='Existing LVM or RAID';;
+            esac
         done
         # A rebuild may replace old LVM/RAID, never a mounted/read-only disk.
         [ -n "$blocked" ] || blocked=$storage_blocked
@@ -104,6 +112,12 @@ inventory() {
             only_serial=$disk_serial
             only_blocked=$blocked
             only_location=$location
+        fi
+        if [ "$location" = internal ]; then
+            detected_internal=$((detected_internal + 1))
+            if [ -n "$disk_serial" ]; then
+                verified_internal=$((verified_internal + 1))
+            fi
         fi
         printf '%s{"name":"%s","serial":' "$separator" "$name"
         json_string "$disk_serial"
@@ -278,6 +292,17 @@ printf '%s\n' "$mac" | grep -Eq '^[0-9a-f]{2}(:[0-9a-f]{2}){5}$' || fail 'Invali
 grep -qx "$mac" /sys/class/net/*/address || fail 'Boot MAC does not belong to this machine'
 firmware=bios; [ ! -d /sys/firmware/efi ] || firmware=uefi
 inventory > "$work/before.json"
+attempt=1
+while [ "$verified_internal" -eq 0 ] && [ "$attempt" -le 3 ]; do
+    printf 'Waiting for internal storage to enumerate (%s/3)...\n' "$attempt" >&2
+    sleep 3
+    inventory > "$work/before.json"
+    attempt=$((attempt + 1))
+done
+if [ "$detected_internal" -eq 0 ]; then
+    open_console
+    fail 'No verified internal disk detected. Check firmware storage settings, the controller driver and disk connections.'
+fi
 cp "$work/before.json" "$work/request.json"
 api discover
 ticket=$(sed -n 's/^ticket=//p' "$work/response")
@@ -307,6 +332,9 @@ if [ -z "$serial" ]; then
         [ -z "$automatic" ] || fail 'Controller and client selected different disks'
         choose_disk
     else
+        if [ "$internal_count" -eq 1 ] && [ "$only_location" = internal ] && [ -n "$only_blocked" ]; then
+            fail "$only_blocked"
+        fi
         [ "$internal_count" -eq 1 ] && [ "$only_location" = internal ] && [ -z "$only_blocked" ] || fail 'A single usable internal disk is required'
         [ "$automatic" = "$only_serial" ] || fail 'Controller and client selected different disks'
         serial=$automatic

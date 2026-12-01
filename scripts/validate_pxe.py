@@ -199,6 +199,17 @@ with patch.object(client, "output", side_effect=fake_output), patch.object(clien
             return fake_output(args)
         with patch.object(client, "output", side_effect=blocked):
             assert client.inventory(mac)["disks"][0]["blocked"]
+    for signature in ('isw_raid_member', 'ddf_raid_member', 'zfs_member', 'bcache'):
+        with patch.object(client, 'output', side_effect=lambda args: signature if 'FSTYPE' in args else fake_output(args)):
+            assert client.inventory(mac)['disks'][0]['blocked'] == 'Unsupported storage metadata: ' + signature
+
+    def missing_lsblk_serial(args):
+        if args[0] == 'udevadm':
+            return 'ID_SERIAL_SHORT=DISK-ONE'
+        return fake_output(args).replace('SERIAL="DISK-ONE"', 'SERIAL=""')
+
+    with patch.object(client, 'output', side_effect=missing_lsblk_serial), patch.object(client.os.path, 'isfile', return_value=False):
+        assert client.inventory(mac)['disks'][0]['serial'] == 'DISK-ONE'
 
     # lsblk marks swap as [SWAP]; a real mount must still take precedence.
     for mounts, reason in [('[SWAP]', 'Active swap'),
@@ -251,6 +262,18 @@ for transport, removable, path, location in [
         assert client.disk_location(dict(NAME="sda", TRAN=transport, RM=removable)) == location
 
 assert client.single_internal_disk(inv) == "DISK-ONE"
+initial = dict(inv, disks=[])
+with patch.object(client, 'inventory', side_effect=[initial, initial, inv]), patch.object(client.time, 'sleep') as delay:
+    assert client.wait_for_inventory(mac) == inv
+    assert delay.call_count == 2
+with patch.object(client, 'inventory', return_value=initial), patch.object(client.time, 'sleep') as delay:
+    try:
+        client.wait_for_inventory(mac)
+    except RuntimeError as error:
+        assert 'controller driver' in str(error)
+    else:
+        raise AssertionError('missing disk was accepted')
+    assert delay.call_count == 3
 external = dict(name="sdb",serial="USB",model="USB disk",size=1000,blocked="USB",location="external")
 assert client.single_internal_disk(dict(inv, disks=inv["disks"]+[external])) == "DISK-ONE"
 for disks in ([], [external],

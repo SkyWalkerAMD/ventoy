@@ -14,7 +14,7 @@ import (
 	"strings"
 )
 
-const Version = "0.3.0-alpha.66"
+const Version = "0.3.0-alpha.67"
 
 type Config struct {
 	Listen                    string         `json:"listen"`
