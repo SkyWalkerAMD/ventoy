@@ -614,7 +614,8 @@ func (s *Server) pxeInstall(w http.ResponseWriter, r *http.Request) {
 			st.Jobs = append(st.Jobs, job)
 			j = &st.Jobs[len(st.Jobs)-1]
 		}
-		files, err := s.renderFiles(*j)
+		origin, ipv6 := s.pxeRequestOrigin(r)
+		files, err := s.renderFilesAt(*j, origin, ipv6)
 		if err != nil {
 			return err
 		}

@@ -34,7 +34,7 @@ def main():
     if not a.keyring.startswith('/') or root not in key.resolve().parents or not key.is_file() or re.search(r'[\s\[\]]', a.keyring):
         raise ValueError('Invalid keyring')
     url = urlsplit(a.cache_url)
-    if re.search(r'[\s\[\]";]', a.cache_url) or url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password or url.query or url.fragment or url.path != '/installer-cache':
+    if re.search(r'[\s";]', a.cache_url) or url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password or url.query or url.fragment or url.path != '/installer-cache':
         raise ValueError('Invalid cache URL')
     work = Path(tempfile.mkdtemp(prefix='ventoy-warm-', dir=str(root/'var/tmp')))
     inside = '/' + str(work.relative_to(root))

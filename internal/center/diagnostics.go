@@ -49,6 +49,8 @@ func redactReport(text string) string {
 func classifyReport(text string) (string, string) {
 	t := strings.ToLower(text)
 	for _, row := range [][3]string{
+		{"storage", "no (verified )?internal disk detected|missing or unsupported (disk_)?serial|target disk not uniquely identified", "检查固件能否识别磁盘、安装内核是否含控制器驱动，以及磁盘序列号能否读取。"},
+		{"storage", "unsupported storage metadata|hardware or mount state changed|read-only or removable target rejected", "查看报错中的磁盘和存储元数据，复核挂载、只读状态及阵列成员，再重试安装。"},
 		{"storage", "existing lvm|lvm.*(conflict|fail)|raid members require|unselected disk|mounted disk|storage spanning|vgchange.*fail|partman.*fail|block-meta.*fail", "核对目标盘及旧 LVM/RAID 成员；只有所选磁盘全部覆盖旧存储时才能重建。"},
 		{"network", "could not resolve|failed to download|403 forbidden|404 not found|connection refused|certificate verify|network is unreachable", "检查部署网卡地址、中心依赖缓存和软件源；先修复下载问题，再重新进入安装器。"},
 		{"bootloader", "grub-install|efibootmgr|failed.*bootloader|bootloader.*failed", "核对 UEFI/BIOS 模式、EFI 分区与引导程序安装日志。"},

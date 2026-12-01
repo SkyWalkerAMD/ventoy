@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -32,14 +33,23 @@ const installerDownloadTimeout = 10 * time.Minute
 var cacheObjectRE = regexp.MustCompile(`^[a-f0-9]{64}\.data$`)
 
 func (s *Server) cacheRenderSettings(d *renderData) {
+	s.cacheRenderSettingsAt(d, false)
+}
+
+func (s *Server) cacheRenderSettingsAt(d *renderData, ipv6 bool) {
 	if s.config.InstallerCacheDir == "" || s.config.InstallerCacheURL == "" {
 		return
 	}
-	d.InstallerCache = s.config.InstallerCacheURL + "/installer-cache"
-	u, err := url.Parse(d.InstallerCache)
+	u, err := url.Parse(s.config.InstallerCacheURL)
 	if err != nil {
 		return
 	}
+	if ipv6 {
+		origin, _ := url.Parse(s.config.PXEIPv6URL)
+		u.Host = net.JoinHostPort(origin.Hostname(), u.Port())
+	}
+	u.Path = "/installer-cache"
+	d.InstallerCache = u.String()
 	d.CacheHost = u.Host
 	d.CacheDirectory = u.Path + "/debian"
 	if d.Target.Archived {

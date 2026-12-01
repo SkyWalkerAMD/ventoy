@@ -247,3 +247,20 @@ func TestDiagnosticCapabilityRedactionAndObservationDoesNotChangeJob(t *testing.
 		t.Fatal("ordinary storage inventory masked real failure")
 	}
 }
+
+func TestDiskDetectionReportsUseStorageGuidance(t *testing.T) {
+	for _, reason := range []string{
+		"No internal disk detected. Check firmware storage settings",
+		"No verified internal disk detected",
+		"Missing or unsupported disk_serial",
+		"Unsupported storage metadata: isw_raid_member",
+		"Target disk not uniquely identified",
+		"Hardware or mount state changed before authorization",
+		"Read-only or removable target rejected",
+	} {
+		category, advice := classifyReport(reason)
+		if category != "storage" || advice == "" {
+			t.Errorf("%q: expected storage guidance, got %q, %q", reason, category, advice)
+		}
+	}
+}

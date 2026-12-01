@@ -263,6 +263,13 @@ for transport, removable, path, location in [
 
 assert client.single_internal_disk(inv) == "DISK-ONE"
 initial = dict(inv, disks=[])
+v4, v6 = 'https://192.0.2.2:26080/pxe/entry', 'https://[2001:db8::2]:26080/pxe/entry'
+with patch.object(client.socket, 'create_connection', side_effect=[client.socket.error(), io.BytesIO()]) as connect:
+    assert client.preferred_controller(v4, v6) == v6
+    assert [call.args[0] for call in connect.call_args_list] == [('192.0.2.2', 26080), ('2001:db8::2', 26080)]
+with patch.dict(client.SETTINGS, url=v6), patch.object(client, 'output', return_value='2001:db8::2 dev eno1') as route, patch.object(client, 'read', side_effect=['', mac]):
+    assert client.boot_mac() == mac
+    route.assert_called_once_with(['ip', '-6', '-o', 'route', 'get', '2001:db8::2'])
 with patch.object(client, 'inventory', side_effect=[initial, initial, inv]), patch.object(client.time, 'sleep') as delay:
     assert client.wait_for_inventory(mac) == inv
     assert delay.call_count == 2
@@ -307,6 +314,22 @@ for values in (["q"], ["99", "", "-1"], ["1", "q"], ["1", "no"], ["1", "NO"], ["
         else:
             raise AssertionError("invalid confirmation accepted")
 
+# A timeout must identify the unanswered prompt.
+with patch.object(client.select, "select", return_value=([], [], [])):
+    for phase in ("filesystem selection", "target disk selection", "RAID member selection", "erase confirmation"):
+        try:
+            client.prompt(io.StringIO(), phase)
+        except RuntimeError as exc:
+            assert str(exc) == "Console confirmation timed out during %s on tty9" % phase
+        else:
+            raise AssertionError("console timeout accepted")
+
+with patch.object(client.os, "open", return_value=87) as tty, patch.object(client.os, "write") as write, patch.object(client.os, "close") as close:
+    client.announce_console()
+    assert tty.call_args.args[0] == "/dev/tty1"
+    assert b"Ctrl+Alt+F9" in write.call_args.args[1]
+    close.assert_called_once_with(87)
+
 # Real tty input must remain readable when two lines arrive together, as with
 # KVM paste or a duplicated Enter. A buffered reader can consume the second
 # line while select() waits on an empty fd for ten minutes.
@@ -320,9 +343,9 @@ if os.name == "posix":
         try:
             os.write(master, b"1\n\nyes\n")
             with patch.object(client.select, "select", side_effect=lambda r,w,e,t: real_select(r,w,e,1)):
-                assert client.prompt(terminal) == "1"
-                assert client.prompt(terminal) == ""
-                assert client.prompt(terminal) == "yes"
+                assert client.prompt(terminal, "test input") == "1"
+                assert client.prompt(terminal, "test input") == ""
+                assert client.prompt(terminal, "test input") == "yes"
         finally:
             terminal.close()
     finally:
@@ -340,7 +363,7 @@ for answers in (['q'], ['ntfs', 'ext4;reboot', 'bogus']):
         else: raise AssertionError('Invalid filesystem accepted')
 
 # A failed confirmation must never issue or claim an install job.
-with patch.dict(client.SETTINGS, disk_policy="console"), patch.object(client, "boot_mac", return_value=mac), patch.object(client, "inventory", return_value=inv), patch.object(client.tempfile, "mkdtemp", return_value="/mock"), patch.object(client, "write"), patch.object(client, "api", return_value=dict(ticket="ticket", preset_disk="", disk_policy="console")) as request, patch.object(client, "reserve_console"), patch.object(client, "Console", return_value=io.StringIO()), patch.object(client, "prompt", side_effect=["", "1", "", "", ""]), patch.object(client.subprocess, "check_call") as execute, patch.object(client.os, "umask"):
+with patch.dict(client.SETTINGS, disk_policy="console"), patch.object(client, "boot_mac", return_value=mac), patch.object(client, "inventory", return_value=inv), patch.object(client.tempfile, "mkdtemp", return_value="/mock"), patch.object(client, "write"), patch.object(client, "api", return_value=dict(ticket="ticket", preset_disk="", disk_policy="console")) as request, patch.object(client, "announce_console"), patch.object(client, "reserve_console"), patch.object(client, "Console", return_value=io.StringIO()), patch.object(client, "prompt", side_effect=["", "1", "", "", ""]), patch.object(client.subprocess, "check_call") as execute, patch.object(client.os, "umask"):
     try:
         client.main()
     except RuntimeError as exc:
@@ -370,7 +393,7 @@ for scenario in ("automatic", "xfs", "preset", "changed-before-issue", "changed-
     if scenario == "changed-before-issue": inventories[1] = different
     if scenario == "changed-before-guard": inventories[2] = different
     if scenario in ("multi-disk", "preset"): inventories = [different] * 3
-    with patch.dict(client.SETTINGS, disk_policy="single-internal"), patch.object(client, "boot_mac", return_value=mac), patch.object(client, "inventory", side_effect=inventories), patch.object(client.tempfile, "mkdtemp", return_value="/mock"), patch.object(client, "write", side_effect=lambda p, s: writes.update({p:s})), patch.object(client, "api", side_effect=fake_api), patch.object(client.subprocess, "check_call") as execute, patch.object(client.os, "unlink"), patch.object(client.os, "umask"), patch.object(client, "Console") as console, patch.object(client, "prompt", return_value="2" if scenario == "xfs" else "") as prompt, patch.object(client.subprocess, "call"), patch.object(client, "reserve_console") as reserve:
+    with patch.dict(client.SETTINGS, disk_policy="single-internal"), patch.object(client, "boot_mac", return_value=mac), patch.object(client, "inventory", side_effect=inventories), patch.object(client.tempfile, "mkdtemp", return_value="/mock"), patch.object(client, "write", side_effect=lambda p, s: writes.update({p:s})), patch.object(client, "api", side_effect=fake_api), patch.object(client.subprocess, "check_call") as execute, patch.object(client.os, "unlink"), patch.object(client.os, "umask"), patch.object(client, "Console") as console, patch.object(client, "prompt", return_value="2" if scenario == "xfs" else "") as prompt, patch.object(client.subprocess, "call"), patch.object(client, "announce_console"), patch.object(client, "reserve_console") as reserve:
         if scenario not in ("automatic", "xfs", "preset"):
             try:
                 client.main()
@@ -419,7 +442,7 @@ for scenario in ("single", "second", "blocked-first", "bad-choice", "cancel", "b
     inventories = [local_inv] * 3
     if scenario == 'changed': inventories[1] = dict(local_inv, disks=[second])
     success = scenario in ('single', 'second', 'blocked-first', 'bad-choice')
-    with patch.dict(client.SETTINGS, disk_policy='single-or-console'), patch.object(client, 'boot_mac', return_value=mac), patch.object(client, 'inventory', side_effect=inventories), patch.object(client.tempfile, 'mkdtemp', return_value='/mock'), patch.object(client, 'write', side_effect=lambda p,s: writes.update({p:s})), patch.object(client, 'api', side_effect=local_api), patch.object(client.subprocess, 'check_call') as execute, patch.object(client.subprocess, 'call'), patch.object(client.os, 'unlink'), patch.object(client.os, 'umask'), patch.object(client, 'Console', return_value=io.StringIO()) as console, patch.object(client, 'prompt', side_effect=answers) as prompt, patch.object(client, 'reserve_console'):
+    with patch.dict(client.SETTINGS, disk_policy='single-or-console'), patch.object(client, 'boot_mac', return_value=mac), patch.object(client, 'inventory', side_effect=inventories), patch.object(client.tempfile, 'mkdtemp', return_value='/mock'), patch.object(client, 'write', side_effect=lambda p,s: writes.update({p:s})), patch.object(client, 'api', side_effect=local_api), patch.object(client.subprocess, 'check_call') as execute, patch.object(client.subprocess, 'call'), patch.object(client.os, 'unlink'), patch.object(client.os, 'umask'), patch.object(client, 'Console', return_value=io.StringIO()) as console, patch.object(client, 'prompt', side_effect=answers) as prompt, patch.object(client, 'announce_console'), patch.object(client, 'reserve_console'):
         if success:
             client.main()
             assert calls == ['discover', 'install']
@@ -447,7 +470,7 @@ for reason in ('Existing LVM/RAID: prepare storage separately', 'Active swap'):
             return dict(installer='autoinstall',config=selected_source,preinstall='checked-rebuild-guard',install_failure='pass\n')
         inventories=[old_inv]*3
         if scenario=='changed':inventories[1]=inv
-        with patch.dict(client.SETTINGS,disk_policy='single-or-console'), patch.object(client,'boot_mac',return_value=mac), patch.object(client,'inventory',side_effect=inventories), patch.object(client.tempfile,'mkdtemp',return_value='/mock'), patch.object(client,'write'), patch.object(client,'api',side_effect=rebuild_api), patch.object(client.subprocess,'check_call') as execute, patch.object(client.subprocess,'call'), patch.object(client.os,'unlink'), patch.object(client.os,'umask'), patch.object(client,'Console',return_value=io.StringIO()), patch.object(client,'prompt',side_effect=['','1','no' if scenario=='cancel' else 'yes']), patch.object(client,'reserve_console'):
+        with patch.dict(client.SETTINGS,disk_policy='single-or-console'), patch.object(client,'boot_mac',return_value=mac), patch.object(client,'inventory',side_effect=inventories), patch.object(client.tempfile,'mkdtemp',return_value='/mock'), patch.object(client,'write'), patch.object(client,'api',side_effect=rebuild_api), patch.object(client.subprocess,'check_call') as execute, patch.object(client.subprocess,'call'), patch.object(client.os,'unlink'), patch.object(client.os,'umask'), patch.object(client,'Console',return_value=io.StringIO()), patch.object(client,'prompt',side_effect=['','1','no' if scenario=='cancel' else 'yes']), patch.object(client,'announce_console'), patch.object(client,'reserve_console'):
             if scenario=='rebuild':
                 client.main()
                 assert calls==['discover','install']

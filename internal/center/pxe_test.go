@@ -2,8 +2,11 @@ package center
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -37,6 +40,74 @@ func pxeFixture(t *testing.T, profile string, legacyPolicy ...string) (*Server, 
 }
 func pxeInventory() PXEInventory {
 	return PXEInventory{Version: pxeInventoryVersion, MAC: "02:00:00:00:01:01", Firmware: "uefi", Disks: []PXEDisk{{Name: "sda", Serial: "DISK-DEMO-001", Model: "Test disk", Size: 128 << 30, Location: "internal"}}}
+}
+
+func TestPXEIPv6UsesBoundOriginForBootstrap(t *testing.T) {
+	for _, profile := range []string{"ubuntu-22.04", "centos-7.9", "debian-13"} {
+		t.Run(profile, func(t *testing.T) {
+			policy := pxeConsole
+			if profile == "debian-13" {
+				policy = pxeLocalSelection
+			}
+			s, entry := pxeFixture(t, profile, policy)
+			s.config.PXEIPv6URL = "https://[2001:db8::2]:26080"
+			s.config.InstallerCacheDir = t.TempDir()
+			s.config.InstallerCacheURL = "http://192.0.2.2:26081"
+			id := ""
+			if profile == "debian-13" {
+				b, _ := json.Marshal(pxeInventory())
+				d := httptest.NewRequest("POST", "/pxe/"+entry.ID+"/discover", bytes.NewReader(b))
+				d.Header.Set("Authorization", "Bearer "+entry.Token)
+				d.Header.Set("Accept", "text/x-ventoy-preseed")
+				response := httptest.NewRecorder()
+				s.Handler().ServeHTTP(response, d)
+				mustCode(t, response, 200)
+				for _, line := range strings.Split(response.Body.String(), "\n") {
+					if strings.HasPrefix(line, "ticket=") {
+						id = strings.TrimPrefix(line, "ticket=")
+					}
+				}
+			} else {
+				id = pxeTicket(t, s, entry, pxeInventory())["ticket"]
+			}
+			if id == "" {
+				t.Fatal("missing discovery ticket")
+			}
+			body, _ := json.Marshal(map[string]string{"ticket": id, "disk_serial": "DISK-DEMO-001", "confirmation": "ERASE DISK-DEMO-001"})
+			r := httptest.NewRequest("POST", s.config.PXEIPv6URL+"/pxe/"+entry.ID+"/install", bytes.NewReader(body))
+			r.Header.Set("Authorization", "Bearer "+entry.Token)
+			if profile == "debian-13" {
+				r.Header.Set("Accept", "text/x-ventoy-preseed")
+			}
+			if _, ipv6 := s.pxeRequestOrigin(r); ipv6 {
+				t.Fatal("Host header alone changed the job controller")
+			}
+			r = r.WithContext(context.WithValue(r.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.ParseIP("2001:db8::2"), Port: 26080}))
+			w := httptest.NewRecorder()
+			pxeIPv6Handler(s.Handler()).ServeHTTP(w, r)
+			mustCode(t, w, 200)
+			job := s.store.snapshot().Jobs[0]
+			files, err := s.renderFilesAt(job, s.config.PXEIPv6URL, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(files["preinstall.sh"], s.config.PXEIPv6URL+"/bootstrap/"+job.ID+"/event") {
+				t.Fatal("installation claim fell back to IPv4")
+			}
+			if profile == "ubuntu-22.04" && (!strings.Contains(files["user-data"], "dhcp6: true") || !strings.Contains(files["user-data"], "http://[2001:db8::2]:26081/installer-cache")) {
+				t.Fatal("Ubuntu IPv6 configuration or cache missing")
+			}
+			if profile == "centos-7.9" && !strings.Contains(files["kickstart.cfg"], "--noipv4 --ipv6=auto") {
+				t.Fatal("Kickstart IPv6 network configuration missing")
+			}
+			if profile == "debian-13" && !strings.Contains(w.Body.String(), "[2001:db8::2]:26081") {
+				t.Fatal("Debian IPv6 cache missing in preseed response")
+			}
+			admin := httptest.NewRecorder()
+			pxeIPv6Handler(s.Handler()).ServeHTTP(admin, httptest.NewRequest("GET", "/api/overview", nil))
+			mustCode(t, admin, 404)
+		})
+	}
 }
 func pxeTicket(t *testing.T, s *Server, e PrivatePXEEntry, inv PXEInventory) map[string]string {
 	t.Helper()

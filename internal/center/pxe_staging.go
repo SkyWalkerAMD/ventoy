@@ -28,7 +28,11 @@ func (s *Server) renderPXEFiles(e PrivatePXEEntry) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	settings, _ := json.Marshal(map[string]string{"url": s.config.PublicURL + "/pxe/" + e.ID, "token": e.Token, "ca": string(s.ca), "iso": path.Base(e.ISO), "installer": p.Installer, "disk_policy": policy})
+	url6 := ""
+	if s.config.PXEIPv6URL != "" {
+		url6 = s.config.PXEIPv6URL + "/pxe/" + e.ID
+	}
+	settings, _ := json.Marshal(map[string]string{"url": s.config.PublicURL + "/pxe/" + e.ID, "url6": url6, "token": e.Token, "ca": string(s.ca), "iso": path.Base(e.ISO), "installer": p.Installer, "disk_policy": policy})
 	d := renderData{Target: p, PXEMenu: true, PXEISO: path.Base(e.ISO), PXESettings: base64.StdEncoding.EncodeToString(settings), OfflineMedia: debianDVD(p, e.ISO)}
 	s.cacheRenderSettings(&d)
 	if p.Installer == "preseed" {
@@ -37,6 +41,12 @@ func (s *Server) renderPXEFiles(e PrivatePXEEntry) (map[string]string, error) {
 			return nil, err
 		}
 		d.Base = s.config.PublicURL + "/pxe/" + e.ID
+		d.PXEBase6 = url6
+		if url6 != "" {
+			// The selected response sets the mirror after determining the
+			// controller address family. Early preseed cannot assume IPv4.
+			d.InstallerCache = ""
+		}
 		d.Token = e.Token
 		d.CA = string(s.ca)
 		client, err := render("pxe-debian.sh", d)

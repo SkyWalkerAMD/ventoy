@@ -11,14 +11,16 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
-const Version = "0.3.0-alpha.67"
+const Version = "0.3.0-alpha.68"
 
 type Config struct {
 	Listen                    string         `json:"listen"`
 	PublicURL                 string         `json:"public_url"`
+	PXEIPv6URL               string         `json:"pxe_ipv6_url,omitempty"`
 	DataDir                   string         `json:"data_dir"`
 	ISODir                    string         `json:"iso_dir"`
 	PackageDir                string         `json:"package_dir"`
@@ -166,6 +168,18 @@ func loadConfig(path string) (Config, error) {
 	}
 	if (c.TLSCert == "") != (c.TLSKey == "") {
 		return c, errors.New("both TLS certificate and key are required")
+	}
+	if c.PXEIPv6URL != "" {
+		v6, err := url.Parse(c.PXEIPv6URL)
+		if err != nil || v6.Scheme != "https" || v6.User != nil || v6.Path != "" || v6.RawQuery != "" || v6.ForceQuery || v6.Fragment != "" || v6.Port() == "" {
+			return c, errors.New("pxe_ipv6_url must be a bracketed IPv6 HTTPS origin with an explicit port")
+		}
+		ip := net.ParseIP(v6.Hostname())
+		port, err := strconv.Atoi(v6.Port())
+		if ip == nil || ip.To4() != nil || (!ip.IsGlobalUnicast() && !ip.IsLoopback()) || err != nil || port < 1 || port > 65535 || u.Scheme != "https" || c.TLSCert == "" {
+			return c, errors.New("pxe_ipv6_url requires an IPv6 unicast HTTPS address and controller TLS")
+		}
+		c.PXEIPv6URL = "https://" + net.JoinHostPort(ip.String(), strconv.Itoa(port))
 	}
 	if !loopback(host) && c.TLSCert == "" {
 		return c, errors.New("non-loopback listener requires a TLS certificate and key")

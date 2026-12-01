@@ -26,6 +26,7 @@ if systemctl list-jobs --no-legend --no-pager 2>/dev/null | grep -Eq 'cloud-(ini
     printf '\nVentoy installation report | %s | %s\n' "$release" "$mode"
     printf 'Booted installed system: %s | kernel %s | root filesystem %s\n' "$(hostname)" "$kernel" "$rootfs"
     ip -4 -o addr show scope global 2>/dev/null | awk '{print "IPv4: " $2 " " $4}'
+    ip -6 -o addr show scope global 2>/dev/null | awk '{print "IPv6: " $2 " " $4}'
     printf 'First-boot initialization: %s\n' "$initializing"
     if [ "$mode" = automatic ]; then
         if [ -f "$state/automatic-checks" ]; then
