@@ -122,7 +122,8 @@ jobs:
                 apt-get update -qq
                 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 systemd openssh-server openssh-client sudo
               else
-                dnf -y install python3 rpm-build createrepo_c
+                # BaseOS and AppStream mirrors can expose different rpm builds during sync.
+                dnf -y --refresh --nobest install python3 rpm-build createrepo_c
               fi
               mkdir -p /run
               touch /run/ventoy-policy-disposable-root

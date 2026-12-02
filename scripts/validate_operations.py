@@ -57,6 +57,13 @@ class Lifecycle(unittest.TestCase):
         self.restore_net=mock.patch.object(self.r,'restore_network');self.restore_net.start();self.addCleanup(self.restore_net.stop)
         self.native_view=mock.patch.object(self.r,'native_view',return_value={'config':{'dhcp_mode':4,'sb_level':0},'images':{'test.iso':{'auto_scripts':['old script']}}});self.native_view.start();self.addCleanup(self.native_view.stop)
 
+    def test_low_space_leaves_services_running(self):
+        with mock.patch.object(release.shutil, 'disk_usage', return_value=SimpleNamespace(free=1)):
+            with self.assertRaisesRegex(RuntimeError, 'available'):
+                self.r.activate()
+        self.assertFalse((self.r.dir/'backup').exists())
+        self.assertFalse(any(call[:2] == ['systemctl', 'stop'] for call in self.calls))
+
     def test_publish_and_rollback_preserve_jobs_and_modes(self):
         self.binary.chmod(0o755)
         self.setup.chmod(0o700)

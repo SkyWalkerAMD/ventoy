@@ -2,6 +2,7 @@
 set -euo pipefail
 umask 077
 work=/var/lib/ventoy-center-bootstrap
+state=/var/lib/ventoy-center
 install -d -m 0700 "$work"
 printf '%s' {{sh (b64 .CA)}} | base64 -d > "$work/ca.crt"
 request() {
@@ -23,6 +24,32 @@ request() {
     done
 }
 event() { request -H 'Content-Type: application/json' --data "{\"state\":\"$1\"}" {{sh (printf "%s/event" .Base)}}; }
+finish_completion() {
+    local completion_state=$1 attempt
+    for attempt in 1 2 3; do
+        if [ -f "$state/completion-confirmed" ] || vc_request_deadline=15 vc_request_attempts=1 event "$completion_state" >/dev/null; then
+            printf '%s\n' "$completion_state" > "$state/completion-confirmed.next"
+            mv -f "$state/completion-confirmed.next" "$state/completion-confirmed"
+            if [ -f /usr/local/lib/ventoy-install-support/support-report.sh ]; then
+                /bin/sh /usr/local/lib/ventoy-install-support/support-report.sh || true
+            fi
+            systemctl disable ventoy-center-bootstrap.service
+            rm -f -- "$work/connection.json" "$work/node.rpm" "$work/node.deb" "$work/ca.crt"
+            rm -f -- /usr/local/sbin/ventoy-center-bootstrap
+            return 0
+        fi
+        [ "$attempt" = 3 ] || sleep 5
+    done
+    printf 'Ventoy local checks passed; center completion is pending. The next boot will retry.\n' >&2
+    return 0
+}
+if [ -f "$state/automatic-checks" ]; then
+    saved_completion=$(sed -n 's/^completion=//p' "$state/automatic-checks")
+    case "$saved_completion" in
+        installed|enrolled) finish_completion "$saved_completion"; exit 0;;
+        *) exit 1;;
+    esac
+fi
 report_first_boot_failure() {
     local rc=$1
     trap - ERR
@@ -77,16 +104,9 @@ stage=node-install
 fyhocsys-node enroll --file "$work/connection.json"
 fyhocsys-node check
 systemctl is-active --quiet fyhocsys-node.service
-stage=controller-enrolled
-event enrolled
-{{else}}stage=controller-installed
-event installed
 {{end}}trap - ERR
-mkdir -p /var/lib/ventoy-center
-printf 'boot=%s\nchecks=ssh,filesystem,kernel,update-policy,account\n' "$(cat /proc/sys/kernel/random/boot_id)" > /var/lib/ventoy-center/automatic-checks
-if [ -f /usr/local/lib/ventoy-install-support/support-report.sh ]; then
-    /bin/sh /usr/local/lib/ventoy-install-support/support-report.sh || true
-fi
-systemctl disable ventoy-center-bootstrap.service
-rm -f -- "$work/connection.json" "$work/node.rpm" "$work/node.deb" "$work/ca.crt"
-rm -f -- /usr/local/sbin/ventoy-center-bootstrap
+completion_state={{if .Enroll}}enrolled{{else}}installed{{end}}
+mkdir -p "$state"
+printf 'boot=%s\nchecks=ssh,filesystem,kernel,update-policy,account\ncompletion=%s\n' "$(cat /proc/sys/kernel/random/boot_id)" "$completion_state" > "$state/automatic-checks.next"
+mv -f "$state/automatic-checks.next" "$state/automatic-checks"
+finish_completion "$completion_state"

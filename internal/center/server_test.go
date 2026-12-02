@@ -158,11 +158,22 @@ func TestSingleUseClaimSurvivesRestart(t *testing.T) {
 		t.Fatal("missing private connection")
 	}
 	mustCode(t, request(s, "POST", "/bootstrap/"+j.ID+"/event", j.Token, map[string]string{"state": "enrolled"}), 200)
+	reopened, err := NewServer(s.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustCode(t, request(reopened, "POST", "/bootstrap/"+j.ID+"/event", j.Token, map[string]string{"state": "enrolled"}), 200)
+	mustCode(t, request(s, "POST", "/bootstrap/"+j.ID+"/event", j.Token, map[string]string{"state": "enrolled"}), 200)
+	mustCode(t, request(s, "POST", "/bootstrap/"+j.ID+"/event", j.Token, map[string]string{"state": "failed"}), 401)
+	mustCode(t, request(s, "POST", "/bootstrap/"+j.ID+"/event", "wrong", map[string]string{"state": "enrolled"}), 401)
 	mustCode(t, request(s, "GET", "/bootstrap/"+j.ID+"/connection", j.Token, nil), 401)
 	state := s.store.snapshot()
 	done := findJob(&state, j.ID)
 	if done.Token != "" || len(done.Request.Connection) != 0 || done.Request.Password != "" || done.Request.PasswordHash != "" {
 		t.Fatal("terminal task retained provisioning secrets")
+	}
+	if done.Events[len(done.Events)-2].State == "enrolled" {
+		t.Fatal("completion retry added a second event")
 	}
 }
 

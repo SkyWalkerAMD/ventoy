@@ -1,6 +1,7 @@
 package center
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -28,6 +29,32 @@ type InstallationReport struct {
 var reportIDRE = regexp.MustCompile(`^[a-f0-9]{32}$`)
 var reportSecretLine = regexp.MustCompile(`(?i)authorization|bearer\s|password|passwd|token|secret|--key|ssh-(rsa|ed25519)|private.key|\$[1256y]\$`)
 var reportEncoded = regexp.MustCompile(`[A-Za-z0-9+/=_-]{160,}`)
+
+func resultReportID(text string, metadata map[string]string) string {
+	if metadata["node_id"] == "" || metadata["boot_id"] == "" {
+		return ""
+	}
+	// Keep real state changes, while ignoring timestamps, log noise and RAID
+	// resync percentages that would turn periodic observations into new boots.
+	var summary []string
+	for _, line := range strings.Split(text, "\n") {
+		for _, prefix := range []string{"Booted installed system:", "IPv4:", "IPv6:", "Automatic installation checks:", "Center completion:", "Kernel lock and automatic updates:", "Setup:", "Setup result:"} {
+			if strings.HasPrefix(line, prefix) {
+				summary = append(summary, line)
+				break
+			}
+		}
+	}
+	if len(summary) == 0 {
+		return ""
+	}
+	raw, _ := json.Marshal(struct {
+		Metadata map[string]string
+		Summary  []string
+	}{metadata, summary})
+	sum := sha256.Sum256(raw)
+	return fmt.Sprintf("%x", sum[:16])
+}
 
 func redactReport(text string) string {
 	var out []string
@@ -101,17 +128,27 @@ func (s *Server) receiveInstallationReport(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	category, advice := classifyReport(text)
+	metadata := reportMetadata(text)
+	id := randomID(16)
 	if kind == "result" {
 		category, advice = "result", "区分已从硬盘启动、自动检查通过、setup 待执行与 setup 已完成。"
+		if stable := resultReportID(text, metadata); stable != "" {
+			id = stable
+		}
 	}
 	s.reportMu.Lock()
 	defer s.reportMu.Unlock()
+	dir := filepath.Join(s.config.DataDir, "installation-reports")
+	if f, err := safeOpen(dir, id+".json", ".json"); err == nil {
+		f.Close()
+		respond(w, 200, map[string]string{"id": id, "category": category})
+		return
+	}
 	// Bound storage and request rate independently of installation authorizations.
 	if time.Since(s.lastReport) < 200*time.Millisecond {
 		fail(w, 429, "报告上传过于频繁，请保留本地日志")
 		return
 	}
-	dir := filepath.Join(s.config.DataDir, "installation-reports")
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		fail(w, 500, "无法保存报告")
 		return
@@ -121,18 +158,36 @@ func (s *Server) receiveInstallationReport(w http.ResponseWriter, r *http.Reques
 		type saved struct {
 			path     string
 			modified time.Time
+			failure  bool
 		}
 		var files []saved
 		for _, row := range rows {
 			if row.Type().IsRegular() && reportIDRE.MatchString(strings.TrimSuffix(row.Name(), ".json")) && strings.HasSuffix(row.Name(), ".json") {
 				st, e := row.Info()
-				if e == nil {
-					files = append(files, saved{filepath.Join(dir, row.Name()), st.ModTime()})
+				if e != nil {
+					continue
 				}
+				f, e := safeOpen(dir, row.Name(), ".json")
+				if e != nil {
+					continue
+				}
+				var header struct{ Kind string `json:"kind"` }
+				e = json.NewDecoder(io.LimitReader(f, 256<<10)).Decode(&header)
+				f.Close()
+				files = append(files, saved{filepath.Join(dir, row.Name()), st.ModTime(), e != nil || header.Kind == "failure"})
 			}
 		}
-		sort.Slice(files, func(i, j int) bool { return files[i].modified.Before(files[j].modified) })
+		sort.Slice(files, func(i, j int) bool {
+			if files[i].failure != files[j].failure {
+				return !files[i].failure
+			}
+			return files[i].modified.Before(files[j].modified)
+		})
 		for len(files) >= 500 {
+			if files[0].failure && kind != "failure" {
+				fail(w, 507, "报告空间留给安装失败诊断")
+				return
+			}
 			if os.Remove(files[0].path) != nil {
 				fail(w, 507, "诊断保留空间已满")
 				return
@@ -140,8 +195,7 @@ func (s *Server) receiveInstallationReport(w http.ResponseWriter, r *http.Reques
 			files = files[1:]
 		}
 	}
-	entry := InstallationReport{ID: randomID(16), Time: time.Now().UTC(), Kind: kind, Source: r.RemoteAddr, Category: category, Advice: advice, Text: text}
-	entry.Metadata = reportMetadata(text)
+	entry := InstallationReport{ID: id, Time: time.Now().UTC(), Kind: kind, Source: r.RemoteAddr, Category: category, Advice: advice, Text: text, Metadata: metadata}
 	raw, _ := json.MarshalIndent(entry, "", "  ")
 	if err = writeNew(filepath.Join(dir, entry.ID+".json"), raw); err != nil {
 		fail(w, 500, "无法保存报告")

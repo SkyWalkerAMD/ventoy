@@ -19,6 +19,10 @@ for unit in ssh.service sshd.service ssh.socket; do
 done
 dhcp=no
 if ip -4 -o addr show scope global | grep -q ' dynamic '; then dhcp=yes; fi
+ipv4=no
+ipv6=no
+if ip -4 -o addr show scope global | grep -q .; then ipv4=yes; fi
+if ip -6 -o addr show scope global | grep -q .; then ipv6=yes; fi
 rootfs=$(findmnt -n -o FSTYPE /)
 root_source=$(findmnt -n -o SOURCE /)
 disk_boot=yes
@@ -30,6 +34,7 @@ fi
 {
     printf 'format=ventoy-acceptance-v1\n'
     printf 'time=%s\nboot_id=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$boot"
+    printf 'node_id=%s\nattempt_id=%s\n' "$(cat /etc/machine-id 2>/dev/null || true)" "$(cat "$state/install-attempt" 2>/dev/null || true)"
     printf 'hostname=%s\nkernel=%s\n' "$(hostname)" "$(uname -r)"
     printf 'system=%s\n' "$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release | tr -d '\"')"
     printf 'cpu_vendor=%s\n' "$(sed -n 's/^vendor_id[[:space:]]*: //p' /proc/cpuinfo | head -n 1)"
@@ -38,11 +43,12 @@ fi
     printf 'ssh_active=%s\n' "$ssh_active"
     printf '%s\n' "$sshd_config" | awk '$1=="permitrootlogin" || $1=="passwordauthentication" {print $1 "=" $2}'
     printf 'dhcp_observed=%s\nupdate_policy=%s\nraid=%s\n' "$dhcp" "$policy" "$raid"
+    printf 'ipv4_global=%s\nipv6_global=%s\n' "$ipv4" "$ipv6"
     printf 'setup=%s\n' "$(head -n 1 "$state/manual-init/status" 2>/dev/null || echo PRELOADED_ONLY)"
     printf 'setup_sha256=%s\n' "$(cut -d ' ' -f 1 /root/ventoy-linux-setup.run.sha256 2>/dev/null || echo unknown)"
     printf '\n[storage]\n'; lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT
     printf '\n[raid]\n'; cat /proc/mdstat
-    printf '\n[addresses]\n'; ip -4 -o addr show scope global
+    printf '\n[addresses]\n'; ip -4 -o addr show scope global; ip -6 -o addr show scope global
 } > "$out"
 cat "$out"
 printf '\nEvidence saved: %s\n' "$out"

@@ -3,6 +3,7 @@ package center
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -237,6 +238,59 @@ func TestInstallerCacheMetadataFallsBackOnlyOnTemporaryFailure(t *testing.T) {
 	})}
 	mustCode(t, request(s, "GET", index, "", nil), 502)
 	mustCode(t, request(s, "GET", pkg, "", nil), 200)
+}
+
+func TestBootReportIDPreservesStateChanges(t *testing.T) {
+	meta := map[string]string{"node_id": "qa-node", "boot_id": "qa-boot", "setup_status": "PRELOADED_ONLY"}
+	first := resultReportID("Booted installed system: host\nCenter completion: PENDING\nresync=3%\n", meta)
+	if first == "" || first != resultReportID("Booted installed system: host\nCenter completion: PENDING\nresync=4%\n", meta) {
+		t.Fatal("routine changes created a new report")
+	}
+	if first == resultReportID("Booted installed system: host\nCenter completion: CONFIRMED\n", meta) {
+		t.Fatal("completion confirmation was deduplicated")
+	}
+	meta["setup_status"] = "VERIFIED"
+	if first == resultReportID("Booted installed system: host\nCenter completion: PENDING\n", meta) {
+		t.Fatal("setup state change was deduplicated")
+	}
+}
+
+func TestReportRetentionPrefersFailuresAndDeduplicatesResults(t *testing.T) {
+	s := fixture(t)
+	dir := filepath.Join(s.config.DataDir, "installation-reports")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 500; i++ {
+		kind := "result"
+		if i == 0 {
+			kind = "failure"
+		}
+		file := filepath.Join(dir, fmt.Sprintf("%032x.json", i))
+		if err := os.WriteFile(file, []byte(fmt.Sprintf(`{"kind":"%s"}`, kind)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(time.Duration(i-500) * time.Hour)
+		if err := os.Chtimes(file, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	submit := func() *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/diagnostics/v1/report", strings.NewReader("VC_META node_id=qa-node\nVC_META boot_id=qa-boot\nBooted installed system: host\n"))
+		r.Header.Set("Authorization", "Bearer "+s.diagnosticToken())
+		r.Header.Set("X-Ventoy-Report-Kind", "result")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		return w
+	}
+	mustCode(t, submit(), 201)
+	mustCode(t, submit(), 200)
+	if _, err := os.Stat(filepath.Join(dir, fmt.Sprintf("%032x.json", 0))); err != nil {
+		t.Fatal("oldest failure was evicted", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, fmt.Sprintf("%032x.json", 1))); !os.IsNotExist(err) {
+		t.Fatal("oldest routine report was not evicted", err)
+	}
 }
 
 func TestDiagnosticCapabilityRedactionAndObservationDoesNotChangeJob(t *testing.T) {

@@ -117,35 +117,38 @@ func serve(path string, staging bool) error {
 	h := &http.Server{Addr: c.Listen, Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	auxiliary := func(server *http.Server, encrypted bool) error {
-		listener, err := net.Listen("tcp", server.Addr)
-		if err != nil {
-			return err
-		}
-		if encrypted {
-			cert, err := tls.LoadX509KeyPair(c.TLSCert, c.TLSKey)
-			if err != nil {
-				listener.Close()
-				return err
-			}
-			server.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
-			listener = tls.NewListener(listener, server.TLSConfig)
-		}
+	auxiliary := func(server *http.Server, tlsConfig *tls.Config) {
 		go func() {
-			if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				log.Printf("Auxiliary listener %s stopped: %v", server.Addr, err)
-				stop()
+			for ctx.Err() == nil {
+				listener, err := net.Listen("tcp6", server.Addr)
+				if err == nil {
+					if tlsConfig != nil {
+						listener = tls.NewListener(listener, tlsConfig)
+					}
+					log.Printf("Auxiliary listener %s ready", server.Addr)
+					err = server.Serve(listener)
+					if errors.Is(err, http.ErrServerClosed) {
+						return
+					}
+				}
+				log.Printf("Auxiliary listener %s unavailable: %v; retrying in 30s", server.Addr, err)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(30 * time.Second):
+				}
 			}
 		}()
-		return nil
 	}
 	var pxe6, cache6 *http.Server
 	if c.PXEIPv6URL != "" && !staging {
 		origin, _ := url.Parse(c.PXEIPv6URL)
 		pxe6 = &http.Server{Addr: origin.Host, Handler: pxeIPv6Handler(h.Handler), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
-		if err := auxiliary(pxe6, true); err != nil {
-			return fmt.Errorf("IPv6 PXE controller: %w", err)
+		cert, err := tls.LoadX509KeyPair(c.TLSCert, c.TLSKey)
+		if err != nil {
+			return err
 		}
+		auxiliary(pxe6, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}})
 		defer pxe6.Close()
 	}
 	var cacheServer *http.Server
@@ -170,9 +173,7 @@ func serve(path string, staging bool) error {
 			origin, _ := url.Parse(c.PXEIPv6URL)
 			_, port, _ := net.SplitHostPort(c.InstallerCacheListen)
 			cache6 = &http.Server{Addr: net.JoinHostPort(origin.Hostname(), port), Handler: mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 8 << 10}
-			if err := auxiliary(cache6, false); err != nil {
-				return fmt.Errorf("IPv6 installer cache: %w", err)
-			}
+			auxiliary(cache6, nil)
 			defer cache6.Close()
 		}
 	}
@@ -666,18 +667,41 @@ func (s *Server) bootstrapJob(w http.ResponseWriter, r *http.Request) *PrivateJo
 	return j
 }
 func (s *Server) bootEvent(w http.ResponseWriter, r *http.Request) {
-	if s.bootstrapJob(w, r) == nil {
-		return
-	}
 	var e struct {
 		State string `json:"state"`
 	}
 	if !decode(w, r, &e) {
 		return
 	}
+	token := bearer(r)
+	digest := sha256.Sum256([]byte(token))
+	completion := e.State == "installed" || e.State == "enrolled"
+	// Terminal credentials are erased. A digest can acknowledge only the
+	// identical completion event and cannot open the other bootstrap routes.
+	replayed := func(j *PrivateJob) bool {
+		return j != nil && token != "" && completion && j.State == e.State &&
+			time.Now().Before(j.Expires) && sameToken(j.CompletionDigest, hex.EncodeToString(digest[:]))
+	}
+	state := s.store.snapshot()
+	initial := findJob(&state, r.PathValue("id"))
+	if replayed(initial) {
+		respond(w, 200, map[string]bool{"ok": true})
+		return
+	}
+	if initial == nil || initial.Token == "" || !sameToken(initial.Token, token) {
+		fail(w, 401, "任务凭据无效")
+		return
+	}
+	if time.Now().After(initial.Expires) || terminal(initial.State) || initial.State == "draft" {
+		fail(w, 410, "任务已结束或已过期")
+		return
+	}
 	err := s.store.update(func(state *State) error {
 		j := findJob(state, r.PathValue("id"))
-		if j == nil || !sameToken(j.Token, bearer(r)) || time.Now().After(j.Expires) {
+		if replayed(j) {
+			return nil
+		}
+		if j == nil || !sameToken(j.Token, token) || time.Now().After(j.Expires) {
 			return errors.New("任务已失效")
 		}
 		if e.State == "installing" && j.PXEEntryID != "" {
@@ -686,7 +710,13 @@ func (s *Server) bootEvent(w http.ResponseWriter, r *http.Request) {
 				return errors.New("PXE 自动安装入口已停用")
 			}
 		}
-		return transition(j, e.State)
+		if err := transition(j, e.State); err != nil {
+			return err
+		}
+		if completion {
+			j.CompletionDigest = hex.EncodeToString(digest[:])
+		}
+		return nil
 	})
 	if err != nil {
 		fail(w, 409, err.Error())

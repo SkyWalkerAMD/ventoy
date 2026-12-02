@@ -133,9 +133,12 @@ with tempfile.TemporaryDirectory() as directory:
                   'failure_stage=first-boot-root-ssh', 'exit_status=7'):
         assert entry in report
     assert 'redaction-check' not in report and saved.stat().st_mode & 0o777 == 0o600
+    assert run(real_diag, 'resend', 'failure', env=env, ok=False).returncode == 7
+    assert saved.read_text() == report
     assert run(real_diag, 'observed', 'Installer warning', env=env, ok=False).returncode == 7
     assert (target/'tmp/ventoy-install-observed.log').exists() and saved.read_text() == report
     (diag_dir/'support-url').unlink()
+    saved.unlink()
     console = target/'dev/tty1'
     console.write_text('operator console content\n')
     reported = run(script, env=env)
@@ -180,11 +183,16 @@ with tempfile.TemporaryDirectory() as directory:
 
 spec = importlib.util.spec_from_file_location('acceptance', ROOT/'scripts/validate_install_acceptance.py')
 acceptance = importlib.util.module_from_spec(spec); spec.loader.exec_module(acceptance)
-first = dict(boot_id='a',hostname='node',kernel='fixed',rootfs='xfs',mode='automatic',setup_sha256='a'*64,disk_boot='yes',ssh_active='yes',permitrootlogin='yes',passwordauthentication='yes',dhcp_observed='yes',update_policy='verified',raid='healthy-or-syncing',setup='verified boot=a')
+first = dict(boot_id='a',hostname='node',kernel='fixed',rootfs='xfs',mode='automatic',release='test-release',system='test OS',node_id='node-a',attempt_id='install-a',setup_sha256='a'*64,disk_boot='yes',ssh_active='yes',permitrootlogin='yes',passwordauthentication='yes',dhcp_observed='yes',update_policy='verified',raid='healthy-or-syncing',setup='verified boot=a')
 second = dict(first,boot_id='b')
 assert not acceptance.check(first, second, True)
 for changes in ({'boot_id':'a'}, {'boot_id':''}, {'setup_sha256':'unknown'}, {'kernel':'new'}, {'update_policy':'failed'}, {'setup':'failed'}, {'raid':'degraded'}, {'permitrootlogin':'prohibit-password'}):
     assert acceptance.check(first, dict(second, **changes), True), changes
+v6_first = dict(first, ipv4_global='no', ipv6_global='yes', dhcp_observed='no')
+v6_second = dict(v6_first, boot_id='b')
+assert not acceptance.check(v6_first, v6_second, True, True, True)
+assert acceptance.check(v6_first, dict(v6_second, ipv4_global='yes'), True, True, True)
+assert acceptance.check(v6_first, dict(v6_second, attempt_id='other-install'), True, True, True)
 
 if len(sys.argv) > 1:
     fixtures = Path(sys.argv[1])
