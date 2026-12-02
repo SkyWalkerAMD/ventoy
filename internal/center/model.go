@@ -66,8 +66,9 @@ type Job struct {
 }
 type PrivateJob struct {
 	Job
-	Request JobRequest `json:"request"`
-	Token   string     `json:"token"`
+	Request          JobRequest `json:"request"`
+	Token            string     `json:"token"`
+	CompletionDigest string `json:"completion_digest,omitempty"`
 }
 type State struct {
 	Schema     int               `json:"schema"`

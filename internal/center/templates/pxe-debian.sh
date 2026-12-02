@@ -297,7 +297,9 @@ api() {
 stage=pxe-network
 base={{sh .Base}}
 {{if .PXEBase6}}probe_controller() {
-    wget --ca-certificate="$work/ca.crt" --tries=1 --timeout=4 --spider "${1%/pxe/*}/healthz"
+    wget --ca-certificate="$work/ca.crt" --tries=1 --timeout=4 --max-redirect=0 \
+        -O "$work/health.json" "${1%/pxe/*}/healthz" &&
+        grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"' "$work/health.json"
 }
 if ! probe_controller "$base"; then
     base={{sh .PXEBase6}}

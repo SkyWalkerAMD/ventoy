@@ -117,3 +117,7 @@ python3 deploy/maintenance.py --releases /home/ventoy-center/releases --apply --
 安装报告会带 machine ID、安装 attempt ID、boot ID、版本和平台等观察信息；两次不同 boot ID 的报告便于核对重启。报告可关联，但不会自动变成实机验收通过。可导出 JSON；新版本缺少记录时显示待验收，历史通过单独标识。本轮实机验收由操作员执行。
 
 失败报告包含失败阶段、可用的退出状态、日志中的早期错误和近期输出。安装器内的失败报告保存在 `/tmp/ventoy-install-diagnostic.log`，首启失败报告保存在 `/var/lib/ventoy-center/installation-failure.log`。这两份文件在尝试上传前先保存，且仅 root 可读。监控观察到的疑似错误另存到 `/tmp/ventoy-install-observed.log`。
+
+首启本机校验和中心确认分别显示。完成回报可安全重试，疑似错误与硬盘首启失败可在网络恢复后补传。报告空间不足时优先保留失败证据，同一次启动的重复结果会合并，setup 或确认状态变化仍单独保留。
+
+发布工具按文件系统估算预置生成、备份、替换和回滚空间，并读取 Linux 可用内存。准备阶段和停服务前均检查余量。IPv6 控制端启动前核验 TLS，地址暂时不可绑定时独立重试；部署网应优先使用有效且长期稳定的地址，改地址仍需更新证书和预置入口。

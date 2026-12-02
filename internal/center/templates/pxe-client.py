@@ -94,17 +94,27 @@ def boot_mac():
         raise RuntimeError('Cannot determine deployment interface')
     return read('/sys/class/net/' + nic + '/address').lower()
 
-def preferred_controller(primary, alternate):
+def controller_healthy(url, ca_file):
+    health = url.split('/pxe/', 1)[0] + '/healthz'
+    try:
+        if SETTINGS['installer'] in ('ubiquity', 'autoinstall'):
+            import ssl
+            import urllib.request
+            with urllib.request.urlopen(health, context=ssl.create_default_context(cafile=ca_file), timeout=5) as response:
+                return response.geturl() == health and json.load(response).get('status') == 'ok'
+        trust = ['--cacert', ca_file] if ca_file else []
+        answer = output(['curl', '--silent', '--fail', '--proto', '=https',
+                         '--connect-timeout', '3', '--max-time', '5'] + trust + [health])
+        return json.loads(answer).get('status') == 'ok'
+    except (IOError, ValueError, AttributeError, subprocess.CalledProcessError):
+        return False
+
+def preferred_controller(primary, alternate, ca_file=None):
     if not alternate:
         return primary
     for url in (primary, alternate):
-        endpoint = urlsplit(url)
-        try:
-            conn = socket.create_connection((endpoint.hostname, endpoint.port or 443), 3)
-        except socket.error:
-            continue
-        conn.close()
-        return url
+        if controller_healthy(url, ca_file):
+            return url
     raise RuntimeError('Cannot reach the PXE controller over IPv4 or IPv6')
 
 class Console(object):
@@ -460,7 +470,8 @@ def main():
     write(work + '/ca.crt',SETTINGS['ca'])
     # Never fall back after sending a one-use authorization request.
     failure_stage = 'pxe-network'
-    SETTINGS['url'] = preferred_controller(SETTINGS['url'], SETTINGS.get('url6'))
+    SETTINGS['url'] = preferred_controller(SETTINGS['url'], SETTINGS.get('url6'),
+                                           work + '/ca.crt' if SETTINGS['ca'] else None)
     mac = boot_mac()
     failure_stage = 'pxe-storage-discovery'
     inv = wait_for_inventory(mac)

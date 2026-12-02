@@ -264,9 +264,13 @@ for transport, removable, path, location in [
 assert client.single_internal_disk(inv) == "DISK-ONE"
 initial = dict(inv, disks=[])
 v4, v6 = 'https://192.0.2.2:26080/pxe/entry', 'https://[2001:db8::2]:26080/pxe/entry'
-with patch.object(client.socket, 'create_connection', side_effect=[client.socket.error(), io.BytesIO()]) as connect:
-    assert client.preferred_controller(v4, v6) == v6
-    assert [call.args[0] for call in connect.call_args_list] == [('192.0.2.2', 26080), ('2001:db8::2', 26080)]
+with patch.object(client, 'controller_healthy', side_effect=[False, True]) as probe:
+    assert client.preferred_controller(v4, v6, '/qa/ca.crt') == v6
+    assert [call.args for call in probe.call_args_list] == [(v4, '/qa/ca.crt'), (v6, '/qa/ca.crt')]
+with patch.dict(client.SETTINGS, installer='kickstart'), patch.object(client, 'output', return_value='{"status":"ok"}') as command:
+    assert client.controller_healthy(v6, '/qa/ca.crt')
+    assert '--cacert' in command.call_args.args[0]
+    assert command.call_args.args[0][-1] == 'https://[2001:db8::2]:26080/healthz'
 with patch.dict(client.SETTINGS, url=v6), patch.object(client, 'output', return_value='2001:db8::2 dev eno1') as route, patch.object(client, 'read', side_effect=['', mac]):
     assert client.boot_mac() == mac
     route.assert_called_once_with(['ip', '-6', '-o', 'route', 'get', '2001:db8::2'])

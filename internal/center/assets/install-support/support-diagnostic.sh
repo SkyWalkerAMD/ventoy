@@ -5,6 +5,11 @@ export LC_ALL=C
 umask 077
 src=$(CDPATH= cd -- "${0%/*}" && pwd)
 kind=${1:-failure}
+resend=no
+if [ "$kind" = resend ]; then
+    kind=${2:-}
+    case "$kind" in failure|observed) resend=yes;; *) exit 2;; esac
+fi
 case "$kind" in failure|observed|result) ;; *) exit 2;; esac
 stage=${3:-}
 status=${4:-}
@@ -24,6 +29,13 @@ save_report() {
     rm -f -- "$pending"
     return 1
 }
+if [ "$resend" = yes ]; then
+    case "$kind" in
+        failure) saved=/var/lib/ventoy-center/installation-failure.log;;
+        observed) saved=/tmp/ventoy-install-observed.log;;
+    esac
+    [ -s "$saved" ] && cp "$saved" "$tmp/report" || exit 1
+else
 {
     [ ! -f "$src/support-metadata.sh" ] || sh "$src/support-metadata.sh"
     printf 'Ventoy release: '; cat "$src/support-version" 2>/dev/null
@@ -79,6 +91,7 @@ if [ "$kind" != result ]; then
         [ ! -c /dev/tty9 ] || cat "$tmp/summary" > /dev/tty9
     fi
 fi
+fi
 [ -s "$src/support-url" ] || exit 0
 url=$(cat "$src/support-url")
 case "$url" in https://*/diagnostics/v1/report) ;; *) exit 0;; esac
@@ -109,5 +122,10 @@ elif command -v wget >/dev/null 2>&1; then
 else exit 1
 fi
 rc=$?
-if [ "$rc" = 0 ]; then printf 'Diagnostic report saved in Ventoy Center.\n'; fi
+if [ "$rc" = 0 ]; then
+    if [ "$kind" = failure ] && [ "$src" = /usr/local/lib/ventoy-install-support ]; then
+        sha256sum "$tmp/report" | cut -d ' ' -f 1 > /var/lib/ventoy-center/installation-failure-uploaded
+    fi
+    printf 'Diagnostic report saved in Ventoy Center.\n'
+fi
 exit "$rc"

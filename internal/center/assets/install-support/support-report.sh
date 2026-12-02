@@ -31,6 +31,11 @@ if systemctl list-jobs --no-legend --no-pager 2>/dev/null | grep -Eq 'cloud-(ini
     if [ "$mode" = automatic ]; then
         if [ -f "$state/automatic-checks" ]; then
             printf 'Automatic installation checks: PASSED (SSH policy, filesystem, kernel/update policy).\n'
+            if [ -f "$state/completion-confirmed" ]; then
+                printf 'Center completion: CONFIRMED.\n'
+            elif grep -Eq '^completion=(installed|enrolled)$' "$state/automatic-checks"; then
+                printf 'Center completion: PENDING. Local checks have passed.\n'
+            fi
             printf 'Acceptance boot: '; sed -n 's/^boot=//p' "$state/automatic-checks"
             printf 'Current boot: %s (current update policy checked separately below).\n' "$boot"
         else
@@ -74,6 +79,14 @@ chmod 0600 "$state/installation-report.txt"
 # so an early DHCP race cannot silently lose the first-boot result.
 uploaded=yes
 if [ "$initializing" = no ]; then
+    if [ -s "$state/installation-failure.log" ]; then
+        digest=$(sha256sum "$state/installation-failure.log" | cut -d ' ' -f 1)
+        if [ "$(cat "$state/installation-failure-uploaded" 2>/dev/null || true)" != "$digest" ]; then
+            if /bin/sh /usr/local/lib/ventoy-install-support/support-diagnostic.sh resend failure >/dev/null 2>&1; then
+                printf '%s\n' "$digest" > "$state/installation-failure-uploaded"
+            else uploaded=no; fi
+        fi
+    fi
     digest=$(sha256sum /run/ventoy-install-report.txt | cut -d ' ' -f 1)
     if [ "$(cat /run/ventoy-install-report-uploaded 2>/dev/null || true)" != "$digest" ]; then
         if /bin/sh /usr/local/lib/ventoy-install-support/support-diagnostic.sh result 'Installed system boot report' >/dev/null 2>&1; then

@@ -68,6 +68,27 @@ def save(p, data):
     replace(p, (json.dumps(data, indent=2, ensure_ascii=False)+'\n').encode())
 
 
+def require_resources(allocations, memory_bytes):
+    # Sum needs by filesystem. /home paths often share one logical volume.
+    volumes = {}
+    for directory, size in allocations:
+        device = directory.stat().st_dev
+        path, total = volumes.get(device, (directory, 0))
+        volumes[device] = path, total + size
+    for path, size in volumes.values():
+        needed = size + (512 << 20)
+        available = shutil.disk_usage(path).free
+        if available < needed:
+            raise RuntimeError('Release needs %d MiB on %s; %d MiB available' % (needed >> 20, path, available >> 20))
+    meminfo = Path('/proc/meminfo').read_text()
+    match = re.search(r'^MemAvailable:\s+(\d+)\s+kB$', meminfo, re.M)
+    if not match:
+        raise RuntimeError('Cannot read Linux MemAvailable before release')
+    available = int(match[1])*1024
+    if available < memory_bytes:
+        raise RuntimeError('Release needs %d MiB available memory; %d MiB available' % (memory_bytes >> 20, available >> 20))
+
+
 class Release:
     def __init__(self, args):
         self.args = args
@@ -256,6 +277,17 @@ class Release:
             raise RuntimeError('Native settings or image bindings changed after restart')
 
     def stage(self):
+        original = read(self.state)
+        previous_size = 0
+        for entry in original['pxe_entries']:
+            prep = entry.get('preparation')
+            if not prep:
+                raise ValueError('Prepare and bind new entries before staging a common release')
+            directory = Path(prep['script_path']).parent
+            previous_size += sum(child(self.root, str(directory/name)).stat().st_size for name in prep['files'])
+        # ISO files are hard-linked. The bytes here are for regenerated
+        # scripts, a setup copy, and growth over the previous bundle.
+        require_resources([(self.base, previous_size * 2 + real(self.args.candidate).stat().st_size)], 2 << 30)
         self.dir.mkdir(mode=0o700)
         (self.dir/'.release-owned').write_text('ventoy-center release schema 1\n')
         stage = self.dir / 'stage'
@@ -267,7 +299,6 @@ class Release:
         cfg.update(listen='127.0.0.1:%d' % self.args.port, data_dir=str(stage/'data'),
                    iso_dir=str(stage/'iventoy/iso'), iventoy_root=str(stage/'iventoy'))
         # The installed server's URL/CA/client capability remain unchanged.
-        original = read(self.state)
         state = dict(original, jobs=[], machines=[], pxe_tickets=[])
         state['pxe_entries'] = json.loads(json.dumps(original['pxe_entries']))
         for e in state['pxe_entries']:
@@ -360,6 +391,16 @@ class Release:
         self.idle()
         if digest(self.cfgpath) != m['config_sha256']:
             raise ValueError('Production configuration changed; restage')
+        targets = self.mappings(m)
+        current = [dst.stat().st_size for _, dst in targets]
+        native_size = (self.root/'data/config.dat').stat().st_size
+        state_size = self.state.stat().st_size
+        # Back up each live file, then leave room for temporary replacements
+        # and for the larger of the current and candidate versions on rollback.
+        replacements = [(dst.parent, max(old, src.stat().st_size)) for (src, dst), old in zip(targets, current)]
+        replacements.extend([(self.data, state_size * 2), (self.root/'data', native_size)])
+        memory = max(1 << 30, 2 * max(current + [src.stat().st_size for src, _ in targets]) + (256 << 20))
+        require_resources([(self.dir, sum(current) + native_size + state_size)] + replacements, memory)
         if not self.args.apply:
             print(json.dumps(dict(action='activate', version=m['version'], entries=m['entry_count'], idle=True, apply=False)))
             return
@@ -367,7 +408,6 @@ class Release:
         backup.mkdir(mode=0o700)
         state_raw = self.state.read_bytes()
         state = json.loads(state_raw)
-        targets = self.mappings(m)
         records = []
         for i, (_, target) in enumerate(targets):
             real(target)
@@ -382,6 +422,7 @@ class Release:
         save(backup/'network.json', network)
         self.backup_native(network)
         self.idle()
+        require_resources(replacements, memory)
         if self.state.read_bytes() != state_raw:
             raise ValueError('State changed during backup; publication deferred')
         if digest(self.root/'data/config.dat') != read(backup/'native.json')['sha256']:

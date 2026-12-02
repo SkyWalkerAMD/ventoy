@@ -114,6 +114,19 @@ The comparison rejects identical boot IDs, changed kernels/hostnames/filesystems
 missing DHCP/SSH/update-policy checks, degraded RAID and incomplete setup. It
 does not authenticate a password, prove hardware fault tolerance or perform
 reboots. Keep real SSH/KVM login and disk-size checks in the acceptance record.
+Use `--ipv6-only` for a run with IPv4 disabled on both observed boots and
+`--require-raid1` for the two-disk mirror scenario. Check the actual PXE
+transport separately from the installed system's address snapshot.
+
+Current physical coverage to record:
+
+| Case | Boot mode and evidence |
+|---|---|
+| RHEL 9.9 automatic single disk | IPv4 UEFI, default XFS, both disk boots |
+| RHEL 9.9 automatic RAID1 | UEFI, check mirror members and both disk boots |
+| Ubuntu manual | installer-selected layout, preloaded setup, both disk boots |
+| Debian automatic | IPv6-only PXE and both disk boots, confirm no IPv4 during installation |
+| Rocky 10.2 automatic | compare local first-boot result and center acknowledgement |
 
 | OS / ISO hash | Mode | CPU / NIC / firmware | Storage | First boot | Second boot | SSH / KVM | Setup | Result / evidence |
 |---|---|---|---|---|---|---|---|---|
