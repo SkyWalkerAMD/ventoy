@@ -8,6 +8,8 @@
 
 常规无 GUI 装机使用 Ubuntu Server / live-server、Debian 标准系统与 SSH，以及 CentOS / Rocky / AlmaLinux / RHEL 最小化环境。安装后默认启动目标为 `multi-user.target`。Ubuntu Desktop 22.04.4 和 26.04 也提供自动安装并默认 CLI 启动，但仍含桌面软件，不替代无桌面的 Server 安装。
 
+RHEL 9.9 x86_64 完整 DVD 复用 `rhel-9` 模板和同一镜像的手动／自动选择。自动安装从 DVD 提供的 BaseOS 和 AppStream 安装，默认 XFS，可选 ext4。已校验原版介质和 RHEL 9 Kickstart，并在安装 initrd 和目标系统的内核 RPM 中确认 Intel E610 的 `ixgbe` 和 I226-V 的 `igc` PCI 匹配。实机完整安装与硬盘首启仍待验收。
+
 ## 准备一次系统入口
 
 1. 添加入口，选择原始 ISO 和对应模板，填写包含具体版本的名称、本地管理员用户名、SHA-512 crypt 密码哈希及可选 SSH 公钥。
