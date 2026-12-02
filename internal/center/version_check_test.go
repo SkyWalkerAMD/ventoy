@@ -25,6 +25,8 @@ func TestCentOSDistributionIdentity(t *testing.T) {
 		{"rhel-7", "rhel", "7.9", "", true},
 		{"rhel-8", "rhel", "8.10", "", true},
 		{"rhel-9", "rhel", "9.4", "", true},
+		{"rhel-9", "rhel", "9.9", "", true},
+		{"rhel-9", "rocky", "9.9", "", false},
 		{"rhel-8", "centos", "8", "", false},
 		{"rhel-9", "rhel", "8.10", "", false},
 		{"centos-7.9", "centos", "7", "CentOS Linux release 7.9.2009 (Core)", true},

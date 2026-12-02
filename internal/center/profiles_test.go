@@ -36,6 +36,7 @@ func TestProfileSelectionAndCompatibility(t *testing.T) {
 		{"RHEL/rhel-server-7.9-x86_64-dvd.iso", "rhel-7"},
 		{"RHEL/rhel-8.10-x86_64-dvd.iso", "rhel-8"},
 		{"RHEL/rhel-9.4-x86_64-dvd.iso", "rhel-9"},
+		{"RHEL/rhel-9.9-x86_64-dvd.iso", "rhel-9"},
 		{"Rocky/Rocky-10.2-x86_64-dvd1.iso", "rocky-10"},
 		{"CentOS/CentOS-7.9-x86_64-Everything-2009.iso", "centos-7.9"},
 		{"CentOS/CentOS-7-x86_64-DVD-2009.iso", "centos-7.9"},
