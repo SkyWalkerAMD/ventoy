@@ -1,8 +1,8 @@
 # Ventoy Center 当前进度
 
-## 当班实机验收（2026-12-08）
+## 当班实机验收（2026-12-08，已暂停）
 
-现场确认 ASMB10 固件版本为 `1.03.13`，KVM 控制台可用。开测时 Z790 HERO 运行原有的 Ubuntu 系统，中心也收到了实际业务节点的心跳。通过 KVM 运行 `lsblk`，仅见一块可用实盘，为 `480103981056` 字节的 Intel SATA SSD。另有一个 0 字节虚拟 USB 盘和一个虚拟光驱。双盘 RAID1 及该布局的两次硬盘启动均需第二块合格实盘。
+本节时间均为东京时间。现场确认 ASMB10 固件版本为 `1.03.13`。开测时 Z790 HERO 运行原有的 Ubuntu 系统，中心也收到了实际业务节点的心跳。通过 KVM 运行 `lsblk`，仅见一块可用实盘，为 `480103981056` 字节的 Intel SATA SSD。另有一个 0 字节虚拟 USB 盘和一个虚拟光驱。双盘 RAID1 及该布局的两次硬盘启动均需第二块合格实盘。
 
 - **RHEL 9.9**　实机通过 I226-V 发起一次性 UEFI IPv4 网启，生产中心观察到 Proxy DHCP ACK、TFTP/iPXE 和 RHEL 自动安装脚本请求（`auto=1`）。两次手动选择 `Install` 均在 GRUB 2.06 失败。KVM 截图记录了 `grub-core/kern/efi/mm.c:562` 和 `28889 pages still required after iterating EFI memory map`。机器随后返回原有 Ubuntu。
 
@@ -14,9 +14,11 @@
 
   通过原有 Ubuntu GRUB 的单次启动项再试两次。第一次从专盘读取 Kickstart，第二次将同一份已校验的 Kickstart 作为独立归档随原厂 initrd 加载，并使用文本显示。东京时间 22:01 和 22:18，中心均收到了测试机对原厂 `.treeinfo` 和 `images/install.img` 的请求，返回 `200`，随后对可选的 `updates.img`、`product.img` 返回 `404`。这两次的 HTTP 日志只记录响应状态，无法核实客户端读完了 1,307,111,424 字节的 stage2。第二次已通过正式接口为该 SSD 建立单盘 XFS 任务。到 22:30 任务仍为 `ready`，未见本机领取或写盘，已通过原接口撤销该轮授权。
 
-  22:44 的单次诊断引导补齐了传输证据。目标网卡从 dracut 发出了 `DRACUT_ONLINE`，TCP 随后确认收齐原厂 `images/install.img` 的 1,307,111,424 字节正文。中心观测到 175 字节响应头、双方正常关闭连接，未见复位或抓包丢包。原盘 `.treeinfo` 中的 SHA-256 与从原盘读出的全文件摘要一致。22:45 收到 `DRACUT_PRE_MOUNT`，证明安装器进入挂载根文件系统前的阶段。
+  22:44 的单次诊断引导补齐了传输证据。目标网卡从 dracut 发出了 `DRACUT_ONLINE`，随后用 11.136 秒确认了整段 HTTP 响应，包括服务端的 FIN。按 `206` 对照请求推算并扣除 175 字节响应头，目标 TCP 栈确认的正文为 1,307,111,424 字节，与 `images/install.img` 标称长度相符。该连接未见 RST，包头采集的内核丢包为 0。原盘 `.treeinfo` 中的 SHA-256 与从原盘读出的全文件摘要一致。22:45 收到 `DRACUT_PRE_MOUNT`，证明安装器进入挂载根文件系统前的阶段。
 
-  截至 22:50，中心仍未收到 `/sysroot` 挂载、切换到 stage2、Anaconda 启动或本机领取任务的证据，已撤销这次尚为 `ready` 的授权。这两个挂载后标记共用同一个 dracut 钩子，现有记录不能区分挂载失败、后续钩子停滞和标记回传失败。单盘连续硬盘启动的验收数仍为 **0/2**。
+  截至 22:50，中心仍未收到 `/sysroot` 挂载、切换到 stage2、Anaconda 启动或本机领取任务的证据，已撤销这次尚为 `ready` 的授权。根挂载和切根前的两个标记共用同一个 dracut 钩子，现有记录不能区分挂载失败、后续钩子停滞和标记回传失败。
+
+  23:10，原 Ubuntu 从获准的 SSD 读回完整的 16,254,435,328 字节专用 DVD 副本，整盘 SHA-256 相符。通过只读 loop 同时核对了 Kickstart、33 个预置文件、HTTP 原厂 stage2 的完整摘要和两个软件仓库的索引。OverlayFS 备用方案仅完成预检，未设置该次单次启动，未重启进入安装器。RHEL 9.9 单盘连续硬盘启动仍为 **0/2**。
 
 - **Debian 13.7**　安装入口已启用。经 IPv6 访问中心 HTTPS 健康检查成功，安装依赖缓存也经 IPv6 返回了缓存标记。现场保存的 IPv6 模式值为 `3`，管理界面仅列出 `0 Internal` 和 `2 ExternalNet`。检查时中心未监听 UDP 547。两次通过 `BootNext` 指定物理 I226-V 的 IPv6 启动项，KVM 均录到 `Start PXE over IPv6`，随后均回到原有 Ubuntu。
 
@@ -33,6 +35,10 @@
   在 `X:\sources>` 手动执行现役 `windows.xml` 的 `RunSynchronous` 保护命令，任务名使用未注册的占位值。注入目录缺失时，KVM 记录到 `The system cannot find the path specified`、`Installation guard failed.` 和 `wpeutil shutdown`。Redfish 随后确认物理电源为 `Off`。再次开机进入原 Ubuntu，根分区仍为 `/dev/sda6`，SSD 的 GPT 标识和七个分区均与关机前的 DiskPart 记录相符。正常授权的 Windows 写盘安装和 Windows Server 2022 实机启动仍待验证。[WinPE 安装保护模板](../../internal/center/templates/windows.xml)
 
 - **Intel E610**　实测 r4 驱动包为 46,040,119 字节，SHA-256 与发布时固定的摘要一致。目标机 `lspci` 列出的网卡为两个 I350 端口（`8086:1521`）和一个 I226-V 端口（`8086:125c`），未见 E610 实卡。E610 的驱动绑定和网络收发仍待在配有该网卡的机器上验证。
+
+**暂停收尾**　23:12 已撤销最后一份单盘授权。中心回读显示本轮三份任务均从 `ready` 撤销，没有进入写盘状态，目标没有活动发现票据。已撤回仅限测试机的两条运行时防火墙规则，确认 TCP 26083、26084 均无监听。23:15 从原 Ubuntu 核对 `BootCurrent=0001`、根分区 `/dev/sda6` 和全部七个 GPT 分区，盘表与开测基线一致。固件、GRUB 均无待执行的一次性入口，测试机上的专盘副本已清理，主机保持原系统运行。
+
+23:16 确认中心运行 `0.3.0-alpha.73`，IPv4、IPv6 健康检查均返回 `200`。`ventoy-center`、`iventoy` 两项服务运行正常，实际分发的 `ventoy-linux-setup.run` 和运行中的控制器二进制均与正式发布清单的摘要相符。23:18 再向 iVentoy 逐项读取 54 个已启用镜像，54 份自动安装脚本和 54 个注入路径均与部署清单一致。中心的临时专盘和查看器文件已清理，正式 RHEL 9.9 DVD 仍在库中。
 
 ## alpha.73 已上线（2026-12-08）
 
