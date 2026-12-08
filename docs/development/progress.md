@@ -1,10 +1,12 @@
 # Ventoy Center 当前进度
 
-## alpha.73 审计修复（2026-12-08）
+## alpha.73 已上线（2026-12-08）
 
-本版同时更新 Ventoy Center、共享入口和预置的 `ventoy-linux-setup.run`。发现票据绑定装机授权，写盘前重新核对旧存储成员。手动 setup 保留现场选择的 root 密码，在关闭 root 入口前核实替代管理员的权限。中心切换版本时核对原始 ISO、实际前驱版本和回退备份。
+装机中心已部署正式提交 `2613e56`。发布后回读 iVentoy 的原生配置，54 个已启用的 Linux 共享入口全部选中了预期的脚本和注入文件。各入口文件校验通过，预置的 `ventoy-linux-setup.run` 与中心实际分发的文件摘要一致。`ventoy-center` 和 `iventoy` 服务均为 `active`，iVentoy 网络为 `running`。IPv4、IPv6 控制端和 IPv6 安装缓存通过健康检查，回退到 alpha.72 的备份已通过只读预检。[上线源码](https://github.com/SkyWalkerAMD/ventoy/commit/2613e5697ccf17dbd79fe9a0f182608de5b4a2f9)
 
-两次启动验收增加根盘与 `/boot` 的阵列级别、成员身份和实际 setup 文件摘要。已有记录仍可查看；新的 RAID1 验收要求这组证据。[实机验收方法](../installation-acceptance.md)
+本版将 PXE 发现票据绑定到装机授权，并在写盘前重新核对旧存储成员。手动 setup 保留现场选择的 root 密码，关闭 root 入口前会核实替代管理员的维护权限。PR 和正式提交各有 14 项 CI 通过，其中隔离 QEMU 在虚拟磁盘上完成 36 项 LVM、MD 和 Btrfs 检查。发行包使用固定摘要的 E610 r4 资源验证。[修复 PR](https://github.com/SkyWalkerAMD/ventoy/pull/58) · [正式提交 CI](https://github.com/SkyWalkerAMD/ventoy/actions/runs/48036903804)
+
+两次启动验收现在核对根盘与 `/boot` 的 RAID1 成员，以及上次成功执行的 setup 与磁盘上现有安装包的摘要。RHEL 9.9、Debian 纯 IPv6、Windows WinPE 和 E610 物理网卡的现场验收继续单独登记。[实机验收方法](../installation-acceptance.md)
 
 ## alpha.72 与 iVentoy 1.0.51 Pro（2026-12-02 发布，12-08 核对）
 
