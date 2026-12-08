@@ -17,6 +17,15 @@ func profileRequest(p Profile, machine string) JobRequest {
 	return JobRequest{Profile: p.ID, MachineID: machine, ISO: "test.iso", Username: "deployadmin", PasswordHash: "$6$example$" + strings.Repeat("a", 86), Password: "Example-Password-123!", WindowsImage: 1, Locale: "en-US"}
 }
 
+func installerRenderFixture(t *testing.T, p Profile) *Server {
+	t.Helper()
+	s := &Server{config: Config{PublicURL: "https://controller.invalid"}}
+	if p.OS == "debian" {
+		s.ca, _ = syntheticServicePEM(t)
+	}
+	return s
+}
+
 func TestProfileSelectionAndCompatibility(t *testing.T) {
 	for _, old := range []struct{ os, id string }{{"rocky", "rocky-9"}, {"ubuntu", "ubuntu-24.04"}, {"windows", "windows-server-2022"}} {
 		p, err := resolveProfile("", old.os)
@@ -164,6 +173,16 @@ func TestInstallationOnlyAndDebianCA(t *testing.T) {
 	if len(s.store.snapshot().Jobs) != 0 {
 		t.Fatal("rejected requests created tasks")
 	}
+	s.ca, _ = syntheticServicePEM(t)
+	draft := injectionFixtureJob(t, s, p.ID)
+	s.ca = nil
+	w = request(s, "POST", "/api/jobs/"+draft.ID+"/arm", s.admin, map[string]any{
+		"name": draft.Machine.Name, "disk_serial": draft.Machine.DiskSerial, "erase": true,
+	})
+	mustCode(t, w, 409)
+	if savedJob(s, draft.ID).State != "draft" || !strings.Contains(w.Body.String(), "bootstrap_ca_file") {
+		t.Fatal("an existing Debian draft must keep its state until trust is restored")
+	}
 }
 
 func TestDebianDVDUsesOnlyInstallationMedia(t *testing.T) {
@@ -183,6 +202,48 @@ func TestDebianDVDUsesOnlyInstallationMedia(t *testing.T) {
 				if strings.Contains(cfg, "apt-setup/use_mirror boolean false") != want || strings.Contains(cfg, "apt-setup/services-select multiselect\n") != want {
 					t.Fatalf("%s %s mirror policy mismatch", iso, name)
 				}
+			}
+		}
+	}
+}
+
+func TestDebianPXERequiresConfiguredCA(t *testing.T) {
+	s, e := pxeFixture(t, "debian-12")
+	// Also exercise an entry prepared before the CA was removed.
+	s.ca = nil
+	check := func(path string, body any, token string, code int) {
+		t.Helper()
+		w := request(s, "POST", path, token, body)
+		mustCode(t, w, code)
+		if !strings.Contains(w.Body.String(), "bootstrap_ca_file") {
+			t.Fatal("missing Debian trust preflight", path, w.Body.String())
+		}
+	}
+	check("/api/pxe/entries", map[string]string{"label": "Debian fixture", "profile": e.Profile, "iso": e.ISO,
+		"username": e.Request.Username, "password_hash": e.Request.PasswordHash}, s.admin, 400)
+	base := "/api/pxe/entries/" + e.ID
+	check(base+"/prepare", nil, s.admin, 409)
+	check(base+"/enabled", map[string]bool{"enabled": true}, s.admin, 409)
+	mustCode(t, request(s, "POST", "/pxe/"+e.ID+"/discover", e.Token, pxeInventory()), 409)
+	if len(s.store.snapshot().PXETickets) != 0 {
+		t.Fatal("unusable Debian entry issued a ticket")
+	}
+}
+
+func TestUbuntuDesktopGuardUsesSelectedTrust(t *testing.T) {
+	for _, id := range []string{"ubuntu-22.04-desktop", "ubuntu-26.04-desktop"} {
+		p, _ := findProfile(id)
+		for _, ca := range []string{"", "fixture CA"} {
+			guard, err := render("guard.sh", renderData{Target: p, CA: ca})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "ssl.create_default_context()"
+			if ca != "" {
+				want = "ssl.create_default_context(cafile='/tmp/ventoy-center-ca.crt')"
+			}
+			if !strings.Contains(guard, want) {
+				t.Fatal("wrong TLS trust for Desktop claim", id, want)
 			}
 		}
 	}
@@ -309,6 +370,14 @@ func TestEveryProfileProducesInstallationBundle(t *testing.T) {
 				main := map[string]string{"kickstart": "kickstart.cfg", "autoinstall": "user-data", "preseed": "preseed.cfg", "ubiquity": "preseed.cfg", "unattend": "autounattend.xml"}[p.Installer]
 				if files[main] == "" {
 					t.Fatal("missing installation entry", main)
+				}
+				if p.OS == "ubuntu" {
+					instructions := strings.SplitN(files["README.txt"], "bind that task's ISO path to:", 2)
+					if len(instructions) != 2 || !strings.HasPrefix(strings.TrimSpace(instructions[1]), main+" ") ||
+						!strings.Contains(instructions[1], bootInjectionName(p.ID)) ||
+						(p.Desktop && !strings.Contains(instructions[1], "Desktop "+p.Version)) {
+						t.Fatal("Ubuntu bundle instructions do not match the packaged installer", p.ID)
+					}
 				}
 				if p.OS != "windows" {
 					policy := files[main]

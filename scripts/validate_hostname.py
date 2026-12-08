@@ -14,7 +14,8 @@ transaction = source[start:end]
 check = next(line for line in source.splitlines()
              if line.startswith('[[ -s /etc/hostname &&'))
 request = source[source.index('    # This is a one-time request'):source.index('    printf \'%s\\n\' "$offline"')]
-chooser = source[source.index('choose_hostname() {'):source.index('if [[ $mode == --apply ]]; then')]
+start = source.index('choose_hostname() {')
+chooser = source[start:source.index('\n}', start) + 2]
 
 if sys.platform == 'win32':
     print('SKIP: hostname shell regression runs on Linux CI')
@@ -50,6 +51,8 @@ die() { echo "$*" >&2; exit 1; }
 hostname() { cat "$scratch/runtime"; }
 '''
     prefix += next(line for line in source.splitlines() if line.startswith('setup_stage() {')) + '\n'
+    start = source.index('write_setup_status() {')
+    prefix += source[start:source.index('\n}', start) + 2] + '\n'
     prefix += '\nexport scratch=' + shlex.quote(str(root))
     prefix += '\nstate=' + shlex.quote(str(state))
     prefix += '\nhere=' + shlex.quote(str(here)) + '\n'

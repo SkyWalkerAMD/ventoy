@@ -1,7 +1,7 @@
-"""Run the rendered storage guard against real LVM/MD in disposable QEMU disks.
+"""Run the rendered storage guard against LVM, MD and Btrfs in disposable QEMU disks.
 
 Requires Debian/Ubuntu mkinitramfs, a matching installed kernel, QEMU, lvm2,
-mdadm, udev, fdisk and e2fsprogs. No KVM, host block devices or guest network.
+mdadm, btrfs-progs, udev, fdisk and e2fsprogs. No KVM, host block devices or guest network.
 This validates preflight and scoped metadata preparation, not a full OS install.
 """
 import argparse
@@ -47,12 +47,14 @@ def run(args):
         hook = config / 'hooks/ventoy-storage-test'
         hook.parent.mkdir(exist_ok=True)
         # copy_exec preserves the binaries and their shared-library dependencies.
-        hook.write_text('''#!/bin/sh
+        hook.write_text(r'''#!/bin/sh
 set -eu
 case "${1:-}" in prereqs) exit 0;; esac
 . /usr/share/initramfs-tools/hook-functions
 mkdir -p "$DESTDIR/qa/bin"
-for tool in sh bash udevadm sfdisk lsblk blkid sha256sum mkfs.ext4 mkswap swapon swapoff pvs pvcreate pvremove vgcreate vgchange vgextend vgrename vgremove lvcreate mdadm; do
+for tool in sh bash dd chmod grep sed sort tr mktemp readlink sha256sum \
+    udevadm sfdisk partx lsblk blkid mkfs.ext4 mkfs.btrfs btrfs mkswap swapon swapoff \
+    pvs pvcreate pvremove vgcreate vgchange vgextend vgrename vgremove lvcreate mdadm; do
     copy_exec "$(readlink -f "$(command -v "$tool")")" "/qa/bin/$tool"
 done
 copy_exec /lib/systemd/systemd-udevd
@@ -81,7 +83,7 @@ cp "$VENTOY_VM_WORK"/qa/*.sh "$DESTDIR/qa/"
         match = re.search(r'^VC_STORAGE_VM_PASS (\d+)\s*$', result, re.M)
         if not match or 'VC_STORAGE_VM_FAILED' in result:
             raise RuntimeError('Storage VM failed; inspect ' + str(log))
-        print('Real LVM/MD storage guard: %s checks passed; log: %s' % (match[1], log))
+        print('Real LVM/MD/Btrfs storage guard: %s checks passed; log: %s' % (match[1], log))
 
 
 if __name__ == '__main__':

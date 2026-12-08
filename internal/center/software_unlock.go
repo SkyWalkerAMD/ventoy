@@ -11,18 +11,22 @@ import (
 // Kept outside tools and setup bundles. Rotation takes effect on the next setup
 // run without publishing the secret in a manifest, image or public repository.
 func (s *Server) softwareFYHOCUnlock(w http.ResponseWriter, r *http.Request) {
-	softwareSecret(w, s.config.FYHOCUnlockPasswordFile, "FYHOC unlock", "password", 0)
+	s.softwareSecret(w, s.config.FYHOCUnlockPasswordFile, "FYHOC unlock", "password", 0)
 }
 
 func (s *Server) softwareFYHOCTInstall(w http.ResponseWriter, r *http.Request) {
-	softwareSecret(w, s.config.FYHOCTInstallKeyFile, "FYHOCT installation", "key", 32)
+	s.softwareSecret(w, s.config.FYHOCTInstallKeyFile, "FYHOCT installation", "key", 32)
 }
 
-func softwareSecret(w http.ResponseWriter, name, purpose, field string, exact int) {
+func (s *Server) softwareSecret(w http.ResponseWriter, name, purpose, field string, exact int) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if name == "" {
 		respond(w, 200, map[string]any{"enabled": false})
+		return
+	}
+	if !nodeJoinFileOutsideSoftware(name, s.config.SoftwareDir) {
+		fail(w, 503, purpose+" credential must be outside software_dir")
 		return
 	}
 	info, err := os.Lstat(name)

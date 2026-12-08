@@ -28,8 +28,11 @@ func (s *Server) supportSettings() map[string][]byte {
 		"support-wget.conf": []byte("header = Authorization: Bearer " + s.diagnosticToken() + "\n"),
 		"support-cache-url": []byte("\n"),
 	}
-	if s.config.InstallerCacheDir != "" && s.config.InstallerCacheURL != "" {
-		files["support-cache-url"] = []byte(s.config.InstallerCacheURL + "/installer-cache\n")
+	if endpoint := s.installerCacheEndpoint(false); endpoint != nil {
+		files["support-cache-url"] = []byte(endpoint.String() + "\n")
+	}
+	if endpoint := s.installerCacheEndpoint(true); endpoint != nil {
+		files["support-cache-url6"] = []byte(endpoint.String() + "\n")
 	}
 	if s.config.PXEIPv6URL != "" {
 		files["support-url6"] = []byte(s.config.PXEIPv6URL + "/diagnostics/v1/report\n")

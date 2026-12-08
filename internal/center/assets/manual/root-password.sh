@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Collect the optional password on a terminal, then apply it through a pipe.
-set +x
+set +ax
+unset password confirmation
 set -Eeuo pipefail
 umask 077
 ulimit -c 0
@@ -39,11 +40,15 @@ if [[ ${1:-} == --prompt ]]; then
 fi
 
 [[ ${1:-} == --apply && ! -t 0 && -d $state ]] || exit 2
-exec 7>"$state/lock"
+ssh_mode=${2:---check}
+keep=${3:-0}
+[[ $ssh_mode == --check || $ssh_mode == --apply ]] && [[ $keep == 0 || $keep == 1 ]] || exit 2
+# Full setup already holds this lock across the account and SSH transaction.
+if [[ ! /proc/self/fd/7 -ef "$state/lock" ]]; then exec 7>"$state/lock"; fi
 flock -n 7 || { echo 'Another setup/check is running; root password unchanged.' >&2; exit 1; }
 IFS= read -r password && [[ -n $password ]] || exit 2
 [[ ! -e "$state/login-policy.json" && ! -L "$state/login-policy.json" ]] || exit 1
-scratch=$(mktemp -d "$state/password-check.XXXXXXXX")
+scratch=$(mktemp -d /run/ventoy-password-check.XXXXXXXX)
 trap 'unset password confirmation; rm -rf -- "$scratch"' EXIT
 printf '%s\n' "$password" > "$scratch/root-password"
 chmod 0600 "$scratch/root-password"
@@ -56,8 +61,8 @@ unset password confirmation
 # trying the default password against a deliberately customized root account.
 printf 'custom root password; do not restore the default\n' > "$state/root-password-custom"
 chmod 0600 "$state/root-password-custom"
-if ! bash "$here/manual-ssh.sh" --check 0 "$scratch/root-password"; then
+if ! bash "$here/manual-ssh.sh" "$ssh_mode" "$keep" "$scratch/root-password"; then
     echo 'Root password was changed, but SSH verification failed. Keep this session open and check the error above.' >&2
     exit 1
 fi
-echo 'ROOT_PASSWORD_VERIFIED: new password applied and actual root SSH login passed; user password unchanged.'
+echo 'ROOT_PASSWORD_VERIFIED: new password applied and actual root SSH login passed.'

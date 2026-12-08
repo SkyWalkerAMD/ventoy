@@ -132,4 +132,9 @@ if [ "$mode" = --apply ]; then
     for disk in "${disks[@]}"; do "$grub" --target=i386-pc "/dev/$disk"; done
 fi
 {{end}}
+if [ "$mode" = --apply ]; then
+    mkdir -p /var/lib/ventoy-center
+    printf '%s\n' {{range .Request.StoragePlan.DiskSerials}}{{sh .}} {{end}}> /var/lib/ventoy-center/raid1-target-serials.next
+    mv -f /var/lib/ventoy-center/raid1-target-serials.next /var/lib/ventoy-center/raid1-target-serials
+fi
 echo 'Ventoy RAID: root LVM, both RAID1 arrays and both boot members verified'

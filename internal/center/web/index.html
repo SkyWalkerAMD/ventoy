@@ -67,8 +67,8 @@
       </section>
       <section id="operations" class="page" hidden>
         <div class="page-heading"><div><div class="eyebrow">RELEASE & STORAGE</div><h1>版本与维护</h1><p>查看管理端、系统入口和预置 setup 是否一致。</p></div><button id="audit-release">校验全部入口文件</button></div>
-        <div id="release-summary" class="panel padded"></div><p id="release-audit" role="status"></p>
-        <div id="release-entries" class="panel"></div>
+        <div id="release-summary" class="panel padded"></div><div id="release-entries" class="panel"></div>
+        <p id="release-audit-status" role="status"></p><p id="release-audit" role="status"></p><div id="release-audit-entries" class="panel" hidden></div>
         <div class="section-heading"><h2>安装依赖缓存</h2><span class="muted">计数从服务启动开始</span></div><div id="cache-summary" class="panel padded"></div><div id="cache-warm" class="panel"></div>
         <div class="section-heading"><h2>磁盘与备份</h2><button id="scan-storage">核对目录占用</button></div><div id="storage-summary" class="panel padded"><p>点击核对，读取目录占用及最近一次维护快照。</p></div><div id="storage-directories" class="panel"></div><div id="storage-releases" class="panel"></div>
         <div class="note"><span>↳</span><p>发布先生成和校验完整版本，等待安装任务及网络镜像连接退出后再切换；失败自动回退。原始 ISO 保留，旧备份至少保留七天和最近两个版本。清理和发布由中心服务器的维护工具执行。</p></div>
@@ -123,8 +123,8 @@
 <dialog id="close-dialog"><form id="close-form"><div class="dialog-heading"><h2>结束失败任务</h2><button type="button" class="close" data-close aria-label="关闭">×</button></div><p id="close-target"></p><div class="warning">此操作只结束任务记录，不会停止客户端正在执行的安装程序。请先在客户端确认安装已停止。</div><label>输入完整节点名<input name="name" required autocomplete="off"></label><label>结单原因<input name="reason" required maxlength="160"></label><label class="check"><input name="stopped" type="checkbox" required> 我已确认客户端停止安装</label><div class="dialog-actions"><button type="button" data-close>返回</button><button class="danger">标记失败并结束</button></div></form></dialog>
 <dialog id="detail-dialog" class="wide"><div class="dialog-heading"><h2>任务记录</h2><button class="close" data-close aria-label="关闭">×</button></div><div id="job-detail"></div></dialog>
 <dialog id="preparation-dialog" class="wide"><div class="dialog-heading"><h2>iVentoy 安装文件</h2><button class="close" data-close aria-label="关闭">×</button></div><div id="preparation-body"></div></dialog>
-<dialog id="pxe-dialog" class="wide"><form id="pxe-form"><div class="dialog-heading"><h2>添加 PXE 系统入口</h2><button type="button" class="close" data-close aria-label="关闭">×</button></div>
-  <p>此入口可重复用于不同机器。每次新安装均需核对本机目标盘；完成的安装不会因再次网启自动重装。</p>
+<dialog id="pxe-dialog" class="wide"><form id="pxe-form"><div class="dialog-heading"><h2 id="pxe-form-title">添加 PXE 系统入口</h2><button type="button" class="close" data-close aria-label="关闭">×</button></div>
+  <p>选择自动安装脚本时，客户端按入口的选盘策略安装。再次选择该脚本可能重装同一台机器。</p>
   <div class="form-grid">
     <label class="span-2">菜单名称（含版本）<input name="label" required maxlength="100" placeholder="Ubuntu Server 22.04.3 自动安装"></label>
     <label>系统模板<select name="profile" required></select></label><label>原始 ISO<select name="iso" required></select></label>
@@ -133,7 +133,14 @@
     <p class="span-2" data-password-policy hidden></p>
     <label class="span-2">SSH 公钥（可选）<input name="ssh_key" placeholder="ssh-ed25519 …"></label>
   </div><p class="muted">从此入口安装的机器使用上述账户设置。保存后准备文件，再按说明关联 iVentoy。</p>
+  <label class="check" hidden><input type="checkbox" name="bindings_removed">已在 iVentoy 解除旧自动安装脚本和注入文件的关联。保存会退役原入口并保留原制品，新入口须重新准备和关联。</label>
   <div class="dialog-actions"><button type="button" data-close>取消</button><button class="primary">保存入口</button></div>
+</form></dialog>
+<dialog id="retire-pxe-dialog"><form id="retire-pxe-form">
+  <div class="dialog-heading"><h2 id="retire-pxe-title"></h2><button type="button" class="close" data-close aria-label="关闭">×</button></div>
+  <p id="retire-pxe-target"></p>
+  <label class="check" hidden><input type="checkbox" name="bindings_removed">已在 iVentoy 解除旧自动安装脚本和注入文件的关联。原文件会保留，旧入口授权将失效。</label>
+  <div class="dialog-actions"><button type="button" data-close>返回</button><button type="submit" class="danger">确认移除入口</button></div>
 </form></dialog>
 <script src="/app.js" defer></script>
 </body></html>

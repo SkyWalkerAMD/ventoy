@@ -87,7 +87,8 @@ if __name__ == '__main__':
     if not any(line.startswith('linux-image-' + release + '\t') and line.endswith('\tinstalled')
                for line in packages.splitlines()):
         packages += kernel.media_kernel_metadata(release)
-    cache_file = Path(__file__).with_name('support-cache-url')
-    cache = cache_file.read_text().strip() if cache_file.is_file() else ''
+    cache = subprocess.check_output(
+        ['/bin/sh', str(Path(__file__).with_name('support-cache.sh')), '--url'],
+        universal_newlines=True).strip()
     prepare('/autoinstall.yaml', release, packages, kernel.lock_installer_kernel, ubuntu_version(), cache)
     print('Ventoy manual install: interactive screens retained; media kernel pinned; automatic package upgrades blocked.')

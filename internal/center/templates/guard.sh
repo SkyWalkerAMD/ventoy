@@ -11,7 +11,8 @@ for nic in /sys/class/net/*/address; do
 done
 [ "$matched" -eq 1 ] || { echo 'MAC mismatch; installation stopped' >&2; exit 1; }
 {{if .StorageGuard}}{{.StorageGuard}}
-{{else}}disk_matches() {
+{{else}}{{template "storage-probe.sh" .}}
+disk_matches() {
     # CentOS 7's lsblk leaves SERIAL empty for virtio-blk, even when sysfs has it.
     # Examine every whole disk so the fallback cannot hide duplicate serials.
     for candidate in $(lsblk -dn -o NAME,TYPE | awk '$2 == "disk" {print $1}'); do
@@ -32,18 +33,20 @@ disk=$(disk_matches {{sh .Machine.DiskSerial}})
 case "$disk" in *[!a-zA-Z0-9_-]*) echo 'Invalid disk name' >&2; exit 1;; esac
 [ -b "/dev/$disk" ] || exit 1
 [ "$(lsblk -dn -o TYPE "/dev/$disk" | tr -d ' ')" = disk ] || { echo 'Whole physical disk required' >&2; exit 1; }
-[ "$(lsblk -dn -o TRAN "/dev/$disk" | tr -d ' ')" != usb ] || { echo 'USB disk rejected' >&2; exit 1; }
-case "$(readlink -f "/sys/block/$disk")" in
-    */usb*/*|*/session*/*|*/virtual/*) echo 'External or virtual target rejected' >&2; exit 1;;
-esac
+properties=$(udevadm info --query=property --path="/sys/block/$disk")
+transport=$(lsblk -dn -o TRAN "/dev/$disk")
+[ "$(vc_disk_location "/sys/block/$disk" "$properties" "$transport")" = internal ] || { echo 'External or unverified target rejected' >&2; exit 1; }
 [ "$(cat "/sys/block/$disk/ro")" = 0 ] && [ "$(cat "/sys/block/$disk/removable")" = 0 ] || { echo 'Read-only or removable target rejected' >&2; exit 1; }
 mounts=$(lsblk -nr -o MOUNTPOINT "/dev/$disk")
 if printf '%s\n' "$mounts" | grep -q '[^[:space:]]'; then
     echo 'Mounted disk or active swap; installation stopped' >&2; exit 1
 fi
 # Existing multi-device storage needs an explicit storage plan, not this template.
-signatures=$(lsblk -nr -o FSTYPE "/dev/$disk")
-if printf '%s\n' "$signatures" | grep -Eq '^(isw_raid_member|ddf_raid_member|zfs_member|bcache)$'; then
+for holder in /sys/block/"$disk"/holders/* /sys/block/"$disk"/"$disk"*/holders/*; do
+    [ ! -e "$holder" ] || { echo 'Active RAID/LVM rejected' >&2; exit 1; }
+done
+signatures=$(vc_disk_signatures "$disk") || { echo 'Cannot verify storage signatures' >&2; exit 1; }
+if printf '%s\n' "$signatures" | grep -Eq '^(isw_raid_member|ddf_raid_member|zfs_member|bcache|btrfs|mpath_member)$'; then
     echo 'Unsupported storage metadata on target; inspect the existing array or pool before retrying' >&2; exit 1
 fi
 if printf '%s\n' "$signatures" | grep -Eq '^(LVM2_member|linux_raid_member)$'; then
@@ -77,7 +80,7 @@ printf '%s' {{sh .CA}} > /tmp/ventoy-center-ca.crt
 {{if .Target.Desktop}}python3 - <<'VC_UBI_CLAIM'
 import ssl, urllib.request
 request = urllib.request.Request({{yaml (printf "%s/event" .Base)}}, data=b'{"state":"installing"}', headers={"Authorization": {{yaml (printf "Bearer %s" .Token)}}, "Content-Type": "application/json"})
-with urllib.request.urlopen(request, context=ssl.create_default_context(cafile='/tmp/ventoy-center-ca.crt'), timeout=30) as response:
+with urllib.request.urlopen(request, context=ssl.create_default_context({{if .CA}}cafile='/tmp/ventoy-center-ca.crt'{{end}}), timeout=30) as response:
     response.read()
 VC_UBI_CLAIM
 {{else}}{{if .CA}}curl --cacert /tmp/ventoy-center-ca.crt{{else}}curl{{end}} --fail --silent --show-error --connect-timeout 10 --max-time 30 \

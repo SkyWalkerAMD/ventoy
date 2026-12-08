@@ -81,6 +81,7 @@ type process struct {
 	Stat      taskStat
 	Tool      string
 	Exe       string
+	Image     *executableImage
 	CWD       string
 	Batch     string
 	Threads   []taskStat
@@ -114,10 +115,11 @@ type procFS struct {
 	ReadFile func(string) ([]byte, error)
 	Readlink func(string) (string, error)
 	ReadDir  func(string) ([]os.DirEntry, error)
+	ImageID  func(string) (executableImage, error)
 }
 
 func newProc(product string) procFS {
-	return procFS{"/proc", product, os.ReadFile, os.Readlink, os.ReadDir}
+	return procFS{"/proc", product, os.ReadFile, os.Readlink, os.ReadDir, executableID}
 }
 
 func (p procFS) readStat(path string) (taskStat, error) {
@@ -158,7 +160,12 @@ func (p procFS) toolFor(exe string) string {
 	return ""
 }
 
-func (p procFS) readProcess(pid int, group string) (process, error) {
+// A journal from 1.0.3 has no mapped-file identity. Keep a live thread's undo
+// record if its old image can no longer be identified through the packaged path.
+var errLegacyImage = errors.New("cannot verify the executable image for a previously recorded thread")
+var errNoGroup = errors.New("node service has no control group; undo record retained for a live thread")
+
+func (p procFS) readProcess(pid int, group string, undo *savedThread) (process, error) {
 	var out process
 	dir := filepath.Join(p.Root, strconv.Itoa(pid))
 	exe, err := p.Readlink(filepath.Join(dir, "exe"))
@@ -166,7 +173,7 @@ func (p procFS) readProcess(pid int, group string) (process, error) {
 		return out, err
 	}
 	tool := p.toolFor(exe)
-	if tool == "" {
+	if tool == "" && undo == nil {
 		return out, errors.New("unmanaged executable")
 	}
 	cg, err := p.ReadFile(filepath.Join(dir, "cgroup"))
@@ -183,6 +190,18 @@ func (p procFS) readProcess(pid int, group string) (process, error) {
 	if st.ID != pid || st.State == "Z" || st.State == "X" {
 		return out, errors.New("exited process")
 	}
+	if undo != nil {
+		if st.Start != undo.ProcessStart {
+			return out, errors.New("process identity changed")
+		}
+		if undo.Image != nil {
+			// The old inode can remain mapped after a package rename or unlink.
+			// Only journal rechecks use this path; discovery still requires a packaged executable.
+			tool = "mprime"
+		} else if tool == "" {
+			return out, errLegacyImage
+		}
+	}
 	cwd, err := p.Readlink(filepath.Join(dir, "cwd"))
 	if err != nil {
 		return out, err
@@ -190,7 +209,13 @@ func (p procFS) readProcess(pid int, group string) (process, error) {
 	if !inTree(cwd, "/var/lib/"+p.Product+"/node") {
 		return out, errors.New("outside node data directory")
 	}
+	var image *executableImage
 	if tool == "mprime" {
+		id, err := p.ImageID(filepath.Join(dir, "exe"))
+		if err != nil {
+			return out, err
+		}
+		image = &id
 		raw, err := p.ReadFile(filepath.Join(dir, "cmdline"))
 		if err != nil {
 			return out, err
@@ -209,7 +234,7 @@ func (p procFS) readProcess(pid int, group string) (process, error) {
 		}
 	}
 	ag, _ := p.ReadFile(filepath.Join(dir, "autogroup"))
-	return process{Stat: st, Tool: tool, Exe: exe, CWD: cwd, Batch: path.Dir(cwd), CPUGroup: cpuGroup(cg), AutoGroup: strings.TrimSpace(string(ag))}, nil
+	return process{Stat: st, Tool: tool, Exe: exe, Image: image, CWD: cwd, Batch: path.Dir(cwd), CPUGroup: cpuGroup(cg), AutoGroup: strings.TrimSpace(string(ag))}, nil
 }
 
 func (p procFS) thread(pid, tid int, group string) (taskStat, error) {
@@ -239,7 +264,7 @@ func (p procFS) discover(group string) ([]process, error) {
 		if err != nil || pid <= 0 {
 			continue
 		}
-		item, err := p.readProcess(pid, group)
+		item, err := p.readProcess(pid, group, nil)
 		if err != nil {
 			continue
 		}
@@ -262,12 +287,18 @@ func (p procFS) discover(group string) ([]process, error) {
 	return out, nil
 }
 
+type executableImage struct {
+	Device uint64 `json:"device"`
+	Inode  uint64 `json:"inode"`
+}
+
 type savedThread struct {
-	PID          int    `json:"pid"`
-	TID          int    `json:"tid"`
-	ProcessStart uint64 `json:"process_start"`
-	ThreadStart  uint64 `json:"thread_start"`
-	Original     int    `json:"original_nice"`
+	PID          int              `json:"pid"`
+	TID          int              `json:"tid"`
+	ProcessStart uint64           `json:"process_start"`
+	ThreadStart  uint64           `json:"thread_start"`
+	Original     int              `json:"original_nice"`
+	Image        *executableImage `json:"image,omitempty"`
 }
 
 func (s savedThread) key() string {
@@ -275,18 +306,21 @@ func (s savedThread) key() string {
 }
 
 func identity(pr process, th taskStat) savedThread {
-	return savedThread{pr.Stat.ID, th.ID, pr.Stat.Start, th.Start, th.Nice}
+	return savedThread{PID: pr.Stat.ID, TID: th.ID, ProcessStart: pr.Stat.Start, ThreadStart: th.Start, Original: th.Nice, Image: pr.Image}
 }
 
 // Revalidate both process and thread immediately before setpriority. Linux 4.18
 // exposes this operation by numeric TID; it has no atomic pidfd equivalent.
-func (p procFS) recheck(s savedThread, group string) (taskStat, error) {
-	pr, err := p.readProcess(s.PID, group)
-	if err != nil {
-		return taskStat{}, err
-	}
-	if pr.Tool != "mprime" || pr.Stat.Start != s.ProcessStart {
-		return taskStat{}, errors.New("process identity changed")
+func (p procFS) recheck(s *savedThread, group string, undo bool) (taskStat, error) {
+	if undo && group == "" {
+		th, err := p.readStat(filepath.Join(p.Root, strconv.Itoa(s.PID), "task", strconv.Itoa(s.TID), "stat"))
+		if err != nil {
+			return th, err
+		}
+		if th.ID == s.TID && th.Start == s.ThreadStart && th.State != "Z" && th.State != "X" {
+			return th, errNoGroup
+		}
+		return th, errors.New("thread identity changed")
 	}
 	th, err := p.thread(s.PID, s.TID, group)
 	if err != nil {
@@ -295,6 +329,18 @@ func (p procFS) recheck(s savedThread, group string) (taskStat, error) {
 	if th.Start != s.ThreadStart {
 		return th, errors.New("thread identity changed")
 	}
+	var recorded *savedThread
+	if undo {
+		recorded = s
+	}
+	pr, err := p.readProcess(s.PID, group, recorded)
+	if err != nil {
+		return th, err
+	}
+	if pr.Tool != "mprime" || pr.Stat.Start != s.ProcessStart || (s.Image != nil && *s.Image != *pr.Image) {
+		return th, errors.New("process identity changed")
+	}
+	s.Image = pr.Image
 	return th, nil
 }
 
@@ -321,12 +367,19 @@ func (c controller) adjust(group string) (int, error) {
 	}
 	changed := false
 	for k, s := range c.State.Threads {
-		if _, err := c.Proc.recheck(s, group); err != nil {
+		legacy := s.Image == nil
+		if _, err := c.Proc.recheck(&s, group, true); err != nil {
+			if errors.Is(err, errLegacyImage) {
+				continue
+			}
 			var ioerr *os.PathError
 			if !os.IsNotExist(err) && errors.As(err, &ioerr) {
 				return 0, err
 			}
 			delete(c.State.Threads, k)
+			changed = true
+		} else if legacy {
+			c.State.Threads[k] = s
 			changed = true
 		}
 	}
@@ -355,7 +408,7 @@ func (c controller) adjust(group string) (int, error) {
 	}
 	n := 0
 	for _, s := range candidates {
-		th, err := c.Proc.recheck(s, group)
+		th, err := c.Proc.recheck(&s, group, false)
 		if err != nil || th.Nice != 19 || !ordinary(th.Policy) {
 			continue
 		}
@@ -374,9 +427,9 @@ func (c controller) restore(group string) (int, error) {
 	n := 0
 	var first error
 	for k, s := range c.State.Threads {
-		th, err := c.Proc.recheck(s, group)
+		th, err := c.Proc.recheck(&s, group, true)
 		var ioerr *os.PathError
-		if err != nil && !os.IsNotExist(err) && errors.As(err, &ioerr) {
+		if errors.Is(err, errLegacyImage) || errors.Is(err, errNoGroup) || (err != nil && !os.IsNotExist(err) && errors.As(err, &ioerr)) {
 			if first == nil {
 				first = err
 			}

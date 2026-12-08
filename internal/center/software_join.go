@@ -33,6 +33,9 @@ var nodeJoinPinRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func nodeJoinFileOutsideSoftware(name, directory string) bool {
 	outside := func(name, directory string) bool {
+		if filepath.IsAbs(name) && filepath.IsAbs(directory) && !strings.EqualFold(filepath.VolumeName(name), filepath.VolumeName(directory)) {
+			return true
+		}
 		rel, err := filepath.Rel(directory, name)
 		return err == nil && (rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel))
 	}
@@ -41,9 +44,21 @@ func nodeJoinFileOutsideSoftware(name, directory string) bool {
 	}
 	// Check existing directory aliases as well as the configured paths. Missing
 	// credentials can be supplied after startup; requests fail until available.
-	resolvedName, nameErr := filepath.EvalSymlinks(name)
-	resolvedDir, dirErr := filepath.EvalSymlinks(directory)
-	return nameErr != nil || dirErr != nil || outside(resolvedName, resolvedDir)
+	resolvedName, nameErr := resolveSoftwarePath(name)
+	resolvedDir, dirErr := resolveSoftwarePath(directory)
+	return nameErr == nil && dirErr == nil && outside(resolvedName, resolvedDir)
+}
+
+func resolveSoftwarePath(name string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(name)
+	if !os.IsNotExist(err) || filepath.Dir(name) == name {
+		return resolved, err
+	}
+	parent, err := resolveSoftwarePath(filepath.Dir(name))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parent, filepath.Base(name)), nil
 }
 
 func readNodeJoinConfig(name string) (nodeJoinConfig, error) {

@@ -2,6 +2,7 @@ package center
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -14,7 +15,7 @@ import (
 
 func reportMetadata(text string) map[string]string {
 	allowed := map[string]bool{}
-	for _, k := range strings.Fields("node_id attempt_id boot_id hostname system mode release cpu_vendor rootfs raid setup_sha256 setup_status update_policy failure_stage exit_status") {
+	for _, k := range strings.Fields("node_id attempt_id boot_id hostname system mode release cpu_vendor rootfs raid setup_sha256 setup_expected_sha256 setup_applied_sha256 setup_applied_payload_sha256 setup_status update_policy failure_stage exit_status") {
 		allowed[k] = true
 	}
 	out := map[string]string{}
@@ -52,25 +53,37 @@ type AcceptanceRecord struct {
 var acceptanceChecks = []string{"disk_boot", "second_boot", "ssh", "console", "dhcp", "kernel_updates", "filesystem", "setup"}
 var acceptanceReleaseRE = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?$`)
 
-func (s *Server) acceptanceRecords() []AcceptanceRecord {
-	rows := []AcceptanceRecord{}
+func (s *Server) eachAcceptanceRecord(visit func(AcceptanceRecord)) error {
 	dir := filepath.Join(s.config.DataDir, "acceptance")
-	files, _ := os.ReadDir(dir)
+	files, err := os.ReadDir(dir)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	var readErr error
 	for _, e := range files {
 		if !e.Type().IsRegular() || !strings.HasSuffix(e.Name(), ".json") || !reportIDRE.MatchString(strings.TrimSuffix(e.Name(), ".json")) {
 			continue
 		}
 		f, err := safeOpen(dir, e.Name(), ".json")
 		if err != nil {
+			readErr = errors.Join(readErr, err)
 			continue
 		}
 		var a AcceptanceRecord
 		err = json.NewDecoder(io.LimitReader(f, 32<<10)).Decode(&a)
 		f.Close()
-		if err == nil {
-			rows = append(rows, a)
+		if err != nil {
+			readErr = errors.Join(readErr, err)
+			continue
 		}
+		visit(a)
 	}
+	return readErr
+}
+
+func (s *Server) acceptanceRecords() []AcceptanceRecord {
+	rows := []AcceptanceRecord{}
+	_ = s.eachAcceptanceRecord(func(a AcceptanceRecord) { rows = append(rows, a) })
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Time.After(rows[j].Time) })
 	return rows
 }
@@ -115,18 +128,20 @@ func (s *Server) recordAcceptance(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	s.reportMu.Lock()
+	defer s.reportMu.Unlock()
 	for _, id := range a.Reports {
 		if !reportIDRE.MatchString(id) {
 			fail(w, 400, "无效报告编号")
 			return
 		}
-		f, err := safeOpen(filepath.Join(s.config.DataDir, "installation-reports"), id+".json", ".json")
+		f, err := s.openInstallationReport(id)
 		if err != nil {
 			fail(w, 400, "关联报告不存在")
 			return
 		}
 		var report InstallationReport
-		err = json.NewDecoder(io.LimitReader(f, 128<<10)).Decode(&report)
+		err = json.NewDecoder(io.LimitReader(f, savedReportLimit)).Decode(&report)
 		f.Close()
 		if err != nil || (report.Metadata["release"] != "" && report.Metadata["release"] != a.Release) {
 			fail(w, 400, "关联报告的版本与验收版本不一致")
@@ -140,8 +155,6 @@ func (s *Server) recordAcceptance(w http.ResponseWriter, r *http.Request) {
 	a.Basis = "operator-attested"
 	a.Node = redactReport(a.Node)
 	a.Notes = redactReport(a.Notes)
-	s.reportMu.Lock()
-	defer s.reportMu.Unlock()
 	dir := filepath.Join(s.config.DataDir, "acceptance")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		fail(w, 500, "无法保存验收记录")
@@ -153,9 +166,16 @@ func (s *Server) recordAcceptance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b, _ := json.MarshalIndent(a, "", "  ")
-	if err := writeNew(filepath.Join(dir, a.ID+".json"), b); err != nil {
+	if err := createInitialFile(filepath.Join(dir, a.ID+".json"), b); err != nil {
+		// A directory sync can fail after the complete record became visible.
+		s.reportRefs = nil
 		fail(w, 500, "无法保存验收记录")
 		return
+	}
+	if s.reportRefs != nil {
+		for _, id := range a.Reports {
+			s.reportRefs[id] = true
+		}
 	}
 	respond(w, 201, a)
 }

@@ -89,11 +89,11 @@ installed_ok() {
     systemctl is-enabled --quiet "$unit" || return 1
     systemctl is-active --quiet "$unit" || return 1
     "$binary" preflight --product "$product" >/dev/null || return 1
-    "$binary" check-scheduling --product "$product" >/dev/null
+    "$binary" check-scheduling --product "$product" "$@" >/dev/null
 }
 
 if [[ $mode == check ]]; then
-    installed_ok || die 'Helper/service/source verification failed. Run this script without --check to install or repair.'
+    installed_ok || die 'Helper verification incomplete. Check that the node service is running and its CPU controller is active.'
     printf 'P95_PRIORITY_VERIFIED: %s %s; service enabled/active, binary and retained source verified. No hardware test was performed.\n' "$product" "$release"
     exit 0
 fi
@@ -101,7 +101,7 @@ fi
 systemd_info=$(systemctl --version)
 read -r _ systemd_version _ <<< "$systemd_info"
 [[ $systemd_version =~ ^[0-9]+$ && $systemd_version -ge 219 ]] || die 'This helper requires systemd 219 or later.'
-if installed_ok; then
+if installed_ok --allow-inactive; then
     printf 'P95_PRIORITY_UNCHANGED: %s %s verified; existing helper kept running.\n' "$product" "$release"
     exit 0
 fi
@@ -126,7 +126,7 @@ else
     rmdir -- "$staging/extracted" "$staging"
 fi
 bash "$stored/install.sh" "$product"
-installed_ok || die 'Installation returned but the final helper checks failed.'
+installed_ok --allow-inactive || die 'Installation returned but the final helper checks failed.'
 printf 'P95_PRIORITY_READY: %s %s\nSource and instructions: %s\n' "$product" "$release" "$stored"
 printf 'During a mixed test: %s status --product %s --seconds 10\n' "$binary" "$product"
 exit 0

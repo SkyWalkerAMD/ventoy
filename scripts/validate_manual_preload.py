@@ -55,22 +55,47 @@ with tempfile.TemporaryDirectory(prefix='ventoy-preload-test-') as temp:
     updated = payload + b'# updated managed setup\n'
     (src / 'ventoy-linux-setup.run').write_bytes(updated)
     (src / 'setup.sha256').write_text(hashlib.sha256(updated).hexdigest() + '  ventoy-linux-setup.run\n')
-    for kind in ('managed', 'applied', 'missing-record', 'stale-marker'):
+    for kind in ('managed', 'backup-written', 'runner-replaced', 'checksum-replaced',
+                 'conflicting-backup', 'custom-checksum', 'unrelated-marker', 'applied', 'missing-record', 'stale-marker'):
         upgrade = base / ('upgrade-' + kind)
         shutil.copytree(target, upgrade)
+        runner = upgrade / 'root/ventoy-linux-setup.run'
+        sidecar = upgrade / 'root/ventoy-linux-setup.run.sha256'
+        marker = upgrade / 'var/lib/ventoy-center/manual-setup-preloaded'
+        backup = runner.with_name(runner.name + '.preload-backup.' + hashlib.sha256(payload).hexdigest())
         if kind == 'applied':
             (upgrade / 'var/lib/ventoy-center/manual-init').mkdir()
         elif kind == 'missing-record':
-            (upgrade / 'root/ventoy-linux-setup.run.sha256').unlink()
+            sidecar.unlink()
         elif kind == 'stale-marker':
-            (upgrade / 'var/lib/ventoy-center/manual-setup-preloaded').write_text('PRELOADED_ONLY\nsha256=wrong\n')
-        run(src / 'copy-to-target.sh', upgrade, ok=(kind == 'managed'))
-        assert (upgrade / 'root/ventoy-linux-setup.run').read_bytes() == (updated if kind == 'managed' else payload)
-        if kind == 'managed':
-            backup = upgrade / ('root/ventoy-linux-setup.run.preload-backup.' + hashlib.sha256(payload).hexdigest())
+            marker.write_text('PRELOADED_ONLY\nsha256=wrong\n')
+        elif kind == 'conflicting-backup':
+            backup.write_bytes(b'operator file')
+        elif kind == 'unrelated-marker':
+            runner.write_bytes(updated)
+            sidecar.write_bytes((src / 'setup.sha256').read_bytes())
+            marker.write_bytes(b'operator file')
+        elif kind in ('backup-written', 'runner-replaced', 'checksum-replaced', 'custom-checksum'):
+            shutil.copy2(runner, backup)
+            if kind != 'backup-written':
+                runner.write_bytes(updated)
+            if kind == 'checksum-replaced':
+                sidecar.write_bytes((src / 'setup.sha256').read_bytes())
+            elif kind == 'custom-checksum':
+                sidecar.write_bytes(b'operator file')
+        recoverable = kind in ('managed', 'backup-written', 'runner-replaced', 'checksum-replaced')
+        before = (runner.read_bytes(), sidecar.read_bytes() if sidecar.exists() else None, marker.read_bytes())
+        run(src / 'copy-to-target.sh', upgrade, ok=recoverable)
+        if recoverable:
+            assert runner.read_bytes() == updated
             assert backup.read_bytes() == payload
-            assert (upgrade / 'root/ventoy-linux-setup.run.sha256').read_bytes() == (src / 'setup.sha256').read_bytes()
+            assert sidecar.read_bytes() == (src / 'setup.sha256').read_bytes()
+            assert 'sha256=' + hashlib.sha256(updated).hexdigest() in marker.read_text().splitlines()
             run(src / 'copy-to-target.sh', upgrade)  # Repeat remains idempotent.
+        else:
+            assert before == (runner.read_bytes(), sidecar.read_bytes() if sidecar.exists() else None, marker.read_bytes())
+            if kind == 'conflicting-backup':
+                assert backup.read_bytes() == b'operator file'
     assert not sentinel.exists()
     (src / 'ventoy-linux-setup.run').write_bytes(payload)
     (src / 'setup.sha256').write_text(hashlib.sha256(payload).hexdigest() + '  ventoy-linux-setup.run\n')

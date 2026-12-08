@@ -95,17 +95,20 @@ done
 [[ -n $python ]] || { echo 'Python >=2.7 is required. Install Python from the OS media, then rerun.' >&2; exit 1; }
 stage=$(mktemp -d /var/tmp/ventoy-manual.XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT
-"$python" - "$0" "$stage" '@ARCHIVE_SHA256@' <<'PY'
+runner_identity=$("$python" - "$0" "$stage" '@ARCHIVE_SHA256@' <<'PY'
 from __future__ import print_function
 import hashlib, io, os, shutil, sys, tarfile
 with open(sys.argv[1], 'rb') as f:
+    runner_hash=hashlib.sha256()
     while True:
         line=f.readline()
         if not line: raise ValueError('Missing archive marker')
+        runner_hash.update(line)
         if line == b'__VENTOY_MANUAL_ARCHIVE__\n': break
     data=f.read(64*1024*1024+1)
 if len(data)>64*1024*1024 or hashlib.sha256(data).hexdigest()!=sys.argv[3]:
     raise ValueError('Package checksum mismatch')
+runner_hash.update(data)
 root=sys.argv[2]; total=0; seen=set()
 with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as archive:
     for member in archive:
@@ -119,8 +122,13 @@ with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as archive:
         target=os.path.join(root,name); parent=os.path.dirname(target)
         if not os.path.isdir(parent): os.makedirs(parent)
         with open(target,'wb') as out: shutil.copyfileobj(archive.extractfile(member),out)
-        os.chmod(target,0o755 if name.endswith(('.sh','.run')) else 0o644)
+        os.chmod(target,member.mode & 0o755)
+manifest=os.path.join(root,'ventoy-manual-setup','SHA256SUMS')
+if os.path.isfile(manifest):
+    with open(manifest,'rb') as f:
+        print(hashlib.sha256(f.read()).hexdigest()+' '+runner_hash.hexdigest())
 PY
+)
 setup_rc=0
 echo 'Ventoy setup @SETUP_VERSION@'
 case "${1:-}" in
@@ -145,7 +153,7 @@ case "${1:-}" in
         restore_user_locale
         exec /bin/bash "$runner" --apply "${upgrade_args[@]}";;
 esac
-bash "$stage/ventoy-manual-setup/install.sh" "$@" || setup_rc=$?
+VENTOY_SETUP_RUNNER_IDENTITY="$runner_identity" bash "$stage/ventoy-manual-setup/install.sh" "$@" || setup_rc=$?
 case "${1:-}" in --restore-user-login|--check-login|--install-fyhoct) exit "$setup_rc";; esac
 # Return control to the original login. A nested shell would keep both setup
 # and a local console session open while waiting for a second exit.

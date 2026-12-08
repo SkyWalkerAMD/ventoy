@@ -11,16 +11,17 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 )
 
-const Version = "0.3.0-alpha.72"
+const Version = "0.3.0-alpha.73"
 
 type Config struct {
 	Listen                    string         `json:"listen"`
 	PublicURL                 string         `json:"public_url"`
-	PXEIPv6URL               string         `json:"pxe_ipv6_url,omitempty"`
+	PXEIPv6URL                string         `json:"pxe_ipv6_url,omitempty"`
 	DataDir                   string         `json:"data_dir"`
 	ISODir                    string         `json:"iso_dir"`
 	PackageDir                string         `json:"package_dir"`
@@ -63,29 +64,65 @@ func Initialize(dir string) error {
 		return err
 	}
 	path := filepath.Join(abs, "config.json")
-	if _, err = os.Stat(path); err == nil {
+	if _, err = os.Lstat(path); err == nil {
 		return errors.New("configuration already exists; retained")
-	}
-	tokenPath := filepath.Join(abs, "admin.token")
-	if err = writeNew(tokenPath, []byte(randomID(32)+"\n")); err != nil {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	tokenPath := filepath.Join(abs, "admin.token")
 	c := Config{Listen: "127.0.0.1:26080", PublicURL: "http://127.0.0.1:26080", DataDir: filepath.Join(abs, "data"), ISODir: filepath.Join(abs, "iso"), PackageDir: filepath.Join(abs, "packages"), AdminTokenFile: tokenPath, IVentoyURL: "http://127.0.0.1:26000"}
 	for _, p := range []string{c.DataDir, c.ISODir, c.PackageDir} {
 		if err = os.MkdirAll(p, 0700); err != nil {
 			return err
 		}
 	}
+	if err := createInitialFile(tokenPath, []byte(randomID(32)+"\n")); err != nil {
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		// An interrupted initialization may have already published its token.
+		info, err := os.Lstat(tokenPath)
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) {
+			return errors.New("existing admin.token must be a private regular file")
+		}
+		if _, err := readAdminToken(tokenPath); err != nil {
+			return err
+		}
+	}
 	b, _ := json.MarshalIndent(c, "", "  ")
-	return writeNew(path, append(b, '\n'))
+	return createInitialFile(path, append(b, '\n'))
 }
 
-func writeNew(path string, data []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+func readAdminToken(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	token := strings.TrimSpace(string(b))
+	if len(token) < 32 {
+		return "", errors.New("admin token must contain at least 32 characters")
+	}
+	return token, nil
+}
+
+// Publish a complete file without replacing an existing file.
+func createInitialFile(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".init-*")
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(data)
+	defer os.Remove(f.Name())
+	if err := writeSynced(f, data); err != nil {
+		return err
+	}
+	return publishInitialFile(f.Name(), path)
+}
+
+func writeSynced(f *os.File, data []byte) error {
+	_, err := f.Write(data)
 	if err == nil {
 		err = f.Sync()
 	}
@@ -139,11 +176,8 @@ func loadConfig(path string) (Config, error) {
 	if c.FYHOCTInstallKeyFile != "" && (c.SoftwareDir == "" || !nodeJoinFileOutsideSoftware(c.FYHOCTInstallKeyFile, c.SoftwareDir)) {
 		return c, errors.New("fyhoct_install_key_file requires software_dir and must be outside it")
 	}
-	if c.FYHOCUnlockPasswordFile != "" && c.SoftwareDir != "" {
-		rel, err := filepath.Rel(c.SoftwareDir, c.FYHOCUnlockPasswordFile)
-		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
-			return c, errors.New("fyhoc_unlock_password_file must be outside software_dir")
-		}
+	if c.FYHOCUnlockPasswordFile != "" && c.SoftwareDir != "" && !nodeJoinFileOutsideSoftware(c.FYHOCUnlockPasswordFile, c.SoftwareDir) {
+		return c, errors.New("fyhoc_unlock_password_file must be outside software_dir")
 	}
 	c.PublicURL = strings.TrimRight(c.PublicURL, "/")
 	u, err := url.Parse(c.PublicURL)
@@ -178,6 +212,15 @@ func loadConfig(path string) (Config, error) {
 		port, err := strconv.Atoi(v6.Port())
 		if ip == nil || ip.To4() != nil || (!ip.IsGlobalUnicast() && !ip.IsLoopback()) || err != nil || port < 1 || port > 65535 || u.Scheme != "https" || c.TLSCert == "" {
 			return c, errors.New("pxe_ipv6_url requires an IPv6 unicast HTTPS address and controller TLS")
+		}
+		if primary := net.ParseIP(host); primary != nil && primary.To4() == nil && !primary.IsUnspecified() {
+			return c, errors.New("a dedicated IPv6 PXE listener requires an IPv4 or wildcard primary listener")
+		}
+		if c.InstallerCacheListen != "" {
+			_, cachePort, _ := net.SplitHostPort(c.InstallerCacheListen)
+			if n, _ := strconv.Atoi(cachePort); n == port {
+				return c, errors.New("IPv6 PXE and installer cache listeners require separate ports")
+			}
 		}
 		c.PXEIPv6URL = "https://" + net.JoinHostPort(ip.String(), strconv.Itoa(port))
 	}

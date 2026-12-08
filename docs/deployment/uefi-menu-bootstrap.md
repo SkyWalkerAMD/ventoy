@@ -41,6 +41,9 @@ The output directory must not exist. Source and output paths may contain only
 ASCII letters, digits, `/`, `_`, `.` and `-`, because upstream Make expands the
 embedded-script path. Local source changes, nonempty ignored local headers,
 a mismatched commit/hash and invalid MAC/URL values stop the build.
+The builder copies the base ISO into a private temporary directory under the
+output path, verifies that copy's SHA-256, and uses it for both ESP extraction
+and boot replay. Allow temporary space for one additional base ISO.
 HTTP(S) URLs must not contain credentials, queries or iPXE variable expansion.
 HTTPS continues to use iPXE's existing certificate validation; this tool does not
 disable it.

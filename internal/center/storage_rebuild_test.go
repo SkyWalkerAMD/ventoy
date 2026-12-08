@@ -83,7 +83,7 @@ func TestSingleRebuildInstallerFiles(t *testing.T) {
 		}
 		for _, firmware := range []string{"bios", "uefi"} {
 			t.Run(p.ID+"-"+firmware, func(t *testing.T) {
-				s := &Server{config: Config{PublicURL: "https://controller.invalid"}}
+				s := installerRenderFixture(t, p)
 				plan := &StoragePlan{Mode: storageSingleRebuild, DiskSerials: []string{"QA-FIRST"}}
 				job := PrivateJob{Job: Job{ID: "rebuild-fixture", OS: p.OS, Profile: p.ID, PXEEntryID: "test", Machine: Machine{Name: "QA-REBUILD", MAC: "52:54:00:25:01:01", DiskSerial: "QA-FIRST", Firmware: firmware}}, Request: JobRequest{Username: "user", PasswordHash: "$6$test$" + strings.Repeat("a", 86), StoragePlan: plan}, Token: "fixture"}
 				files, err := s.renderFiles(job)

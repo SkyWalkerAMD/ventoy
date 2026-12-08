@@ -20,6 +20,9 @@ func pxeFixture(t *testing.T, profile string, legacyPolicy ...string) (*Server, 
 	t.Helper()
 	s := stagingFixture(t)
 	s.config.PublicURL = "https://deploy.example:26080"
+	if strings.HasPrefix(profile, "debian-") {
+		s.ca, _ = syntheticServicePEM(t)
+	}
 	body := map[string]string{"label": "Test release auto install", "profile": profile, "iso": "test.iso", "username": "deployadmin", "password_hash": "$6$example$" + strings.Repeat("a", 86)}
 	mustCode(t, request(s, "POST", "/api/pxe/entries", "", body), 401)
 	w := request(s, "POST", "/api/pxe/entries", s.admin, body)
@@ -240,6 +243,125 @@ func TestPXEInstallerFailureAllowsRetryWithoutReusingJob(t *testing.T) {
 		t.Fatal("repeated failure report changed the new job")
 	}
 }
+
+func TestPXETicketKeepsDiscoveredAuthorization(t *testing.T) {
+	for _, change := range []string{"canceled", "replacement", "new-preset", "legacy-ticket", "new-default"} {
+		t.Run(change, func(t *testing.T) {
+			s, entry := pxeFixture(t, "rocky-9")
+			var preset PrivateJob
+			if change == "canceled" || change == "replacement" {
+				preset = arm(t, s, createFixtureJob(t, s, "rocky", false))
+			}
+			info := pxeTicket(t, s, entry, pxeInventory())
+			if info["preset_job"] != preset.ID {
+				t.Fatal("discover returned a different authorization")
+			}
+			switch change {
+			case "canceled", "replacement":
+				mustCode(t, request(s, "POST", "/api/jobs/"+preset.ID+"/cancel", s.admin, nil), 200)
+				if change == "replacement" {
+					w := request(s, "POST", "/api/jobs", s.admin, preset.Request)
+					mustCode(t, w, 201)
+					var replacement PrivateJob
+					if err := json.Unmarshal(w.Body.Bytes(), &replacement); err != nil {
+						t.Fatal(err)
+					}
+					arm(t, s, replacement)
+				}
+			case "new-preset":
+				arm(t, s, createFixtureJob(t, s, "rocky", false))
+			case "legacy-ticket", "new-default":
+				if err := s.store.update(func(st *State) error {
+					if change == "legacy-ticket" {
+						st.PXETickets[0].Selection = nil
+					} else {
+						findPXEEntry(st, entry.ID).Request.Filesystem = "ext4"
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := len(s.store.snapshot().Jobs)
+			body := map[string]string{"ticket": info["ticket"], "disk_serial": "DISK-DEMO-001", "confirmation": "ERASE DISK-DEMO-001"}
+			mustCode(t, request(s, "POST", "/pxe/"+entry.ID+"/install", entry.Token, body), 409)
+			st := s.store.snapshot()
+			if len(st.Jobs) != before {
+				t.Fatal("old discovery created another job")
+			}
+			for _, job := range st.Jobs {
+				if job.PXEEntryID != "" {
+					t.Fatal("old discovery consumed a replacement authorization")
+				}
+			}
+			body["ticket"] = pxeTicket(t, s, entry, pxeInventory())["ticket"]
+			mustCode(t, request(s, "POST", "/pxe/"+entry.ID+"/install", entry.Token, body), 200)
+		})
+	}
+}
+
+type pxeOriginLookup func() string
+
+func (lookup pxeOriginLookup) String() string  { return lookup() }
+func (lookup pxeOriginLookup) Network() string { return "tcp" }
+
+func TestPXERechecksRevocationBeforeCommittingRenderedJob(t *testing.T) {
+	s, entry := pxeFixture(t, "rocky-9")
+	preset := arm(t, s, createFixtureJob(t, s, "rocky", false))
+	info := pxeTicket(t, s, entry, pxeInventory())
+	body, err := json.Marshal(map[string]string{"ticket": info["ticket"], "disk_serial": preset.Machine.DiskSerial})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.config.PXEIPv6URL = "https://[2001:db8::2]:26080"
+	r := httptest.NewRequest("POST", s.config.PXEIPv6URL+"/pxe/"+entry.ID+"/install", bytes.NewReader(body))
+	r.Header.Set("Authorization", "Bearer "+entry.Token)
+	// Resolving the actual listener address is the first step in rendering
+	// the per-node answer. Revoke here to interleave the two operations exactly.
+	revoked := false
+	addr := pxeOriginLookup(func() string {
+		if !s.store.mu.TryLock() {
+			t.Fatal("renderer holds the global state lock")
+		}
+		s.store.mu.Unlock()
+		mustCode(t, request(s, "POST", "/api/jobs/"+preset.ID+"/cancel", s.admin, nil), 200)
+		revoked = true
+		return "[2001:db8::2]:26080"
+	})
+	r = r.WithContext(context.WithValue(r.Context(), http.LocalAddrContextKey, addr))
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	mustCode(t, w, 409)
+	st := s.store.snapshot()
+	if !revoked || len(st.Jobs) != 1 || st.Jobs[0].State != "canceled" || st.Jobs[0].PXEEntryID != "" {
+		t.Fatal("revocation during preparation did not win")
+	}
+}
+
+func TestPXEInstallRendersWithoutRebuildingStagedMedia(t *testing.T) {
+	s, entry := pxeFixture(t, "ubuntu-22.04")
+	// Staged media can still be used while the source driver archive is offline.
+	s.config.LinuxSetupPreload = true
+	info := pxeTicket(t, s, entry, pxeInventory())
+	body := map[string]string{"ticket": info["ticket"], "disk_serial": info["automatic_disk"]}
+	plan := StoragePlan{Mode: storageSingleRebuild, DiskSerials: []string{info["automatic_disk"]}}
+	mustCode(t, request(s, "POST", "/pxe/"+entry.ID+"/install", entry.Token, map[string]any{
+		"ticket": info["ticket"], "disk_serial": info["automatic_disk"], "storage_plan": plan, "confirmation": storageConfirmation(plan),
+	}), 409)
+	w := request(s, "POST", "/pxe/"+entry.ID+"/install", entry.Token, body)
+	mustCode(t, w, 200)
+	var payload map[string]string
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	j := savedJob(s, payload["job_id"])
+	if payload["preinstall"] == "" || payload["install_failure"] == "" || !strings.Contains(payload["config"], "ventoy-preload/copy-to-target.sh") {
+		t.Fatal("runtime response omitted the setup handoff, guard or failure reporter")
+	}
+	if _, err := s.renderFiles(j); err == nil || !strings.Contains(err.Error(), "setup preload") {
+		t.Fatalf("full media build should still validate its archive, got %v", err)
+	}
+}
 func TestPXERejectsUnsafeInventoryAndExpiredTickets(t *testing.T) {
 	for _, scenario := range []string{"duplicate", "raid", "mounted", "usb", "missing", "expired", "disabled", "other-job", "changed-iso"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -352,7 +474,7 @@ func TestPXEDebianNativeProtocol(t *testing.T) {
 				}
 				fields[key] = value
 			}
-			if len(fields) != 6 || fields["filesystem"] != "ext4" || fields["preset_filesystem"] != "" || fields["disk_policy"] != pxeLocalSelection || fields["automatic_disk"] != "DISK-DEMO-001" {
+			if len(fields) != 7 || fields["preset_job"] != "" || fields["filesystem"] != "ext4" || fields["preset_filesystem"] != "" || fields["disk_policy"] != pxeLocalSelection || fields["automatic_disk"] != "DISK-DEMO-001" {
 				t.Fatal("Native disk selection did not match the shared policy", fields)
 			}
 			body := map[string]string{"ticket": fields["ticket"], "disk_serial": fields["automatic_disk"]}
@@ -483,6 +605,24 @@ func TestPXEAutomaticMultipleDisksNeedsArmedTask(t *testing.T) {
 	mustCode(t, request(s, "POST", "/pxe/"+e.ID+"/install", e.Token, body), 200)
 	if len(s.store.snapshot().Jobs) != 1 {
 		t.Fatal("preset duplicated instead of reused")
+	}
+}
+
+func TestPXEDiscoveryReportsMissingInstallationDisk(t *testing.T) {
+	s, e := pxeFixture(t, "ubuntu-24.04", pxeLocalSelection)
+	inv := pxeInventory()
+	inv.Disks = nil
+	w := request(s, "POST", "/pxe/"+e.ID+"/discover", e.Token, inv)
+	mustCode(t, w, 400)
+	var failure map[string]string
+	if err := json.Unmarshal(w.Body.Bytes(), &failure); err != nil {
+		t.Fatal(err)
+	}
+	if failure["code"] != "NO_DISKS_DETECTED" || !strings.Contains(failure["error"], "No installation disk detected") {
+		t.Fatal(failure)
+	}
+	if st := s.store.snapshot(); len(st.Jobs) != 0 || len(st.PXETickets) != 0 {
+		t.Fatal("An empty inventory must not create a job or ticket")
 	}
 }
 

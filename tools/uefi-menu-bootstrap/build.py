@@ -5,6 +5,7 @@ This tool never installs a boot file, changes DHCP, starts a service or selects 
 It requires Linux build tools and a clean, pinned upstream iPXE checkout.
 """
 from pathlib import Path
+from contextlib import contextmanager
 import argparse
 import datetime
 import hashlib
@@ -15,6 +16,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from urllib.parse import urlsplit
 
 USB_DRIVERS = ('xhci_driver', 'ehci_driver', 'uhci_driver', 'usbio_driver')
@@ -26,6 +28,18 @@ def digest(path):
         for block in iter(lambda: source.read(1024 * 1024), b''):
             result.update(block)
     return result.hexdigest()
+
+
+@contextmanager
+def verified_base_image(source, expected, output):
+    # xorriso reopens its input for extraction and replay. Both operations must
+    # see exactly the reviewed bytes even if the original path is replaced.
+    with tempfile.TemporaryDirectory(prefix='.base-iso-', dir=output) as directory:
+        snapshot = Path(directory) / 'base.iso'
+        shutil.copyfile(source, snapshot)
+        if digest(snapshot) != expected:
+            raise ValueError('base ISO SHA256 mismatch during build')
+        yield snapshot
 
 
 def mac_address(value):
@@ -93,7 +107,8 @@ def build(args):
     source, base, output = (p.resolve() for p in (args.ipxe_source, args.base_iso, args.output))
     if output.exists():
         raise ValueError('output directory already exists; choose a new directory')
-    if not re.fullmatch(r'[0-9a-fA-F]{64}', args.base_iso_sha256) or digest(base) != args.base_iso_sha256.lower():
+    if (not base.is_file() or not re.fullmatch(r'[0-9a-fA-F]{64}', args.base_iso_sha256)
+            or digest(base) != args.base_iso_sha256.lower()):
         raise ValueError('base ISO SHA256 mismatch')
     # EMBED is later expanded in upstream Make recipes, not only subprocess argv.
     if any(not re.fullmatch(r'/[A-Za-z0-9_./-]+', str(path)) for path in (source, output)):
@@ -150,12 +165,14 @@ def build(args):
     shutil.copyfile(compiled, efi)
     os.utime(efi, (epoch, epoch))
     esp = output / 'esp.img'
-    run(['xorriso', '-osirrox', 'on', '-indev', base, '-extract', '/esp.img', esp])
-    no_autoexec(esp)
-    run(['mcopy', '-o', '-m', '-i', esp, efi, '::/EFI/BOOT/BOOTX64.EFI'])
     partial = output / 'menu-bootstrap.iso.partial'
-    run(['xorriso', '-indev', base, '-outdev', partial, '-boot_image', 'any', 'replay',
-         '-map', esp, '/esp.img', '-volid', 'IPXE-MENU-BOOT', '-commit'])
+    expected_base = args.base_iso_sha256.lower()
+    with verified_base_image(base, expected_base, output) as snapshot:
+        run(['xorriso', '-osirrox', 'on', '-indev', snapshot, '-extract', '/esp.img', esp])
+        no_autoexec(esp)
+        run(['mcopy', '-o', '-m', '-i', esp, efi, '::/EFI/BOOT/BOOTX64.EFI'])
+        run(['xorriso', '-indev', snapshot, '-outdev', partial, '-boot_image', 'any', 'replay',
+             '-map', esp, '/esp.img', '-volid', 'IPXE-MENU-BOOT', '-commit'])
     verify = output / 'verify'
     verify.mkdir()
     run(['xorriso', '-osirrox', 'on', '-indev', partial, '-extract', '/esp.img', verify / 'esp.img'])
@@ -174,7 +191,7 @@ def build(args):
     iso = output / 'menu-bootstrap.iso'
     partial.rename(iso)
     manifest = {'schema': 1, 'build_target': target, 'ipxe_commit': commit, 'source_date_epoch': epoch,
-                'base_iso_sha256': digest(base), 'preserve_firmware_usb': args.preserve_firmware_usb,
+                'base_iso_sha256': expected_base, 'preserve_firmware_usb': args.preserve_firmware_usb,
                 'mac': mac_address(args.mac), 'loader_url': args.loader_url,
                 'script_sha256': digest(script_path), 'efi_sha256': digest(efi), 'iso_sha256': digest(iso),
                 'linked_driver_symbols': drivers, 'efi_readback_verified': True, 'autoexec_absent': True,

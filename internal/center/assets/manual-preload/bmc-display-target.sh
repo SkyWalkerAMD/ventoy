@@ -84,7 +84,20 @@ fi
 if [ -f /boot/grub/grub.cfg ]; then
     update-grub
     awk -v keep="$mode" '
+        /^### BEGIN / {
+            generated=1
+            linux_section=($0 ~ /\/10_linux(_zfs)?[[:space:]]+###$/)
+            recovery=0
+            next
+        }
+        /^### END / { linux_section=0; next }
+        $1 == "menuentry" {
+            recovery=($0 ~ /-recovery-|[(]recovery mode[)]/)
+        }
         $1 ~ /^linux(efi|16)?$/ && $2 ~ /(^|\/)vmlinuz([-_.]|$)/ {
+            if ((generated && !linux_section) || recovery) next
+            # Distribution recovery entries can explicitly request nomodeset.
+            if ($0 ~ /[[:space:]](recovery|single|-s|systemd[.]unit=(rescue|emergency)[.]target)([[:space:]]|$)/) next
             count++
             have=0
             for (i=3; i<=NF; i++) if ($i == "nomodeset") have=1

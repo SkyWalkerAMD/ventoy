@@ -12,6 +12,15 @@ import (
 
 func setNice(tid, nice int) error { return syscall.Setpriority(syscall.PRIO_PROCESS, tid, nice) }
 
+func executableID(path string) (executableImage, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return executableImage{}, err
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	return executableImage{Device: uint64(stat.Dev), Inode: stat.Ino}, nil
+}
+
 func rootOnly() error {
 	if os.Geteuid() != 0 {
 		return errors.New("run as root on the TEST NODE")

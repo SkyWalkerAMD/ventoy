@@ -113,7 +113,7 @@ def container_running():
     return b'running=1' in lines and b'image=1' in lines
 
 
-def configure(directory, key):
+def configure(directory, key, apply_release=False):
     binary = trusted_binary('fyhoct')
     try:
         current = backend()
@@ -122,7 +122,7 @@ def configure(directory, key):
             initialized = container_running()
     except (RuntimeError, OSError):
         initialized = False
-    if not initialized:
+    if apply_release or not initialized:
         print('FYHOCT_INSTALL: initializing the engine and dependencies with the official installer.')
         # FYHOCT picks the deps archive from its working directory. Supply
         # only the two verified releases there so older matching tools files

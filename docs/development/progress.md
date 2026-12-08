@@ -1,8 +1,30 @@
 # Ventoy Center 当前进度
 
+## alpha.73 审计修复（2026-12-08）
+
+本版同时更新 Ventoy Center、共享入口和预置的 `ventoy-linux-setup.run`。发现票据绑定装机授权，写盘前重新核对旧存储成员。手动 setup 保留现场选择的 root 密码，在关闭 root 入口前核实替代管理员的权限。中心切换版本时核对原始 ISO、实际前驱版本和回退备份。
+
+两次启动验收增加根盘与 `/boot` 的阵列级别、成员身份和实际 setup 文件摘要。已有记录仍可查看；新的 RAID1 验收要求这组证据。[实机验收方法](../installation-acceptance.md)
+
+## alpha.72 与 iVentoy 1.0.51 Pro（2026-12-02 发布，12-08 核对）
+
+12 月 2 日，Ventoy Center 和预置的 `ventoy-linux-setup.run` 一同发布 **0.3.0-alpha.72**。
+iVentoy 已于 12 月 1 日升级至 **1.0.51 Pro**。加入 RHEL 9.9 DVD 后，生产环境的 **54 个 Linux 手动／自动共享入口**全部通过绑定和预置包核验。
+GitHub `main` 提交 `549fdec` 的 13 项 CI 全部通过。[iVentoy 升级记录](../deployment/iventoy-upgrade.md) · [alpha.72 发布记录](https://github.com/SkyWalkerAMD/ventoy/pull/57) · [CI #174](https://github.com/SkyWalkerAMD/ventoy/actions/runs/46830403229)
+
+- **节点 setup** 从 alpha.65 起在应用配置前询问主机名和可选的 root 密码，支持 Bash 补全并显示下载和安装进度。
+  alpha.66 完善了 `--install-fyhoct` 的组件配对和后端就绪检查，并在 Rocky Linux 10.2 验证了 FYHOCT 1.2.9。
+  已装节点可用 `--check-version` 核对本机与中心版本。[setup 说明](../../internal/center/assets/manual/README.md) · [FYHOCT 验证记录](https://github.com/SkyWalkerAMD/ventoy/pull/50)
+- **PXE 首启与诊断** 先在本机保存检查结果，网络恢复后可补发完成回报和诊断。IPv6 监听暂时不可用时，IPv4 继续服务，中心会重试绑定 IPv6。[PXE 验证记录](https://github.com/SkyWalkerAMD/ventoy/pull/57)
+- **实机验收** 已在隔离 KVM 中启动 RHEL 9.9 安装器，并用隔离的控制器校验单盘和双盘 RAID1 的 Kickstart。
+  RHEL 9.9 实机 PXE 安装、单盘和 RAID1 的两次硬盘启动，以及 Debian 纯 IPv6 安装与两次硬盘启动，仍待现场验收。[RHEL 9.9 验证记录](https://github.com/SkyWalkerAMD/ventoy/pull/56) · [实机验收清单](../installation-acceptance.md)
+
+12 月 8 日同步时保留的 PXE 改动已纳入 alpha.73。发现阶段对空磁盘清单返回 `NO_DISKS_DETECTED`，对超过 64 块磁盘的清单返回 `TOO_MANY_DISKS`。
+本地 `go test -count=1 ./...` 通过。空清单返回 HTTP 400，任务数和票据数均为零。另用 64 块和 65 块磁盘的清单验证了上限，前者取得票据，后者返回 HTTP 400。
+
 ## alpha.64 与 iVentoy 1.0.50 Pro（2026-11-23）
 
-当前部署运行 **Ventoy Center 0.3.0-alpha.64** 和 **iVentoy 1.0.50 Pro**。
+11 月 23 日，中心运行 **Ventoy Center 0.3.0-alpha.64** 和 **iVentoy 1.0.50 Pro**。
 本次升级验证了专业版授权、两个服务的运行状态、60 个镜像的绑定和
 53 个 Linux 手动／自动共享入口。备份、回读结果和实机验收范围见
 [iVentoy 升级记录](../deployment/iventoy-upgrade.md)。

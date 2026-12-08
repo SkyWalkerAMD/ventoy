@@ -129,7 +129,10 @@ func TestCacheReservationsBoundTemporaryBytes(t *testing.T) {
 	}
 	once.Do(func() { close(gate) })
 	mustCode(t, <-done, 200)
-	_, size := cacheFiles(s.config.InstallerCacheDir)
+	_, size, scanErr := cacheInventory(s.config.InstallerCacheDir, nil, false)
+	if scanErr != nil {
+		t.Fatal(scanErr)
+	}
 	if size > 100 {
 		t.Fatal("cache oversubscribed", size)
 	}
@@ -171,6 +174,33 @@ func TestSetupReleaseCapabilityAndAudit(t *testing.T) {
 	a := audit()
 	if a["tools_setup_matches"] != true || a["entries"].([]any)[0].(map[string]any)["passed"] != true {
 		t.Fatal(a)
+	}
+	source := filepath.Join(s.config.ISODir, e.ISO)
+	verifySourceFailure := func(reason string) {
+		t.Helper()
+		row := audit()["entries"].([]any)[0].(map[string]any)
+		if row["passed"] != false || !strings.Contains(fmt.Sprint(row["problems"]), reason) {
+			t.Fatal("audit accepted an unavailable menu ISO", row)
+		}
+		mustCode(t, request(s, "POST", "/pxe/"+e.ID+"/discover", e.Token, pxeInventory()), 409)
+	}
+	changed := e.Preparation.SourceModified.Add(time.Minute)
+	if err := os.Chtimes(source, changed, changed); err != nil {
+		t.Fatal(err)
+	}
+	verifySourceFailure("原始镜像已改变")
+	if err := os.Rename(source, source+".retired"); err != nil {
+		t.Fatal(err)
+	}
+	verifySourceFailure("原始镜像不可读取")
+	if err := os.Rename(source+".retired", source); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(source, e.Preparation.SourceModified, e.Preparation.SourceModified); err != nil {
+		t.Fatal(err)
+	}
+	if audit()["entries"].([]any)[0].(map[string]any)["passed"] != true {
+		t.Fatal("restoring the verified ISO did not restore audit status")
 	}
 	if err := os.Remove(filepath.Join(s.config.SoftwareDir, "ventoy-linux-setup.run")); err != nil {
 		t.Fatal(err)

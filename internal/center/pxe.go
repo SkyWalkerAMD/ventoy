@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"reflect"
+	"slices"
 	"strings"
 	"time"
 )
@@ -34,6 +36,20 @@ type PrivatePXEEntry struct {
 	Request JobRequest `json:"request"`
 	Token   string     `json:"token"`
 }
+type RetiredPXEEntry struct {
+	PXEEntry
+	RetiredAt time.Time `json:"retired_at"`
+}
+type pxeEntryView struct {
+	PXEEntry
+	Username string `json:"username"`
+	SSHKey   string `json:"ssh_key"`
+}
+
+func (e PrivatePXEEntry) view() pxeEntryView {
+	return pxeEntryView{PXEEntry: e.PXEEntry, Username: e.Request.Username, SSHKey: e.Request.SSHKey}
+}
+
 type PXEDisk struct {
 	Name     string `json:"name"`
 	Serial   string `json:"serial"`
@@ -49,17 +65,28 @@ type PXEInventory struct {
 	Disks    []PXEDisk `json:"disks"`
 }
 type PXETicket struct {
-	ID         string       `json:"id"`
-	EntryID    string       `json:"entry_id"`
-	Inventory  PXEInventory `json:"inventory"`
-	DiskPolicy string       `json:"disk_policy,omitempty"`
-	Expires    time.Time    `json:"expires"`
+	ID         string        `json:"id"`
+	EntryID    string        `json:"entry_id"`
+	Inventory  PXEInventory  `json:"inventory"`
+	DiskPolicy string        `json:"disk_policy,omitempty"`
+	Selection  *pxeSelection `json:"selection,omitempty"`
+	Expires    time.Time     `json:"expires"`
 }
 
-func publicPXEEntries(st State) []PXEEntry {
-	out := make([]PXEEntry, 0, len(st.PXEEntries))
+// An empty preset job means discovery authorized an entry-policy selection.
+// A nil selection identifies an older ticket that must be rediscovered.
+type pxeSelection struct {
+	PresetJob        string `json:"preset_job,omitempty"`
+	PresetDisk       string `json:"preset_disk,omitempty"`
+	AutomaticDisk    string `json:"automatic_disk,omitempty"`
+	Filesystem       string `json:"filesystem"`
+	PresetFilesystem string `json:"preset_filesystem,omitempty"`
+}
+
+func publicPXEEntries(st State) []pxeEntryView {
+	out := make([]pxeEntryView, 0, len(st.PXEEntries))
 	for _, e := range st.PXEEntries {
-		out = append(out, e.PXEEntry)
+		out = append(out, e.view())
 	}
 	return out
 }
@@ -81,19 +108,53 @@ func pxeProfile(id string) (Profile, error) {
 	}
 	return p, nil
 }
-func (s *Server) createPXEEntry(w http.ResponseWriter, r *http.Request) {
+
+// Native iVentoy bindings can outlive the controller entry. Keep their files
+// intact and retain a public inventory when a prepared entry is retired.
+func canRetirePXEEntry(st *State, e PrivatePXEEntry, bindingsRemoved bool) error {
+	if e.Enabled {
+		return errors.New("请先停用入口")
+	}
+	for _, j := range st.Jobs {
+		if j.PXEEntryID == e.ID && !terminal(j.State) {
+			return errors.New("入口仍有关联的未完成安装任务")
+		}
+	}
+	for _, ticket := range st.PXETickets {
+		if ticket.EntryID == e.ID && time.Now().Before(ticket.Expires) {
+			return errors.New("入口仍有等待确认的客户端")
+		}
+	}
+	if e.Preparation != nil && !bindingsRemoved {
+		return errors.New("请在 iVentoy 解除旧脚本和注入绑定，再确认已解除绑定")
+	}
+	return nil
+}
+
+func retirePXEPreparation(st *State, e PrivatePXEEntry) {
+	if e.Preparation != nil {
+		st.RetiredPXEEntries = append(st.RetiredPXEEntries, RetiredPXEEntry{PXEEntry: e.PXEEntry, RetiredAt: time.Now().UTC()})
+	}
+	st.PXETickets = slices.DeleteFunc(st.PXETickets, func(t PXETicket) bool { return t.EntryID == e.ID })
+}
+
+func (s *Server) savePXEEntry(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Label        string `json:"label"`
-		Profile      string `json:"profile"`
-		ISO          string `json:"iso"`
-		Username     string `json:"username"`
-		PasswordHash string `json:"password_hash"`
-		SSHKey       string `json:"ssh_key"`
+		Label           string  `json:"label"`
+		Profile         string  `json:"profile"`
+		ISO             string  `json:"iso"`
+		Username        string  `json:"username"`
+		PasswordHash    string  `json:"password_hash"`
+		SSHKey          *string `json:"ssh_key"`
+		BindingsRemoved bool    `json:"bindings_removed"`
 	}
 	if !decode(w, r, &req) {
 		return
 	}
 	p, err := pxeProfile(req.Profile)
+	if err == nil {
+		err = s.checkInstallerTrust(p)
+	}
 	if err != nil {
 		fail(w, 400, err.Error())
 		return
@@ -103,11 +164,7 @@ func (s *Server) createPXEEntry(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "请填写包含系统版本的菜单名称（3–120 字节）")
 		return
 	}
-	jr := JobRequest{Profile: p.ID, OS: p.OS, ISO: req.ISO, Username: req.Username, PasswordHash: req.PasswordHash, SSHKey: req.SSHKey}
-	s.config.applyLinuxAccounts(&jr)
-	if err = validateJob(jr); err == nil {
-		err = validateMediaProfile(p, req.ISO)
-	}
+	err = validateMediaProfile(p, req.ISO)
 	if err == nil && (strings.HasPrefix(req.ISO, "ventoy-center/") || strings.ContainsAny(req.ISO, " \r\n\t")) {
 		err = errors.New("请选择无空格的原始 ISO 路径")
 	}
@@ -121,22 +178,105 @@ func (s *Server) createPXEEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.Close()
-	e := PrivatePXEEntry{PXEEntry: PXEEntry{ID: randomID(12), Label: req.Label, Profile: p.ID, ISO: req.ISO, Created: time.Now().UTC()}, Request: jr, Token: randomID(32)}
-	e.DiskPolicy = pxeLocalSelection
+	id := r.PathValue("id")
+	if id != "" {
+		s.preparationMu.Lock()
+		defer s.preparationMu.Unlock()
+	}
+	var e PrivatePXEEntry
+	status := http.StatusConflict
 	err = s.store.update(func(st *State) error {
+		var previous *PrivatePXEEntry
+		var jr JobRequest
+		if id != "" {
+			previous = findPXEEntry(st, id)
+			if previous == nil {
+				status = http.StatusNotFound
+				return errors.New("入口不存在")
+			}
+			if err := canRetirePXEEntry(st, *previous, req.BindingsRemoved); err != nil {
+				return err
+			}
+			jr = previous.Request
+		}
 		for _, old := range st.PXEEntries {
-			if old.ISO == e.ISO {
+			if old.ID != id && old.ISO == req.ISO {
 				return errors.New("此镜像已有菜单入口，请使用现有入口")
 			}
 		}
-		st.PXEEntries = append(st.PXEEntries, e)
+		jr.Profile, jr.OS, jr.ISO, jr.Username = p.ID, p.OS, req.ISO, req.Username
+		if req.PasswordHash != "" {
+			jr.PasswordHash = req.PasswordHash
+		}
+		if req.SSHKey != nil {
+			jr.SSHKey = *req.SSHKey
+		}
+		s.config.applyLinuxAccounts(&jr)
+		if err := validateJob(jr); err != nil {
+			status = http.StatusBadRequest
+			return err
+		}
+		e = PrivatePXEEntry{PXEEntry: PXEEntry{Label: req.Label, Profile: p.ID, ISO: req.ISO, DiskPolicy: pxeLocalSelection}, Request: jr}
+		if previous != nil {
+			e.DiskPolicy = previous.DiskPolicy
+		}
+		if previous != nil && previous.Preparation == nil {
+			e.ID, e.Token, e.Created = previous.ID, previous.Token, previous.Created
+		} else {
+			e.ID = randomID(12)
+			if findPXEEntry(st, e.ID) != nil || slices.ContainsFunc(st.RetiredPXEEntries, func(old RetiredPXEEntry) bool { return old.ID == e.ID }) {
+				return errors.New("入口编号已使用，请重试")
+			}
+			e.Token, e.Created = randomID(32), time.Now().UTC()
+		}
+		if previous == nil {
+			st.PXEEntries = append(st.PXEEntries, e)
+		} else {
+			retirePXEPreparation(st, *previous)
+			*previous = e
+		}
 		return nil
 	})
 	if err != nil {
-		fail(w, 409, err.Error())
+		fail(w, status, err.Error())
 		return
 	}
-	respond(w, 201, e.PXEEntry)
+	if id == "" {
+		respond(w, http.StatusCreated, e.view())
+	} else {
+		respond(w, http.StatusOK, e.view())
+	}
+}
+
+func (s *Server) deletePXEEntry(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		BindingsRemoved bool `json:"bindings_removed"`
+	}
+	if r.ContentLength != 0 && !decode(w, r, &req) {
+		return
+	}
+	s.preparationMu.Lock()
+	defer s.preparationMu.Unlock()
+	status := http.StatusConflict
+	err := s.store.update(func(st *State) error {
+		i := slices.IndexFunc(st.PXEEntries, func(e PrivatePXEEntry) bool { return e.ID == r.PathValue("id") })
+		if i < 0 {
+			status = http.StatusNotFound
+			return errors.New("入口不存在")
+		}
+		e := st.PXEEntries[i]
+		if err := canRetirePXEEntry(st, e, req.BindingsRemoved); err != nil {
+			return err
+		}
+		retirePXEPreparation(st, e)
+		st.PXEEntries = slices.Delete(st.PXEEntries, i, i+1)
+		return nil
+	})
+	if err != nil {
+		fail(w, status, err.Error())
+		return
+	}
+	respond(w, http.StatusOK, map[string]bool{"ok": true})
 }
 func (s *Server) enablePXEEntry(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -179,6 +319,13 @@ func (s *Server) enablePXEEntry(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]bool{"ok": true})
 }
 func (s *Server) verifyPXESource(e PrivatePXEEntry) error {
+	profile, err := pxeProfile(e.Profile)
+	if err != nil {
+		return err
+	}
+	if err := s.checkInstallerTrust(profile); err != nil {
+		return err
+	}
 	p := e.Preparation
 	if p == nil || p.PreparedAt.IsZero() || p.Root != s.config.IVentoyRoot {
 		return errors.New("请先准备 PXE 菜单文件")
@@ -222,8 +369,11 @@ func validateInventory(inv *PXEInventory) error {
 		return err
 	}
 	inv.MAC = m.MAC
-	if len(inv.Disks) == 0 || len(inv.Disks) > 64 {
-		return errors.New("磁盘列表为空或过大")
+	if len(inv.Disks) == 0 {
+		return errors.New("未检测到安装磁盘")
+	}
+	if len(inv.Disks) > 64 {
+		return errors.New("磁盘列表过大")
 	}
 	names := map[string]bool{}
 	for _, d := range inv.Disks {
@@ -349,6 +499,26 @@ func matchingPXEJob(st *State, e PrivatePXEEntry, inv PXEInventory) (*PrivateJob
 	return match, nil
 }
 
+func discoverPXESelection(st *State, e PrivatePXEEntry, inv PXEInventory, policy string) (pxeSelection, *PrivateJob, error) {
+	var selection pxeSelection
+	j, err := matchingPXEJob(st, e, inv)
+	if err != nil {
+		return selection, nil, err
+	}
+	selection.Filesystem, err = newLinuxFilesystem(e.Request.Filesystem, e.Request.OS)
+	if err != nil {
+		return selection, nil, err
+	}
+	if j != nil {
+		selection.PresetJob = j.ID
+		selection.PresetDisk = j.Machine.DiskSerial
+		selection.PresetFilesystem, err = linuxFilesystem(j.Request.Filesystem)
+	} else {
+		selection.AutomaticDisk, err = automaticPXEDisk(inv, policy)
+	}
+	return selection, j, err
+}
+
 // Installer consoles often have no CJK font. Keep their response readable,
 // including for clients already booted from an older published entry.
 func failPXE(w http.ResponseWriter, status int, err error) {
@@ -367,6 +537,12 @@ func failPXE(w http.ResponseWriter, status int, err error) {
 	case "未找到可自动安装的内置磁盘":
 		code = "NO_INTERNAL_DISK"
 		message = "No internal installation disk was found. Check the disk controller and driver."
+	case "未检测到安装磁盘":
+		code = "NO_DISKS_DETECTED"
+		message = "No installation disk detected. Check whether the disk appears in BIOS or UEFI, and verify the storage connection and controller driver."
+	case "磁盘列表过大":
+		code = "TOO_MANY_DISKS"
+		message = "The installer reported more than 64 disks. Review the storage configuration before retrying."
 	case "目标磁盘序列号必须唯一匹配":
 		code = "DISK_SERIAL_MISMATCH"
 		message = "The authorized disk serial must match exactly one detected disk. Check the target disk in Ventoy Center."
@@ -404,10 +580,6 @@ func (s *Server) pxeDiscover(w http.ResponseWriter, r *http.Request) {
 		if err := pxeResponseFormat(*e, r); err != nil {
 			return err
 		}
-		j, err := matchingPXEJob(st, *e, inv)
-		if err != nil {
-			return err
-		}
 		policy, err := pxeDiskPolicy(*e)
 		if err != nil {
 			return err
@@ -415,23 +587,9 @@ func (s *Server) pxeDiscover(w http.ResponseWriter, r *http.Request) {
 		if policy != pxeConsole && inv.Version != pxeInventoryVersion {
 			return errors.New("PXE 客户端过旧，请刷新 iVentoy 后重新网启")
 		}
-		preset, automatic := "", ""
-		filesystem, err := newLinuxFilesystem(e.Request.Filesystem, e.Request.OS)
+		selection, _, err := discoverPXESelection(st, *e, inv, policy)
 		if err != nil {
 			return err
-		}
-		presetFilesystem := ""
-		if j != nil {
-			preset = j.Machine.DiskSerial
-			presetFilesystem, err = linuxFilesystem(j.Request.Filesystem)
-			if err != nil {
-				return err
-			}
-		} else {
-			automatic, err = automaticPXEDisk(inv, policy)
-			if err != nil {
-				return err
-			}
 		}
 		kept := make([]PXETicket, 0, len(st.PXETickets))
 		for _, t := range st.PXETickets {
@@ -442,9 +600,9 @@ func (s *Server) pxeDiscover(w http.ResponseWriter, r *http.Request) {
 		if len(kept) >= 256 {
 			return errors.New("等待确认的客户端过多，请稍后再试")
 		}
-		t := PXETicket{ID: randomID(24), EntryID: e.ID, Inventory: inv, DiskPolicy: policy, Expires: time.Now().UTC().Add(15 * time.Minute)}
+		t := PXETicket{ID: randomID(24), EntryID: e.ID, Inventory: inv, DiskPolicy: policy, Selection: &selection, Expires: time.Now().UTC().Add(15 * time.Minute)}
 		st.PXETickets = append(kept, t)
-		response = map[string]any{"ticket": t.ID, "label": e.Label, "preset_disk": preset, "automatic_disk": automatic, "disk_policy": policy, "filesystem": filesystem, "preset_filesystem": presetFilesystem, "expires": t.Expires}
+		response = map[string]any{"ticket": t.ID, "label": e.Label, "preset_job": selection.PresetJob, "preset_disk": selection.PresetDisk, "automatic_disk": selection.AutomaticDisk, "disk_policy": policy, "filesystem": selection.Filesystem, "preset_filesystem": selection.PresetFilesystem, "expires": t.Expires}
 		return nil
 	})
 	if err != nil {
@@ -453,7 +611,7 @@ func (s *Server) pxeDiscover(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Header.Get("Accept") == "text/x-ventoy-preseed" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		for _, key := range []string{"ticket", "preset_disk", "automatic_disk", "disk_policy", "filesystem", "preset_filesystem"} {
+		for _, key := range []string{"ticket", "preset_job", "preset_disk", "automatic_disk", "disk_policy", "filesystem", "preset_filesystem"} {
 			fmt.Fprintf(w, "%s=%s\n", key, response[key])
 		}
 		return
@@ -484,13 +642,18 @@ func (s *Server) pxeInstall(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	filesystem, err := linuxFilesystem(req.Filesystem)
+	requestedFilesystem, err := linuxFilesystem(req.Filesystem)
 	if err != nil {
 		failPXE(w, 400, err)
 		return
 	}
-	var payload map[string]string
-	err = s.store.update(func(st *State) error {
+	// The preview and commit use identical generated values. Render against the
+	// preview outside the store lock, then reauthorize against the live state.
+	var machineID, jobID, token string
+	var issued time.Time
+	var selected PrivateJob
+	apply := func(st *State) error {
+		filesystem := requestedFilesystem
 		e, err := s.authorizePXE(st, r.PathValue("id"), bearer(r))
 		if err != nil {
 			return err
@@ -533,16 +696,21 @@ func (s *Server) pxeInstall(w http.ResponseWriter, r *http.Request) {
 		} else if err := eligibleDisk(inv, req.DiskSerial); err != nil {
 			return err
 		}
-		j, err := matchingPXEJob(st, *e, inv)
+		selection, j, err := discoverPXESelection(st, *e, inv, policy)
 		if err != nil {
 			return err
 		}
+		if bound := st.PXETickets[idx].Selection; bound == nil || *bound != selection {
+			return errors.New("PXE authorization changed; rediscover the entry before installing")
+		}
+		if req.StoragePlan != nil && selection.AutomaticDisk != "" {
+			return errors.New("A storage rebuild requires a locally selected target")
+		}
 		if j != nil {
-			presetFilesystem, err := linuxFilesystem(j.Request.Filesystem)
 			if req.Filesystem == "" {
-				filesystem = presetFilesystem
+				filesystem = selection.PresetFilesystem
 			}
-			if err != nil || presetFilesystem != filesystem {
+			if selection.PresetFilesystem != filesystem {
 				return errors.New("Filesystem does not match the existing authorized task")
 			}
 			if req.StoragePlan != nil {
@@ -555,22 +723,12 @@ func (s *Server) pxeInstall(w http.ResponseWriter, r *http.Request) {
 			j.Filesystem = filesystem
 		} else {
 			if req.Filesystem == "" {
-				filesystem, err = newLinuxFilesystem(e.Request.Filesystem, e.Request.OS)
-				if err != nil {
-					return err
-				}
+				filesystem = selection.Filesystem
 			}
 			message := "PXE 控制台已确认清空磁盘 " + req.DiskSerial
-			serial := ""
-			if req.StoragePlan == nil {
-				serial, err = automaticPXEDisk(inv, policy)
-			}
-			if err != nil {
-				return err
-			}
 			if req.StoragePlan != nil {
 				message = "PXE 控制台确认存储重建 " + req.StoragePlan.Mode + "：" + strings.Join(req.StoragePlan.DiskSerials, ", ")
-			} else if serial != "" {
+			} else if serial := selection.AutomaticDisk; serial != "" {
 				if req.DiskSerial != serial {
 					return errors.New("目标盘与单内置盘规则不匹配")
 				}
@@ -578,7 +736,11 @@ func (s *Server) pxeInstall(w http.ResponseWriter, r *http.Request) {
 			} else if req.Confirmation != "ERASE "+req.DiskSerial {
 				return errors.New("必须在本机控制台确认清空所选磁盘")
 			}
-			m := Machine{ID: randomID(8), Name: "PXE" + strings.ReplaceAll(inv.MAC, ":", ""), MAC: inv.MAC, Serial: "PXE-" + strings.ReplaceAll(inv.MAC, ":", ""), DiskSerial: req.DiskSerial, Firmware: inv.Firmware}
+			if jobID == "" {
+				machineID, jobID, token = randomID(8), randomID(12), randomID(32)
+				issued = time.Now().UTC()
+			}
+			m := Machine{ID: machineID, Name: "PXE" + strings.ReplaceAll(inv.MAC, ":", ""), MAC: inv.MAC, Serial: "PXE-" + strings.ReplaceAll(inv.MAC, ":", ""), DiskSerial: req.DiskSerial, Firmware: inv.Firmware}
 			if err := validateMachine(&m); err != nil {
 				return err
 			}
@@ -606,36 +768,39 @@ func (s *Server) pxeInstall(w http.ResponseWriter, r *http.Request) {
 			jr.MachineID = m.ID
 			jr.StoragePlan = req.StoragePlan
 			jr.Filesystem = filesystem
-			now := time.Now().UTC()
-			job := PrivateJob{Job: Job{ID: randomID(12), Machine: m, OS: jr.OS, Profile: jr.Profile, ISO: jr.ISO, PXEEntryID: e.ID, Created: now, Expires: now.Add(24 * time.Hour), Events: []Event{}}, Request: jr, Token: randomID(32)}
-			addEvent(&job, "ready", message+"; filesystem="+filesystem)
+			ready := Event{State: "ready", Time: issued, Message: message + "; filesystem=" + filesystem}
+			job := PrivateJob{Job: Job{ID: jobID, Machine: m, OS: jr.OS, Profile: jr.Profile, ISO: jr.ISO, PXEEntryID: e.ID, Created: issued, Expires: issued.Add(24 * time.Hour), State: ready.State, Events: []Event{ready}}, Request: jr, Token: token}
 			job.StoragePlan = jr.StoragePlan
 			job.Filesystem = filesystem
 			st.Jobs = append(st.Jobs, job)
 			j = &st.Jobs[len(st.Jobs)-1]
 		}
-		origin, ipv6 := s.pxeRequestOrigin(r)
-		files, err := s.renderFilesAt(*j, origin, ipv6)
-		if err != nil {
-			return err
-		}
-		p, err := pxeProfile(j.Profile)
-		if err != nil {
-			return err
-		}
-		name := "kickstart.cfg"
-		if p.Installer == "autoinstall" {
-			name = "user-data"
-		} else if p.Installer == "preseed" || p.Installer == "ubiquity" {
-			name = "preseed.cfg"
-		}
-		payload = map[string]string{"job_id": j.ID, "installer": p.Installer, "config": files[name], "preinstall": files["preinstall.sh"]}
-		if p.Installer == "autoinstall" {
-			// The entry's early error hook runs before Subiquity rereads the
-			// selected config. Bind that hook to this job in live RAM as well.
-			payload["install_failure"] = files["ubuntu-install-failed.py"]
-		}
+		selected = *j
 		st.PXETickets = append(st.PXETickets[:idx], st.PXETickets[idx+1:]...)
+		return nil
+	}
+	preview := s.store.snapshot()
+	if err := apply(&preview); err != nil {
+		failPXE(w, 409, err)
+		return
+	}
+	planned := selected
+	origin, ipv6 := s.pxeRequestOrigin(r)
+	payload, err := s.renderPXEInstall(planned, origin, ipv6)
+	if err != nil {
+		failPXE(w, 409, err)
+		return
+	}
+	err = s.store.update(func(st *State) error {
+		if err := r.Context().Err(); err != nil {
+			return err
+		}
+		if err := apply(st); err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(selected, planned) {
+			return errors.New("PXE job changed during preparation; rediscover the entry before installing")
+		}
 		return nil
 	})
 	if err != nil {

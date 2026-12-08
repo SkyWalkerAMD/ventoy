@@ -115,11 +115,15 @@ is performed.
   a module for another kernel is never substituted. Vendor diagnostics are kept
   in the private log printed by setup. Secure Boot enrollment remains pending
   until completed at the console; setup never unloads an active network driver.
+  Setup waits for each detected E610 to bind to `ixgbe` and expose a network
+  interface. For native kernels that omit `srcversion`, it checks the effective
+  module location and compares the version when both copies expose it. An
+  offline replacement with an unavailable fingerprint stays pending.
 - Enable root/user SSH password login, user sudo access, and the SSH service.
   Verify actual local password logins when the password is known. Allow the SSH
   port through an already active firewalld or UFW configuration.
 - Set and verify the hostname. Add DHCP to unconfigured hardware wired NICs,
-  activate newly created profiles, and check linked interfaces for IPv4 leases.
+  activate newly created profiles, and check linked interfaces for usable global IPv4 or IPv6 addresses.
   Preserve existing DHCP/static networks, Bond/VLAN/Bridge, USB, Wi-Fi, and the
   active SSH interface. Secondary profiles do not take over default routes or DNS.
   Supported backends include NetworkManager, Netplan, systemd-networkd, ifupdown

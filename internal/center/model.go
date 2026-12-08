@@ -68,14 +68,15 @@ type PrivateJob struct {
 	Job
 	Request          JobRequest `json:"request"`
 	Token            string     `json:"token"`
-	CompletionDigest string `json:"completion_digest,omitempty"`
+	CompletionDigest string     `json:"completion_digest,omitempty"`
 }
 type State struct {
-	Schema     int               `json:"schema"`
-	Machines   []Machine         `json:"machines"`
-	Jobs       []PrivateJob      `json:"jobs"`
-	PXEEntries []PrivatePXEEntry `json:"pxe_entries,omitempty"`
-	PXETickets []PXETicket       `json:"pxe_tickets,omitempty"`
+	Schema            int               `json:"schema"`
+	Machines          []Machine         `json:"machines"`
+	Jobs              []PrivateJob      `json:"jobs"`
+	PXEEntries        []PrivatePXEEntry `json:"pxe_entries"`
+	RetiredPXEEntries []RetiredPXEEntry `json:"retired_pxe_entries,omitempty"`
+	PXETickets        []PXETicket       `json:"pxe_tickets,omitempty"`
 }
 type Store struct {
 	mu    sync.Mutex
@@ -177,9 +178,16 @@ func openStore(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	s := &Store{path: filepath.Join(dir, "state.json"), state: State{Schema: 1, Machines: []Machine{}, Jobs: []PrivateJob{}}}
+	s := &Store{path: filepath.Join(dir, "state.json")}
 	b, err := os.ReadFile(s.path)
 	if errors.Is(err, os.ErrNotExist) {
+		if _, archiveErr := os.Lstat(filepath.Join(dir, retiredPXEArchiveName)); !errors.Is(archiveErr, os.ErrNotExist) {
+			if archiveErr != nil {
+				return nil, archiveErr
+			}
+			return nil, errors.New("retired PXE archive exists but the state snapshot is missing")
+		}
+		s.state = State{Schema: 1, Machines: []Machine{}, Jobs: []PrivateJob{}, PXEEntries: []PrivatePXEEntry{}}
 		return s, nil
 	}
 	if err != nil {
@@ -191,6 +199,24 @@ func openStore(dir string) (*Store, error) {
 	if s.state.Schema != 1 {
 		return nil, errors.New("unsupported state schema")
 	}
+	if s.state.Machines == nil || s.state.Jobs == nil {
+		return nil, errors.New("state snapshot must contain machines and jobs arrays")
+	}
+	if s.state.PXEEntries == nil {
+		s.state.PXEEntries = []PrivatePXEEntry{}
+	}
+	changed, err := restoreRetiredPXEEntries(dir, &s.state)
+	if err != nil {
+		return nil, err
+	}
+	if changed {
+		if err := s.saveLocked(s.state); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.persistExpiredReady(); err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -198,14 +224,17 @@ func openStore(dir string) (*Store, error) {
 func (s *Store) update(fn func(*State) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, _ := json.Marshal(s.state)
-	var next State
-	if err := json.Unmarshal(b, &next); err != nil {
+	next, err := s.snapshotLocked(time.Now().UTC())
+	if err != nil {
 		return err
 	}
 	if err := fn(&next); err != nil {
 		return err
 	}
+	return s.saveLocked(next)
+}
+
+func (s *Store) saveLocked(next State) error {
 	b, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
 		return err
@@ -239,10 +268,48 @@ func (s *Store) update(fn func(*State) error) error {
 func (s *Store) snapshot() State {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, _ := json.Marshal(s.state)
+	state, _ := s.snapshotLocked(time.Now().UTC())
+	return state
+}
+
+func expiredReady(j *PrivateJob, now time.Time) bool {
+	return j.State == "ready" && !now.Before(j.Expires)
+}
+
+// Reads and transactions must agree on whether a node still has a live grant.
+// Once a client has claimed the job, only completion or operator recovery closes it.
+func (s *Store) snapshotLocked(now time.Time) (State, error) {
 	var copy State
-	json.Unmarshal(b, &copy)
-	return copy
+	b, err := json.Marshal(s.state)
+	if err != nil {
+		return copy, err
+	}
+	if err := json.Unmarshal(b, &copy); err != nil {
+		return copy, err
+	}
+	for i := range copy.Jobs {
+		j := &copy.Jobs[i]
+		if expiredReady(j, now) {
+			addEventAt(j, "expired", "启动授权已过期，可为此节点新建任务并重新授权", j.Expires)
+		}
+	}
+	return copy, nil
+}
+
+func (s *Store) persistExpiredReady() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	for i := range s.state.Jobs {
+		if expiredReady(&s.state.Jobs[i], now) {
+			next, err := s.snapshotLocked(now)
+			if err != nil {
+				return err
+			}
+			return s.saveLocked(next)
+		}
+	}
+	return nil
 }
 func findJob(s *State, id string) *PrivateJob {
 	for i := range s.Jobs {
@@ -253,11 +320,14 @@ func findJob(s *State, id string) *PrivateJob {
 	return nil
 }
 func terminal(state string) bool {
-	return state == "enrolled" || state == "installed" || state == "failed" || state == "canceled"
+	return state == "enrolled" || state == "installed" || state == "failed" || state == "canceled" || state == "expired"
 }
 func addEvent(j *PrivateJob, state, message string) {
+	addEventAt(j, state, message, time.Now().UTC())
+}
+func addEventAt(j *PrivateJob, state, message string, at time.Time) {
 	j.State = state
-	j.Events = append(j.Events, Event{State: state, Time: time.Now().UTC(), Message: message})
+	j.Events = append(j.Events, Event{State: state, Time: at, Message: message})
 	if terminal(state) {
 		j.Token = ""
 		j.Request.Connection = nil

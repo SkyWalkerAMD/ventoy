@@ -1,5 +1,13 @@
 # 开发记录
 
+## 0.3.0-alpha.73 — 2026-12-08
+
+- Bind PXE discovery tickets to the job that authorized installation. Check disk identity and storage membership again before repartitioning. Retry first-boot reports across network outages.
+- Preserve an operator's root password choice and verify a replacement administrator before disabling root access. Track setup completion and distinguish downloaded software from existing operator-owned files.
+- Verify the prepared ISO identity, rollback baseline and recovery files before switching releases. Preserve the last ISO link during cleanup and check the published files before reopening PXE.
+- Verify the running root and boot arrays and the installed setup runner when collecting hardware acceptance evidence. Protect reports referenced by an acceptance record.
+- Fix dual-stack setup endpoints, installer cache accounting and package integrity, BMC boot menus, E610 readiness and P95 helper recovery. Include the hardware acceptance checker in release archives.
+
 ## 0.3.0-alpha.66 — 2026-11-27
 
 - Initialize FYHOCT with the verified engine and deps pair. Check the official

@@ -1,5 +1,6 @@
 # Read-only storage scope verification for an explicitly authorized disk
 # rebuild. Run before claiming the job; the native installer partitions disks.
+{{template "storage-probe.sh" .}}
 vc_storage_verify() {
 vc_scope=$(mktemp -d /tmp/ventoy-storage.XXXXXX)
 vc_selected=$vc_scope/selected
@@ -7,6 +8,7 @@ vc_nodes=$vc_scope/nodes
 : > "$vc_selected"
 : > "$vc_nodes"
 vc_storage_fail() { echo "Ventoy storage: $*" >&2; exit 1; }
+vc_blkid_bin=$(vc_blkid_path) || vc_storage_fail 'Installer lacks util-linux blkid for storage verification'
 command -v sort >/dev/null || vc_storage_fail 'Installer storage comparison tool is missing'
 vc_serial() (
     vc_props=$(udevadm info --query=property --path="/sys/class/block/$1") || exit 1
@@ -31,8 +33,10 @@ vc_resolve() (
 case "$vc_member" in ''|*[!a-zA-Z0-9_-]*) vc_storage_fail 'Invalid member name';; esac
 [ -b "/dev/$vc_member" ] || vc_storage_fail 'Member is not a block device'
 [ "$(cat "/sys/block/$vc_member/ro")" = 0 ] && [ "$(cat "/sys/block/$vc_member/removable")" = 0 ] || vc_storage_fail 'Read-only or removable member'
-vc_path=$(readlink -f "/sys/block/$vc_member")
-case "$vc_path" in */usb*/*|*/session*/*|*/virtual/*) vc_storage_fail 'External or network member rejected';; */pci*/*) ;; *) vc_storage_fail 'Unknown member connection';; esac
+vc_properties=$(udevadm info --query=property --path="/sys/block/$vc_member") || vc_storage_fail 'Cannot inspect member connection'
+vc_transport=
+{{if ne $.Target.Installer "preseed"}}vc_transport=$(lsblk -dn -o TRAN "/dev/$vc_member") || vc_storage_fail 'Cannot inspect member transport'
+{{end}}[ "$(vc_disk_location "/sys/block/$vc_member" "$vc_properties" "$vc_transport")" = internal ] || vc_storage_fail 'External or unverified member connection'
 [ "$(cat "/sys/block/$vc_member/size")" -ge 234375000 ] || vc_storage_fail 'RAID member is smaller than 120 GB'
 printf '%s\n' "$vc_member" >> "$vc_selected"
 {{end}}
@@ -83,11 +87,13 @@ while IFS='|' read -r vc_pv vc_vg vc_vg_uuid; do
         printf '%s\n' "$vc_vg_uuid" >> "$vc_scope/vgs"
     fi
 done < "$vc_scope/pvs"
+: > "$vc_scope/md-seeds"
 while read -r vc_node; do
-    vc_signature=$(blkid -o value -s TYPE "/dev/$vc_node" 2>/dev/null || true)
+    vc_signature=$(vc_storage_signature "/dev/$vc_node") || vc_storage_fail "Cannot verify storage signatures on /dev/$vc_node"
     case "$vc_signature" in
-        isw_raid_member|ddf_raid_member|zfs_member|bcache)
+        isw_raid_member|ddf_raid_member|zfs_member|bcache|btrfs|mpath_member)
             vc_storage_fail "Unsupported storage metadata on /dev/$vc_node: $vc_signature";;
+        linux_raid_member) printf '%s\n' "/dev/$vc_node" >> "$vc_scope/md-seeds";;
     esac
     if [ "$vc_signature" = LVM2_member ]; then
         grep -Fxq "/dev/$vc_node" "$vc_scope/known-pvs" || vc_storage_fail 'An existing LVM member could not be fully inspected'
@@ -112,28 +118,83 @@ done < "$vc_scope/pvs"
 # not only /proc/mdstat, before allowing the installer to assemble/remove them.
 command -v mdadm >/dev/null || vc_storage_fail 'Installer RAID inspection tool is missing'
 : > "$vc_scope/md-uuids"
-while read -r vc_node; do
-    if [ "$(blkid -o value -s TYPE "/dev/$vc_node" 2>/dev/null || true)" = linux_raid_member ]; then
-        mdadm --examine --export "/dev/$vc_node" > "$vc_scope/md-info" || vc_storage_fail 'Cannot inspect RAID member'
-        vc_uuid=$(sed -n 's/^MD_UUID=//p' "$vc_scope/md-info")
-        [ -n "$vc_uuid" ] || vc_storage_fail 'RAID member identity is missing'
-        printf '%s\n' "$vc_uuid" >> "$vc_scope/md-uuids"
-    fi
-done < "$vc_nodes"
+: > "$vc_scope/md-identities"
+vc_md_info() {
+    LC_ALL=C mdadm --examine --export "$1" > "$vc_scope/md-info" || vc_storage_fail 'Cannot inspect RAID membership'
+    vc_uuid=$(sed -n 's/^MD_UUID=//p' "$vc_scope/md-info")
+    case "$vc_uuid" in ''|*[!a-zA-Z0-9:-]*) vc_storage_fail 'RAID member identity is missing';; esac
+}
+while read -r vc_dev; do
+    vc_md_info "$vc_dev"
+    printf '%s\n' "$vc_uuid" >> "$vc_scope/md-uuids"
+done < "$vc_scope/md-seeds"
 if [ -s "$vc_scope/md-uuids" ]; then
-    blkid -c /dev/null -t TYPE=linux_raid_member -o device > "$vc_scope/md-members" || vc_storage_fail 'Cannot enumerate RAID members'
+    : > "$vc_scope/md-canonical"
+    "$vc_blkid_bin" -c /dev/null -t TYPE=linux_raid_member -o device > "$vc_scope/md-members" || vc_storage_fail 'Cannot enumerate RAID members'
     while read -r vc_dev; do
-        mdadm --examine --export "$vc_dev" > "$vc_scope/md-info" || vc_storage_fail 'Cannot inspect RAID membership'
-        vc_uuid=$(sed -n 's/^MD_UUID=//p' "$vc_scope/md-info")
-        [ -n "$vc_uuid" ] || vc_storage_fail 'RAID member identity is missing'
-        if grep -Fxq "$vc_uuid" "$vc_scope/md-uuids"; then
-            vc_dev=$(readlink -f "$vc_dev"); vc_walk "${vc_dev##*/}" || vc_storage_fail 'Cannot resolve RAID membership'
+        vc_md_info "$vc_dev"
+        grep -Fxq "$vc_uuid" "$vc_scope/md-uuids" || continue
+        vc_dev=$(readlink -f "$vc_dev") || vc_storage_fail 'Cannot resolve RAID member'
+        printf '%s\n' "$vc_dev" >> "$vc_scope/md-canonical"
+        vc_walk "${vc_dev##*/}" || vc_storage_fail 'Cannot resolve RAID membership'
+        vc_count=$(sed -n 's/^MD_DEVICES=//p' "$vc_scope/md-info")
+        vc_level=$(sed -n 's/^MD_LEVEL=//p' "$vc_scope/md-info")
+        vc_events=$(sed -n 's/^MD_EVENTS=//p' "$vc_scope/md-info")
+        case "$vc_count" in ''|0*|*[!0-9]*) vc_storage_fail 'Invalid expected RAID member count';; esac
+        case "$vc_events" in ''|*[!0-9]*) vc_storage_fail 'Missing RAID member generation';; esac
+        case "$vc_level" in raid0|raid1|raid4|raid5|raid6|raid10|linear) ;; *) vc_storage_fail 'Cannot verify RAID level';; esac
+        LC_ALL=C mdadm --examine "$vc_dev" > "$vc_scope/md-detail" || vc_storage_fail 'Cannot inspect RAID member role'
+        grep -Eq '^[[:space:]]*Checksum : [[:xdigit:]]+ - correct$' "$vc_scope/md-detail" || vc_storage_fail 'Invalid RAID member checksum'
+        vc_role=$(sed -n 's/^[[:space:]]*Device Role : //p' "$vc_scope/md-detail")
+        if [ -n "$vc_role" ]; then
+            case "$vc_role" in
+                'Active device '*) vc_slot=${vc_role#Active device };;
+                spare) vc_slot=spare;;
+                *) vc_storage_fail 'Cannot verify active RAID member slot';;
+            esac
+            vc_state=$(sed -n 's/^[[:space:]]*Array State : \([^[:space:]]*\).*/\1/p' "$vc_scope/md-detail")
+            case "$vc_state" in ''|*[!A]*) vc_storage_fail 'RAID array is degraded or changing';; esac
+            [ "${#vc_state}" = "$vc_count" ] || vc_storage_fail 'RAID member counts disagree'
+        else
+            # 0.90 metadata reports the local role on its "this" table row.
+            vc_slot=$(sed -n 's/^this[[:space:]]*[0-9]*[[:space:]]*[0-9]*[[:space:]]*[0-9]*[[:space:]]\{1,\}\([0-9][0-9]*\)[[:space:]]\{1,\}active sync.*/\1/p' "$vc_scope/md-detail")
+            if grep -Eq '^this[[:space:]].*[[:space:]]spare([[:space:]]|$)' "$vc_scope/md-detail"; then vc_slot=spare; fi
+            vc_active=$(sed -n 's/^[[:space:]]*Active Devices : //p' "$vc_scope/md-detail")
+            [ "$vc_active" = "$vc_count" ] || vc_storage_fail 'RAID array is degraded or changing'
         fi
+        case "$vc_slot" in
+            spare) ;;
+            ''|*[!0-9]*) vc_storage_fail 'Cannot verify active RAID member slot';;
+            *) [ "$vc_slot" -lt "$vc_count" ] || vc_storage_fail 'Invalid active RAID member slot';;
+        esac
+        printf '%s|%s|%s|%s|%s|%s\n' "$vc_uuid" "$vc_level" "$vc_count" "$vc_events" "$vc_slot" "$vc_dev" >> "$vc_scope/md-identities"
     done < "$vc_scope/md-members"
+    while read -r vc_dev; do
+        grep -Fxq "$vc_dev" "$vc_scope/md-canonical" || vc_storage_fail 'RAID scan omitted a selected member'
+    done < "$vc_scope/md-seeds"
+    sort -u "$vc_scope/md-uuids" > "$vc_scope/md-arrays" || vc_storage_fail 'Cannot compare RAID membership'
+    while read -r vc_array; do
+        vc_expected=; vc_seen=0; : > "$vc_scope/md-slots"
+        while IFS='|' read -r vc_uuid vc_level vc_count vc_events vc_slot vc_dev; do
+            [ "$vc_uuid" = "$vc_array" ] || continue
+            if [ -z "$vc_expected" ]; then vc_expected=$vc_count; vc_array_level=$vc_level; fi
+            [ "$vc_count" = "$vc_expected" ] && [ "$vc_level" = "$vc_array_level" ] || vc_storage_fail 'RAID member geometry disagrees'
+            [ "$vc_slot" != spare ] || continue
+            if [ "$vc_seen" = 0 ]; then vc_generation=$vc_events; fi
+            [ "$vc_events" = "$vc_generation" ] || vc_storage_fail 'RAID member generations disagree'
+            if grep -Fxq "$vc_slot" "$vc_scope/md-slots"; then vc_storage_fail 'Duplicate RAID member slot'; fi
+            printf '%s\n' "$vc_slot" >> "$vc_scope/md-slots"
+            vc_seen=$((vc_seen + 1))
+        done < "$vc_scope/md-identities"
+        [ "$vc_seen" = "$vc_expected" ] || vc_storage_fail 'RAID array has a missing member'
+    done < "$vc_scope/md-arrays"
 fi
 : > "$vc_scope/swaps"
 : > "$vc_scope/devices"
 while read -r vc_node; do
+    if [ -e "/sys/class/block/$vc_node/md/degraded" ]; then
+        [ "$(cat "/sys/class/block/$vc_node/md/degraded")" = 0 ] || vc_storage_fail 'Active RAID array is degraded'
+    fi
     vc_slave_count=0
     for vc_slave in "/sys/class/block/$vc_node"/slaves/*; do [ ! -e "$vc_slave" ] || vc_slave_count=$((vc_slave_count + 1)); done
     if [ ! -f "/sys/class/block/$vc_node/partition" ] && [ "$vc_slave_count" = 0 ]; then
@@ -184,7 +245,7 @@ vc_storage_prepare() {
     # particular, a new mount or an added VG/MD member must prevent swapoff.
     vc_previous_scope=$vc_scope
     vc_storage_verify
-    for vc_snapshot in pvs devices selected; do
+    for vc_snapshot in pvs devices selected md-identities; do
         vc_before=$(LC_ALL=C sort "$vc_previous_scope/$vc_snapshot") || vc_storage_fail 'Cannot compare storage'
         vc_after=$(LC_ALL=C sort "$vc_scope/$vc_snapshot") || vc_storage_fail 'Cannot compare storage'
         [ "$vc_before" = "$vc_after" ] || vc_storage_fail 'Storage changed after verification; boot PXE again'

@@ -707,6 +707,9 @@ _si_target_conflict() {
     return 1
 }
 
+# The manual setup wrapper overrides this to record ownership before publication.
+_si_profile_intent() { :; }
+
 _si_write_new() {
     local target="$1" data="$2" perms="${3:-600}" dir tmp
     if _si_file "$target"; then _si_err "Refusing to overwrite an existing file: $target"; return 1; fi
@@ -716,6 +719,7 @@ _si_write_new() {
     (umask 022; mkdir -p -- "$dir") || return 1
     tmp="$(mktemp "$dir/.safe-init.XXXXXX")" || return 1
     if ! printf '%s\n' "$data" > "$tmp" || ! chmod "$perms" "$tmp"; then rm -f -- "$tmp"; return 1; fi
+    if ! _si_profile_intent "$4" "$5" "$tmp"; then rm -f -- "$tmp"; return 1; fi
     # Hard-link publish is atomic and fails if destination already exists.
     if ! ln -- "$tmp" "$target"; then rm -f -- "$tmp"; return 1; fi
     rm -f -- "$tmp"
@@ -876,6 +880,7 @@ _si_network() {
             if ((dry)); then
                 printf '[DRY RUN] nmcli '; printf '%q ' "${SI_NM_ARGS[@]}"; printf '\n'
             else
+                _si_profile_intent "$nic" "${SI_MACS[$i]}" "$uuid" || return 1
                 if ! nmcli --wait 30 "${SI_NM_ARGS[@]}"; then
                     _si_err "Creation failed: $nic; check UUID=$uuid for partial configuration."
                     failures=$((failures+1)); break
@@ -888,7 +893,7 @@ _si_network() {
             perms=600
             [[ "$SI_BACKEND" != networkd ]] || perms=644
             if ((dry)); then printf '\n[DRY RUN] %s (0%s):\n%s\n' "$target" "$perms" "$data"
-            elif ! _si_write_new "$target" "$data" "$perms"; then failures=$((failures+1)); break
+            elif ! _si_write_new "$target" "$data" "$perms" "$nic" "${SI_MACS[$i]}"; then failures=$((failures+1)); break
             fi
         fi
         count=$((count+1))

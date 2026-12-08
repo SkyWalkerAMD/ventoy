@@ -2,7 +2,8 @@
 
 面向局域网的 PXE 装机管理端。iVentoy 负责网络引导和镜像传输，Ventoy Center 负责镜像与安装任务管理、安装脚本和注入包生成、节点软件分发，以及安装结果和失败日志回传。主要用于 Linux 命令行系统部署，也提供 Windows 专属任务模板。
 
-**当前部署**使用 Ventoy Center **0.3.0-alpha.64** 和 **iVentoy 1.0.50 Pro**，共 60 个镜像，其中 53 个 Linux 镜像提供共享的手动／自动安装入口。IPv4 与同网段 IPv6 的 UEFI 引导文件已验证可下载。各系统的模板、虚拟机及实机验收范围见[当前进度](docs/development/progress.md)和[现场镜像清单](docs/deployment/image-catalog.md)。
+**2026-12-02 已核验的生产部署**使用 Ventoy Center 与节点 setup **0.3.0-alpha.72**，搭配 **iVentoy 1.0.51 Pro**。54 个 Linux 手动／自动共享入口通过绑定和预置包核验。
+**0.3.0-alpha.73** 为后续审计修复版本。各版本的发布和实机验收情况见[当前进度](docs/development/progress.md)。
 
 ## 快速启动
 

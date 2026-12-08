@@ -25,6 +25,10 @@ separately by the operator.
   the **Installation results and diagnostics** page. Observations do not fail a
   task, authorize disks, or retry a destructive operation. Without networking,
   `/tmp/ventoy-install-diagnostic.log` remains available in the installer.
+- The center retains reports linked from an acceptance record when rotating the
+  list of 500 recent reports. Each archived report remains available through its
+  original report ID. When a manual setup report fails to upload, the installed
+  system resumes its report timer and retries after networking recovers.
 - Before the existing wipe confirmation, the console previews selected serials,
   firmware, RAID1 layout, filesystem and mount sizes. Capacity tiers use the
   smaller RAID member. `/home` is an estimate allowing for metadata/alignment;
@@ -104,19 +108,37 @@ On the installed machine (read-only apart from saving the evidence):
 sudo sh /usr/local/lib/ventoy-install-support/acceptance.sh
 ```
 
-Copy both saved reports to the review machine and compare:
+Copy both saved reports to the review machine. Run the comparison from the root
+of the extracted Linux or Windows release with Python 3. On Windows, use
+`py -3` if Python was installed with the Windows launcher.
 
 ```sh
 python3 scripts/validate_install_acceptance.py first.txt second.txt --require-setup
 ```
 
-The comparison rejects identical boot IDs, changed kernels/hostnames/filesystems,
-missing DHCP/SSH/update-policy checks, degraded RAID and incomplete setup. It
-does not authenticate a password, prove hardware fault tolerance or perform
-reboots. Keep real SSH/KVM login and disk-size checks in the acceptance record.
-Use `--ipv6-only` for a run with IPv4 disabled on both observed boots and
-`--require-raid1` for the two-disk mirror scenario. Check the actual PXE
-transport separately from the installed system's address snapshot.
+The comparison checks two distinct boots of the same node and installation attempt, stable hostnames, kernels and filesystems,
+and the recorded DHCP, SSH and update-policy settings. Add `--require-setup` to
+require completed setup on both boots.
+
+Each v3 snapshot records the SHA-256 of the preloaded runner, its sidecar checksum,
+and the runner and payload digests recorded by the last successful full setup.
+Both boots must have matching, verified runner hashes. With `--require-setup`,
+the applied runner must match that file on each boot, with the same applied
+payload across both boots. Downloading a new runner leaves the previous
+application record intact. Historical v1 and v2 snapshots remain readable.
+Version 1 recorded only the sidecar. Version 2 measured the runner and can
+support a two-boot comparison without `--require-setup`. To prove that the
+current runner was applied, collect v3 evidence after full setup.
+
+Use `--ipv6-only` to check installed-system addresses on both boots. Record the
+actual PXE transport, SSH/KVM login and disk-size checks separately. For the
+two-disk layout, `--require-raid1` traces the root and `/boot` devices to their
+respective MD arrays. Both arrays must be healthy RAID1 mirrors on the same two
+physical serials across both boots. Automatic RAID installations record the target
+serials selected at install time. For a manual or earlier installation, pass
+`--raid1-members SERIAL1 SERIAL2` using the serials in the installation authorization.
+Test fault tolerance
+separately by booting with one member absent.
 
 Current physical coverage to record:
 
@@ -132,5 +154,5 @@ Current physical coverage to record:
 |---|---|---|---|---|---|---|---|---|
 | Fill during acceptance | manual or automatic | Intel / AMD; actual devices | single / RAID1; ext4 / XFS | boot ID | different boot ID | actual login | hash + status | pending until tested |
 
-Physical acceptance of alpha.48 remains **pending operator testing**. Historical
-hardware results do not certify this release without repeating these checks.
+Record the controller and setup versions tested for each physical acceptance run.
+The [project progress](development/progress.md) records published versions and hardware results.

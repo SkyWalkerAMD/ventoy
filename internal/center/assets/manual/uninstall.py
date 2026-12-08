@@ -72,10 +72,14 @@ def managed_archives():
         raise RuntimeError('Unexpected tools directory; files preserved')
     result = []
     for name, item in sorted(software.read_state('archive-state.json', {}).items()):
-        if (not software.NAME.match(name) and not software.copy_name(name)) or name != item['path'].rsplit('/', 1)[-1]:
+        if (not (software.FILENAME.match(name) or software.ARCHIVE_NAME.match(name) or software.copy_name(name)) or
+                name != item['path'].rsplit('/', 1)[-1]):
             raise RuntimeError('Unexpected file in setup ownership record')
         path = os.path.join(software.ARCHIVES, name)
-        if software.archive_matches(item):
+        item = software.archive_record(item, path)
+        if not software.owns_archive(item, path):
+            print('PRESERVED_FILE: %s (existing file or legacy ownership unknown)' % path)
+        elif software.archive_matches(item):
             result.append(item)
         elif os.path.lexists(path):
             print('PRESERVED_FILE: %s (changed since transfer)' % path)
@@ -140,6 +144,13 @@ def remove_runners(runner):
                 unlink(path)
 
 
+def uninstall_status(state, value):
+    path = os.path.join(state, 'status')
+    with open(path + '.new', 'w') as stream:
+        stream.write(value + '\n')
+    os.rename(path + '.new', path)
+
+
 def uninstall(args):
     wanted = software.target()
     family = 'deb' if wanted['os'] in ('ubuntu', 'debian') else 'rpm'
@@ -174,6 +185,13 @@ def uninstall(args):
         login['private_dir'](Path('/var/lib/ventoy-center/manual-init'))
         previous = login['saved_policy']()
         login['restore'](args.login_user or (previous['user'] if previous else 'user'))
+    state = '/var/lib/ventoy-center/manual-init'
+    uninstall_status(state, 'uninstalling')
+    # A same-release reinstall must reapply and check what uninstall removes.
+    # Keep account ownership and login policy across reinstalls.
+    for name in ('configured', 'configuration-release', 'applied-version', 'system-check-status',
+                 'software-request', 'root-password-pending', 'hostname-pending', 'runner-request', 'offline', 'keep-passwords'):
+        unlink(os.path.join(state, name))
     remove_units(('ventoy-manual-init.service', 'ventoy-fyhoc-unlock.service',
                   'ventoy-install-report.timer', 'ventoy-install-report.service'))
     if packages:
@@ -184,19 +202,17 @@ def uninstall(args):
         if any(name + ':' + arch in after for name, arch in packages):
             raise RuntimeError('Package removal verification failed; inspect the package manager output')
     for item in archives:
-        if software.archive_matches(item):
-            unlink(os.path.join(software.ARCHIVES, item['path'].rsplit('/', 1)[-1]))
+        path = os.path.join(software.ARCHIVES, item['path'].rsplit('/', 1)[-1])
+        if software.owns_archive(item, path) and software.archive_matches(item):
+            unlink(path)
     remove_empty(software.ARCHIVES)
     for path in ('/etc/ventoy-center/fyhoc-unlock.key',
-                 '/usr/local/lib/ventoy-center/fyhoc_unlock.py',
-                 '/var/lib/ventoy-center/manual-init/software-request'):
+                 '/usr/local/lib/ventoy-center/fyhoc_unlock.py'):
         unlink(path)
-    for name in ('archive-state.json', 'installed-by-setup.json', 'last-result.json'):
+    for name in ('archive-state.json', 'installed-by-setup.json', 'last-result.json', 'fyhoct-components.json'):
         unlink(os.path.join(software.STATE, name))
-    helper = '/usr/local/sbin/safe-server-init'
-    if (os.path.isfile(helper) and not os.path.islink(helper) and
-            filecmp.cmp(helper, os.path.join(software.HERE, 'safe-server-init.sh'), shallow=False)):
-        unlink(helper)
+    software.run(['bash', os.path.join(software.HERE, 'safe-server-init-file.sh'), '--remove', state,
+                  os.path.join(software.HERE, 'safe-server-init.sh'), '/usr/local/sbin/safe-server-init'], echo=True)
     for completion in ('/etc/profile.d/ventoy-setup-completion.sh',
                        '/usr/share/ventoy-setup/ventoy-setup-completion.bash'):
         source = os.path.join(software.HERE, os.path.basename(completion))
@@ -205,6 +221,7 @@ def uninstall(args):
             unlink(completion)
     remove_payloads()
     remove_runners(args.runner)
+    uninstall_status(state, 'uninstalled')
     print('UNINSTALL_COMPLETE: setup-managed packages and files removed.')
 
 

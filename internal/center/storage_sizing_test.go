@@ -81,7 +81,7 @@ func TestLinuxCapacityLayoutFiles(t *testing.T) {
 			continue
 		}
 		for _, firmware := range []string{"uefi", "bios"} {
-			s := &Server{config: Config{PublicURL: "https://controller.invalid"}}
+			s := installerRenderFixture(t, p)
 			job := PrivateJob{Job: Job{ID: "storage-fixture", OS: p.OS, Profile: p.ID, PXEEntryID: "test", Machine: Machine{Name: "QA-STORAGE", MAC: "52:54:00:25:01:01", DiskSerial: "QA-FIRST", Firmware: firmware}}, Request: JobRequest{Username: "deployadmin", PasswordHash: "$6$test$" + strings.Repeat("a", 86)}, Token: "fixture"}
 			files, err := s.renderFiles(job)
 			if err != nil {

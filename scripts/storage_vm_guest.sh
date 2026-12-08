@@ -15,7 +15,7 @@ set -eu
 finish() { sync; poweroff -f; }
 trap 'echo VC_STORAGE_VM_FAILED; finish' EXIT
 grep -qw ventoy.storage-test=1 /proc/cmdline
-for module in virtio_pci virtio_blk dm_mod raid1 ext4; do modprobe "$module"; done
+for module in virtio_pci virtio_blk dm_mod raid1 ext4 btrfs; do modprobe "$module"; done
 /lib/systemd/systemd-udevd --daemon
 udevadm trigger
 udevadm settle
@@ -24,10 +24,6 @@ udevadm settle
 [ "$(cat /sys/block/vdb/serial)" = QA-SECOND ]
 [ "$(cat /sys/block/vdc/serial)" = KEEP ]
 [ "$(cat /sys/block/vdc/size)" = 131072 ]
-for disk in vda vdb vdc; do
-    printf 'label: gpt\nsize=32MiB,type=L\n' | sfdisk "/dev/$disk"
-done
-udevadm settle
 passed=0
 check() {
     name=$1 expected=$2 guard=$3 reason=${4:-}
@@ -45,6 +41,12 @@ check() {
     passed=$((passed + 1))
     echo "PASS $name (unselected disk SHA-256 unchanged)"
 }
+check empty-whole-disk allow single
+for disk in vda vdb; do
+    printf 'label: gpt\nsize=32MiB,type=L\nsize=192MiB,type=L\n' | sfdisk "/dev/$disk"
+done
+printf 'label: gpt\nsize=32MiB,type=L\n' | sfdisk /dev/vdc
+udevadm settle
 check blank-single allow single
 check blank-pair allow raid
 mkswap /dev/vda1
@@ -53,7 +55,7 @@ swapon /dev/vda1
 swapon /dev/vdc1
 mkfs.ext4 -q /dev/vdb1
 mount /dev/vdb1 /target
-dd if=/dev/zero of=/target/vda1 bs=1M count=8
+dd if=/dev/zero of=/target/vda1 bs=1048576 count=8
 chmod 600 /target/vda1
 mkswap /target/vda1
 swapon /target/vda1
@@ -125,11 +127,42 @@ check md-swap-release allow raid-prepare
 mdadm --stop /dev/md0
 check inactive-md-pair allow raid
 check inactive-md-single deny single 'Existing storage spans an unselected disk'
-mdadm --zero-superblock /dev/vda1 /dev/vdb1
+# The remaining superblock still describes two healthy slots. Remove only
+# the other fixture's kernel partition mapping and confirm the actual census.
+partx -d --nr 1 /dev/vdb
+udevadm settle
+[ ! -b /dev/vdb1 ]
+check inactive-md-missing deny single 'RAID array has a missing member'
+# Keep the missing partition offline for the rest of this disposable guest.
+# Re-adding it can let udev assemble the old array before fixture cleanup.
+# Later MD fixtures use vdc1, and Btrfs uses the independent vdb2 partition.
+mdadm --zero-superblock /dev/vda1
 mdadm --create /dev/md0 --run --level=1 --raid-devices=2 --assume-clean /dev/vda1 /dev/vdc1
 udevadm settle
 check md-third deny raid 'Existing storage spans an unselected disk'
 mdadm --stop /dev/md0
+mdadm --zero-superblock /dev/vda1 /dev/vdc1
+mdadm --create /dev/md0 --run --level=1 --raid-devices=2 --assume-clean /dev/vda1 missing
+udevadm settle
+[ "$(cat /sys/block/md0/md/degraded)" = 1 ]
+check active-md-degraded deny single 'RAID'
+mdadm --stop /dev/md0
+check inactive-md-degraded deny single 'RAID'
+mdadm --zero-superblock /dev/vda1
+mkfs.btrfs -q -f /dev/vda2
+check single-device-btrfs allow single
+mount -t btrfs /dev/vda2 /target
+check mounted-btrfs deny single 'Unsupported storage metadata'
+umount /target
+mkfs.btrfs -q -f -d raid1 -m raid1 /dev/vda2 /dev/vdb2
+keep_member=$(sha256sum /dev/vdb2)
+check unmounted-btrfs-across-disks deny single 'Unsupported storage metadata'
+check unmounted-btrfs-pair deny raid 'Unsupported storage metadata'
+[ "$keep_member" = "$(sha256sum /dev/vdb2)" ]
+partx -d --nr 2 /dev/vdb
+udevadm settle
+[ ! -b /dev/vdb2 ]
+check unmounted-btrfs-missing-member deny single 'Unsupported storage metadata'
 echo "VC_STORAGE_VM_PASS $passed"
 trap - EXIT
 finish

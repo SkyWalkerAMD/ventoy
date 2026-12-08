@@ -1,12 +1,12 @@
 package center
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -133,6 +133,9 @@ func (s *Server) addSoftwareClient(files map[string][]byte) {
 	c := map[string]any{"schema": 1, "enabled": s.config.SoftwareDir != ""}
 	if s.config.SoftwareDir != "" {
 		c["url"], c["token"] = s.config.PublicURL, s.softwareToken()
+		if s.config.PXEIPv6URL != "" {
+			c["url6"] = s.config.PXEIPv6URL
+		}
 		// Capability only: private join settings are fetched at execution time,
 		// so key rotation never requires rebuilding setup or installer media.
 		c["node_join"] = true
@@ -151,9 +154,13 @@ func (s *Server) softwareGroups() ([]SoftwareGroup, []string, error) {
 	if s.config.SoftwareDir == "" {
 		return groups, warnings, nil
 	}
+	private, err := s.privateSoftwareFiles()
+	if err != nil {
+		return nil, nil, err
+	}
 	byID := map[string]*SoftwareGroup{}
 	count := 0
-	err := filepath.WalkDir(s.config.SoftwareDir, func(p string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(s.config.SoftwareDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -188,6 +195,13 @@ func (s *Server) softwareGroups() ([]SoftwareGroup, []string, error) {
 		if len(parts) == 1 && softwareFileRE.MatchString(rel) {
 			return nil
 		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if privateSoftwareFile(info, private) {
+			return nil
+		}
 		if len(parts) != 5 || parts[3] != "default" || !softwareTarget(parts[0], parts[1], parts[2]) {
 			warnings = append(warnings, "未发布（目录应为 系统/版本/架构/default）："+rel)
 			return nil
@@ -197,10 +211,6 @@ func (s *Server) softwareGroups() ([]SoftwareGroup, []string, error) {
 		if g == nil {
 			g = &SoftwareGroup{ID: id, OS: parts[0], Version: parts[1], Arch: parts[2], Files: []SoftwareFile{}}
 			byID[id] = g
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
 		}
 		if !info.Mode().IsRegular() || !softwareFileRE.MatchString(d.Name()) || filepath.Ext(rel) != "."+softwareFamily(g.OS) || info.Size() <= 0 || info.Size() > softwareMaxFile {
 			g.Errors = append(g.Errors, "无效文件、格式或大小："+rel)
@@ -269,6 +279,10 @@ func (s *Server) softwareRootFiles(match func(string) bool) ([]SoftwareFile, err
 	if s.config.SoftwareDir == "" {
 		return files, nil
 	}
+	private, err := s.privateSoftwareFiles()
+	if err != nil {
+		return nil, err
+	}
 	entries, err := os.ReadDir(s.config.SoftwareDir)
 	if err != nil {
 		return nil, err
@@ -281,6 +295,9 @@ func (s *Server) softwareRootFiles(match func(string) bool) ([]SoftwareFile, err
 		if err != nil {
 			return nil, err
 		}
+		if privateSoftwareFile(info, private) {
+			continue
+		}
 		if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > softwareMaxFile {
 			return nil, fmt.Errorf("invalid software file: %s", entry.Name())
 		}
@@ -289,7 +306,7 @@ func (s *Server) softwareRootFiles(match func(string) bool) ([]SoftwareFile, err
 	return files, nil
 }
 
-func (s *Server) sendSoftwareManifest(w http.ResponseWriter, target map[string]string, group *SoftwareGroup) {
+func (s *Server) sendSoftwareManifest(w http.ResponseWriter, ctx context.Context, target map[string]string, group *SoftwareGroup) {
 	archives, err := s.softwareArchives()
 	if err != nil {
 		fail(w, 409, "Cannot read software archives")
@@ -326,28 +343,58 @@ func (s *Server) sendSoftwareManifest(w http.ResponseWriter, target map[string]s
 	}
 	for _, files := range lists {
 		for i := range files {
-			f, err := openSoftwareFile(s.config.SoftwareDir, files[i].Path)
+			f, err := s.openSoftwareFile(files[i].Path)
 			if err != nil {
 				fail(w, 409, "Software changed while reading manifest")
 				return
 			}
-			h := sha256.New()
-			n, err := io.Copy(h, io.LimitReader(f, softwareMaxFile+1))
+			digest, err := s.softwareHashes.sum(ctx, files[i].Path, f, files[i].Size)
 			f.Close()
-			if err != nil || n != files[i].Size {
+			if err != nil {
 				fail(w, 409, "Software changed while reading manifest")
 				return
 			}
-			files[i].SHA256 = hex.EncodeToString(h.Sum(nil))
+			files[i].SHA256 = digest.sum
 		}
 	}
 	// Additive field: older clients continue receiving an unchanged package group.
 	respond(w, 200, map[string]any{"schema": 1, "target": target, "group": group, "archives": archives, "copy_files": copies})
 }
 
+// Compare filesystem identities, including hard links and directory aliases.
+// No private file contents are opened while building inventories.
+func (s *Server) privateSoftwareFiles() ([]os.FileInfo, error) {
+	var private []os.FileInfo
+	for _, name := range []string{s.config.FYHOCUnlockPasswordFile, s.config.FYHOCTInstallKeyFile,
+		s.config.NodeJoinConfigFile, s.config.AdminTokenFile, s.config.TLSKey} {
+		if name == "" {
+			continue
+		}
+		info, err := os.Stat(name)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		private = append(private, info)
+	}
+	return private, nil
+}
+
+func privateSoftwareFile(info os.FileInfo, private []os.FileInfo) bool {
+	for _, restricted := range private {
+		if os.SameFile(info, restricted) {
+			return true
+		}
+	}
+	return false
+}
+
 // Callers validate names against a package group or the flat distribution rules.
 // The extension may be empty; safeOpen still confines access to the open root.
-func openSoftwareFile(dir, name string) (*os.File, error) {
+func (s *Server) openSoftwareFile(name string) (*os.File, error) {
+	dir := s.config.SoftwareDir
 	info, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(name)))
 	if err != nil {
 		return nil, err
@@ -355,7 +402,19 @@ func openSoftwareFile(dir, name string) (*os.File, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("not a regular software file")
 	}
-	return safeOpen(dir, name, filepath.Ext(name))
+	f, err := safeOpen(dir, name, filepath.Ext(name))
+	if err != nil {
+		return nil, err
+	}
+	opened, err := f.Stat()
+	if err == nil && os.SameFile(info, opened) {
+		private, err := s.privateSoftwareFiles()
+		if err == nil && !privateSoftwareFile(opened, private) {
+			return f, nil
+		}
+	}
+	f.Close()
+	return nil, fmt.Errorf("software file changed or is private")
 }
 
 func (s *Server) softwareManifest(w http.ResponseWriter, r *http.Request) {
@@ -386,7 +445,7 @@ func (s *Server) softwareManifest(w http.ResponseWriter, r *http.Request) {
 				fail(w, 409, "Default software group contains invalid files; review software library")
 				return
 			}
-			s.sendSoftwareManifest(w, target, &g)
+			s.sendSoftwareManifest(w, r.Context(), target, &g)
 			return
 		}
 	}
@@ -402,9 +461,9 @@ func (s *Server) softwareManifest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(g.Files) > 0 {
-		s.sendSoftwareManifest(w, target, &g)
+		s.sendSoftwareManifest(w, r.Context(), target, &g)
 	} else {
-		s.sendSoftwareManifest(w, target, nil)
+		s.sendSoftwareManifest(w, r.Context(), target, nil)
 	}
 }
 
@@ -417,7 +476,7 @@ func (s *Server) softwarePackage(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "Invalid software package request")
 		return
 	}
-	f, err := openSoftwareFile(s.config.SoftwareDir, name)
+	f, err := s.openSoftwareFile(name)
 	if err != nil {
 		fail(w, 404, "Software package not found")
 		return
@@ -428,17 +487,22 @@ func (s *Server) softwarePackage(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "Invalid software package size")
 		return
 	}
-	h := sha256.New()
-	_, err = io.Copy(h, f)
-	if err != nil || hex.EncodeToString(h.Sum(nil)) != expected {
+	digest, err := s.softwareHashes.sum(r.Context(), name, f, info.Size())
+	if err != nil || digest.sum != expected {
 		fail(w, 409, "Software package changed; rerun setup to obtain a fresh manifest")
 		return
 	}
-	if _, err = f.Seek(0, io.SeekStart); err != nil {
-		fail(w, 500, "Cannot read software package")
+	reader := verifiedSoftwareDownload(r.Context(), f, info.Size(), digest)
+	if err := reader.checkBlock(0); err != nil {
+		fail(w, 409, "Software package changed; rerun setup to obtain a fresh manifest")
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("X-Content-SHA256", expected)
-	http.ServeContent(w, r, filepath.Base(name), info.ModTime(), f)
+	http.ServeContent(w, r, filepath.Base(name), info.ModTime(), reader)
+	if reader.failed.Load() {
+		// ServeContent may already have written 200/206 headers. Abort the
+		// HTTP stream rather than letting a truncated response finish normally.
+		panic(http.ErrAbortHandler)
+	}
 }

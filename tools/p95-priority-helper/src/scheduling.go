@@ -47,25 +47,20 @@ func inspectScheduling(raw []byte, group string, read func(string) ([]byte, erro
 	return s, errors.New(s.Reason + "; reinstall the standalone helper or review custom service slices/controller restrictions")
 }
 
-func checkScheduling(product string) (schedulingState, error) {
-	group, err := serviceGroup(product)
-	if err != nil {
-		return schedulingState{}, err
+func (node nodeService) scheduling(read func(string) ([]byte, error), allowInactive bool) (schedulingState, error) {
+	pending := schedulingState{Reason: "node service is inactive; CPU scheduling will be checked when it starts"}
+	if node.pid != 0 {
+		data, err := read(fmt.Sprintf("/proc/%d/cgroup", node.pid))
+		if err == nil {
+			return inspectScheduling(data, node.group, read)
+		}
+		if !os.IsNotExist(err) {
+			return schedulingState{}, err
+		}
+		pending.Reason = "node process exited during the scheduling check; waiting for its replacement"
 	}
-	raw, err := command("systemctl", "show", product+"-node.service", "--property=MainPID")
-	if err != nil {
-		return schedulingState{}, err
+	if !allowInactive {
+		return pending, errors.New(pending.Reason)
 	}
-	pid, err := strconv.Atoi(strings.TrimPrefix(raw, "MainPID="))
-	if err != nil || pid < 0 {
-		return schedulingState{}, errors.New("cannot read node MainPID")
-	}
-	if pid == 0 {
-		return schedulingState{Reason: "node service is inactive; CPU scheduling will be checked when it starts"}, nil
-	}
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
-	if err != nil {
-		return schedulingState{}, err
-	}
-	return inspectScheduling(data, group, os.ReadFile)
+	return pending, nil
 }

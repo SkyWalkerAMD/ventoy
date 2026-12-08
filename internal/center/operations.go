@@ -107,11 +107,15 @@ func (s *Server) auditRelease(w http.ResponseWriter, r *http.Request) {
 	for _, e := range s.store.snapshot().PXEEntries {
 		problems := []string{}
 		p := e.Preparation
-		if p == nil {
-			problems = append(problems, "入口未准备")
-		} else {
+		if err := s.verifyPXESource(e); err != nil {
+			problems = append(problems, err.Error())
+		}
+		if p != nil {
 			if p.Release != Version || p.SetupSHA256 != expected {
 				problems = append(problems, "预置包版本或校验值不是当前版本")
+			}
+			if p.Files[filepath.Base(p.ScriptPath)] == "" {
+				problems = append(problems, "准备记录缺少安装脚本的校验值")
 			}
 			for name, hash := range p.Files {
 				f, er := root.Open(filepath.Join(filepath.Dir(p.ScriptPath), name))

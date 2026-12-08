@@ -16,7 +16,8 @@ func TestLinuxUserAndRootPasswordPolicy(t *testing.T) {
 		if p.OS == "windows" {
 			continue
 		}
-		s := &Server{config: Config{PublicURL: "https://controller.invalid", LinuxAdminUsername: "user", LinuxInitialPasswordHash: passwordPolicyHash()}}
+		s := installerRenderFixture(t, p)
+		s.config.LinuxAdminUsername, s.config.LinuxInitialPasswordHash = "user", passwordPolicyHash()
 		r := JobRequest{OS: p.OS, Profile: p.ID, Username: "oldadmin"}
 		s.config.applyLinuxAccounts(&r)
 		if r.Username != "user" || r.RootPasswordHash != r.PasswordHash || r.PasswordHash != passwordPolicyHash() {

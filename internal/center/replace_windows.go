@@ -25,18 +25,26 @@ func windowsPath(path string) (*uint16, error) {
 }
 
 func replaceSnapshot(source, target string) (bool, error) {
+	err := moveSnapshot(source, target, 0x1|0x8) // REPLACE_EXISTING | WRITE_THROUGH
+	return err == nil, err
+}
+
+func publishInitialFile(source, target string) error {
+	return moveSnapshot(source, target, 0x8) // WRITE_THROUGH, fail if target exists
+}
+
+func moveSnapshot(source, target string, flags uintptr) error {
 	src, err := windowsPath(source)
 	if err != nil {
-		return false, err
+		return err
 	}
 	dst, err := windowsPath(target)
 	if err != nil {
-		return false, err
+		return err
 	}
-	// REPLACE_EXISTING | WRITE_THROUGH. The temporary file was already flushed.
-	ok, _, callErr := moveFileEx.Call(uintptr(unsafe.Pointer(src)), uintptr(unsafe.Pointer(dst)), uintptr(0x1|0x8))
+	ok, _, callErr := moveFileEx.Call(uintptr(unsafe.Pointer(src)), uintptr(unsafe.Pointer(dst)), flags)
 	if ok == 0 {
-		return false, callErr
+		return callErr
 	}
-	return true, nil
+	return nil
 }

@@ -6,7 +6,7 @@
       <InputLocale>{{.Request.Locale}}</InputLocale><SystemLocale>{{.Request.Locale}}</SystemLocale><UILanguage>{{.Request.Locale}}</UILanguage><UserLocale>{{.Request.Locale}}</UserLocale>
     </component>
     <component name="Microsoft-Windows-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
-      <RunSynchronous><RunSynchronousCommand wcm:action="add"><Order>1</Order><Path>cmd.exe /c if exist X:\ventoy-center\preinstall.cmd (call X:\ventoy-center\preinstall.cmd) else (cmd.exe /k echo Required installation guard is missing. Stop setup.)</Path></RunSynchronousCommand></RunSynchronous>
+      <RunSynchronous><RunSynchronousCommand wcm:action="add"><Order>1</Order><Path>cmd.exe /d /c "(cd /d X:\ventoy-center &amp;&amp; call .\preinstall.cmd &amp;&amp; if exist .\{{.ID}}.ok exit /b 0) &amp; echo Installation guard failed. &amp; for /L %i in (1,0,2) do (wpeutil shutdown &amp; ping -n 6 127.0.0.1 &gt;nul)"</Path></RunSynchronousCommand></RunSynchronous>
       <ImageInstall><OSImage>
         <InstallFrom><MetaData wcm:action="add"><Key>/IMAGE/INDEX</Key><Value>{{.Request.WindowsImage}}</Value></MetaData></InstallFrom>
         <InstallTo><DiskID>{{.Machine.WindowsDisk}}</DiskID><PartitionID>{{.Partition}}</PartitionID></InstallTo>

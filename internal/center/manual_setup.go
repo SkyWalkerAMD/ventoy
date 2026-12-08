@@ -127,7 +127,7 @@ func packManualSetup(files map[string][]byte) ([]byte, error) {
 		if strings.HasSuffix(name, ".sh") || strings.HasSuffix(name, ".run") {
 			mode = 0755
 		}
-		if name == "support-curl.conf" || name == "support-wget.conf" {
+		if name == "software-client.json" || name == "support-curl.conf" || name == "support-wget.conf" {
 			mode = 0600
 		}
 		if err := t.WriteHeader(&tar.Header{Name: "ventoy-manual-setup/" + name, Typeflag: tar.TypeReg, Mode: mode, Size: int64(len(files[name])), ModTime: time.Date(2026, 10, 23, 0, 0, 0, 0, time.UTC)}); err != nil {

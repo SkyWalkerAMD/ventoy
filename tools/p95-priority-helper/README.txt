@@ -1,4 +1,4 @@
-P95 独立优先级工具 1.0.3
+P95 独立优先级工具 1.0.4
 ========================
 
 目的
@@ -12,6 +12,8 @@ nice 19、与普通优先级 memtester 同跑时很难获得 CPU 时间的问题
 不足以公平分配 CPU。助手服务请求默认 CPUWeight=100 / CPUShares=1024，
 systemd 据此启用同层服务的 CPU 控制器；启动及检查时核对节点的实际
 CPU cgroup。没有启用 CPU 控制器时，不再只凭“助手 active”报告通过。
+1.0.4 每次轮询都核对当前节点主进程使用的 CPU 控制器。节点未启动时，
+助手等待主进程就绪；独立脚本的 --check 会报告待验证并返回非零。
 
 独立性与适用范围
 ----------------
@@ -57,7 +59,7 @@ RuntimeDirectoryPreserve=yes。两种模式都使用 Type=notify、真实权限
 
 脚本已内嵌程序、完整源码、校验清单和本说明，不需要互联网下载或现场编译。
 安装后，源码、说明和可重新构建发布包的脚本保存在：
-  /usr/local/share/p95-priority-helper/1.0.3/
+  /usr/local/share/p95-priority-helper/1.0.4/
 重复运行会先校验；相同版本且服务正常时不重启助手或节点服务。
 安装失败不报告成功，保留具体错误。只读检查：
   bash p95-priority-setup.sh --check
@@ -65,6 +67,8 @@ RuntimeDirectoryPreserve=yes。两种模式都使用 Type=notify、真实权限
   bash p95-priority-setup.sh --extract /root/p95-priority-source
 重新构建需要 Python 3 和本地 Go 工具链：
   python3 build-release.py --output /root/p95-release
+输出目录须位于助手源码目录之外。构建器从固定清单复制源码，在独立目录
+测试、编译，再用同一清单生成离线安装包。
 
 Ventoy tools 分发
 -----------------
@@ -77,9 +81,9 @@ Ventoy alpha.47 起，完整 setup 不包含、不执行 P95 安装或检查功�
 
 压缩包部署（兼容原用法）
 ------------------------------------------
-将 p95-priority-helper-1.0.3-linux-amd64.tar.gz 传到节点 /root，然后：
+将 p95-priority-helper-1.0.4-linux-amd64.tar.gz 传到节点 /root，然后：
 
-  tar -xzf /root/p95-priority-helper-1.0.3-linux-amd64.tar.gz -C /root
+  tar -xzf /root/p95-priority-helper-1.0.4-linux-amd64.tar.gz -C /root
   bash /root/p95-priority-helper/install.sh fyhocsys
 
 使用 sckocstp 的客户节点，最后一个参数改为 sckocstp。
@@ -146,6 +150,9 @@ CPU 控制器的启停由 systemd 管理；助手停止后，若没有其他单�
 记录保存在 /run/p95-priority-fyhocsys/state.json，目录 root:root 0700。
 记录写入发生在优先级变更之前；记录含本次开机 ID 和进程/线程启动时间，
 旧 PID 的记录不会用于一个已复用的新进程。
+1.0.4 同时记录运行映像的设备号和 inode。软件包更新后，仍运行旧映像的
+已记录线程可用这些身份信息恢复。1.0.3 的旧记录会在仍能核实原程序时迁移；
+已无法核实的旧映像保留记录，手动恢复时报告原因。
 Linux 的 setpriority 接口只接收数值 TID，因此身份校验与系统调用
 之间仍存在极短竞态窗口；不宣称它是内核级原子身份绑定。
 机器重启后原有进程已结束，运行时记录也自然失效。

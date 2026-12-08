@@ -194,7 +194,7 @@ func TestFilesystemInstallerFiles(t *testing.T) {
 					continue
 				}
 				for _, firmware := range []string{"uefi", "bios"} {
-					s := &Server{config: Config{PublicURL: "https://controller.invalid"}}
+					s := installerRenderFixture(t, p)
 					j := PrivateJob{Job: Job{ID: "fs-fixture", OS: p.OS, Profile: p.ID, PXEEntryID: "test", Machine: Machine{Name: "QA-FS", MAC: "52:54:00:25:01:01", DiskSerial: "QA-FIRST", Firmware: firmware}}, Request: JobRequest{Username: "user", PasswordHash: "$6$test$" + strings.Repeat("a", 86), Filesystem: fs}, Token: "fixture"}
 					if mode == "raid" {
 						j.Request.StoragePlan = &StoragePlan{Mode: storageRAID1LVM, DiskSerials: []string{"QA-FIRST", "QA-SECOND"}}

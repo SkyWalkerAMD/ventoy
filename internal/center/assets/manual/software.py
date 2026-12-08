@@ -38,11 +38,12 @@ RPM_IDS = ('centos', 'rocky', 'almalinux', 'rhel', 'ol', 'scientific', 'anolis')
 COPY_ONLY_PACKAGES = ('sckoct-fyh', 'sckoct-pub', 'sckoct-pub-suite')
 HASH = re.compile(r'^[0-9a-f]{64}$')
 NAME = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9.+_-]*$')
-FILENAME = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._+~-]{0,240}\.(deb|rpm)$')
+FILENAME = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._+~-]{0,240}\.(deb|rpm)\Z')
 ARCHIVE_NAME = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._+~-]{0,240}\.(?:tar\.gz|tgz|zip)\Z')
 COPY_NAME = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._+~-]{0,247}\Z')
 MAX_FILE = 4 * 1024**3
 MAX_TOTAL = 8 * 1024**3
+atomic_replace = getattr(os, 'replace', os.rename)  # Python 2 on EL7 uses POSIX rename.
 
 
 def copy_only(name, policy=COPY_ONLY_PACKAGES):
@@ -122,10 +123,13 @@ class NoRedirect(HTTPRedirectHandler):
 class Client(object):
     def __init__(self, config):
         self.origin = config['url'].rstrip('/')
-        u = urlsplit(self.origin)
-        if (u.username or u.password or u.path or u.query or u.fragment or
-                not (u.scheme == 'https' or (u.scheme == 'http' and u.hostname in ('127.0.0.1', '::1')))):
-            raise RuntimeError('Software server must be an HTTPS origin')
+        alternate = config.get('url6', '').rstrip('/')
+        for origin in ([self.origin, alternate] if alternate else [self.origin]):
+            u = urlsplit(origin)
+            if (not u.hostname or u.username is not None or u.password is not None or
+                    u.path or '?' in origin or '#' in origin or
+                    not (u.scheme == 'https' or (u.scheme == 'http' and u.hostname in ('127.0.0.1', '::1')))):
+                raise RuntimeError('Software server must be an HTTPS origin')
         self.token = config['token']
         if not HASH.match(self.token):
             raise RuntimeError('Invalid software download credential')
@@ -134,11 +138,26 @@ class Client(object):
             raise RuntimeError('Invalid software CA path')
         context = ssl.create_default_context(cafile=os.path.join(HERE, ca) if ca else None)
         self.opener = build_opener(NoRedirect(), HTTPSHandler(context=context))
+        if alternate:
+            for origin in (self.origin, alternate):
+                try:
+                    response = self.opener.open(Request(origin + '/healthz'), timeout=5)
+                    try:
+                        data = json.loads(response.read(1025).decode('utf-8'))
+                    finally:
+                        response.close()
+                    if isinstance(data, dict) and data.get('status') == 'ok':
+                        self.origin = origin
+                        break
+                except (IOError, ValueError, RuntimeError):
+                    continue
+            else:
+                raise RuntimeError('Cannot reach the software server over IPv4 or IPv6')
 
     def get(self, endpoint, params):
         request = Request(self.origin + '/software/v1/' + endpoint + '?' + urlencode(params),
                           headers={'Authorization': 'Bearer ' + self.token})
-        return self.opener.open(request, timeout=60)
+        return self.opener.open(request, timeout=1200 if endpoint in ('manifest', 'package') else 60)
 
     def manifest(self, wanted):
         response = self.get('manifest', wanted)
@@ -536,6 +555,16 @@ def save_report(data):
     save_json(data, 'last-result.json')
 
 
+def sync_directory(directory):
+    if os.name != 'posix':
+        return
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def save_json(data, name):
     if not os.path.isdir(STATE):
         os.makedirs(STATE, 0o700)
@@ -546,7 +575,8 @@ def save_json(data, name):
             f.write('\n')
             f.flush()
             os.fsync(f.fileno())
-        os.rename(tmp, os.path.join(STATE, name))
+        atomic_replace(tmp, os.path.join(STATE, name))
+        sync_directory(STATE)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -575,6 +605,27 @@ def archive_directory():
         raise RuntimeError('Archive destination must be a private, non-symlink directory: ' + ARCHIVES)
 
 
+def archive_identity(path):
+    if os.path.lexists(path):
+        info = os.lstat(path)
+        if stat.S_ISREG(info.st_mode):
+            return [info.st_dev, info.st_ino]
+    return None
+
+
+def archive_record(item, dest):
+    # A complete sibling is recorded before publication. After an interruption
+    # its inode distinguishes a published copy from a pre-existing user file.
+    pending = item.get('pending')
+    if pending and pending.get('file_id') and pending['file_id'] == archive_identity(dest):
+        return pending
+    return dict((key, value) for key, value in item.items() if key != 'pending')
+
+
+def owns_archive(item, dest):
+    return item.get('managed') is True and bool(item.get('file_id')) and item['file_id'] == archive_identity(dest)
+
+
 def sync_archives(client, items, packages=False):
     if not items:
         return
@@ -587,32 +638,62 @@ def sync_archives(client, items, packages=False):
     for item in items:
         name = item['path'].rsplit('/', 1)[-1]
         dest = os.path.join(ARCHIVES, name)
+        previous = archive_record(records.get(name, {}), dest)
+        owned = owns_archive(previous, dest)
+        file_id = previous.get('file_id')
         if archive_matches(item):
+            # Old records also cover files that were present before setup. Only
+            # carry ownership forward for the bytes setup actually installed.
+            owned = owned and previous.get('sha256') == item['sha256']
             print('FILE_VERIFIED: %s (unchanged; no download)' % dest)
         else:
-            previous = records.get(name)
-            if os.path.lexists(dest) and (not previous or not archive_matches(previous)):
-                raise RuntimeError('Archive destination was modified or is unmanaged; file preserved: ' + dest)
+            if os.path.lexists(dest) and (not owned or not archive_matches(previous)):
+                raise RuntimeError('Archive destination was modified or is unmanaged; move the existing file aside to receive the new copy: ' + dest)
             space = os.statvfs(ARCHIVES)
             if space.f_bavail * space.f_frsize < item['size'] + 128*1024**2:
                 raise RuntimeError('Insufficient free space for archive: ' + name)
             fd, temp = tempfile.mkstemp(prefix='.download-', dir=ARCHIVES)
             os.close(fd)
+            pending_saved = published = False
             try:
                 client.download(item, temp)
                 os.chmod(temp, 0o600)
-                with open(temp, 'rb') as f:
+                with open(temp, 'r+b') as f:
                     os.fsync(f.fileno())
-                if os.path.lexists(dest) and (not previous or not archive_matches(previous)):
-                    raise RuntimeError('Archive destination changed during download; preserved: ' + dest)
-                os.rename(temp, dest)
+                pending = dict(item, managed=True, file_id=archive_identity(temp))
+                records[name] = dict(previous or dict(item, managed=False), pending=pending)
+                save_json(records, 'archive-state.json')
+                pending_saved = True
+                if os.path.lexists(dest):
+                    if not owns_archive(previous, dest) or not archive_matches(previous):
+                        raise RuntimeError('Archive destination changed during download; preserved: ' + dest)
+                    atomic_replace(temp, dest)
+                else:
+                    # Linking a complete sibling fails if another writer wins.
+                    os.link(temp, dest)
+                published = True
+                sync_directory(ARCHIVES)
+                owned = True
+                file_id = pending['file_id']
+            except Exception:
+                if pending_saved and not published:
+                    if previous:
+                        records[name] = previous
+                    else:
+                        records.pop(name)
+                    save_json(records, 'archive-state.json')
+                raise
             finally:
                 if os.path.exists(temp):
                     os.unlink(temp)
             purpose = 'package retained; installation depends on package policy' if packages else 'not extracted or executed'
             print('FILE_SAVED: %s (SHA-256 verified; %s)' % (dest, purpose))
-        records[name] = item
-        save_json(records, 'archive-state.json')
+        record = dict(item, managed=owned)
+        if owned:
+            record['file_id'] = file_id
+        if records.get(name) != record:
+            records[name] = record
+            save_json(records, 'archive-state.json')
 
 
 def verify_archives(items):
@@ -656,6 +737,7 @@ def install_fyhoct(client, config, manifest, wanted, family):
     for item in files:
         path = os.path.join(ARCHIVES, item['path'].rsplit('/', 1)[-1])
         package = metadata(path, family, wanted['arch'], policy)
+        package['sha256'] = item['sha256']
         if package['name'] != fyhoct_install.PACKAGE or not fyhoct_install.supported(package['version']):
             continue
         if family == 'rpm' and not re.search(r'\.el' + re.escape(major) + r'(?:[._-]|$)', package['version']):
@@ -669,12 +751,21 @@ def install_fyhoct(client, config, manifest, wanted, family):
     key = fyhoct_install.load_key(client)
     work = tempfile.mkdtemp(prefix='ventoy-fyhoct-', dir=STAGING)
     try:
+        receipt_name = 'fyhoct-components.json'
+        previous = read_state(receipt_name, None)
+        if previous is not None:
+            # A partial package or component update cannot certify an old pair.
+            save_json(None, receipt_name)
         tracked_transaction(selected, family, work, policy=policy)
         before_components = installed(family)
+        receipt = dict(package_sha256=selected[0]['sha256'],
+                       package_version=current_version(before_components, selected[0], family),
+                       components=dict((item['path'], item['sha256']) for item in archives))
         try:
-            fyhoct_install.configure(ARCHIVES, key)
+            fyhoct_install.configure(ARCHIVES, key, apply_release=receipt != previous)
         finally:
             verify(selected, family, before_components, policy)
+        save_json(receipt, receipt_name)
     finally:
         shutil.rmtree(work)
     print('FYHOCT_VERIFIED: engine and dependencies installed; kernel package set preserved.')
@@ -686,10 +777,17 @@ def execute(mode):
     if mode == '--check-software':
         with open(os.path.join(STATE, 'last-result.json')) as f:
             report = json.load(f)
+        if report.get('status') == 'skipped' and report.get('target') == wanted:
+            print('SKIPPED: no software or node configuration matched this host on the last run.')
+            return
         if report.get('status') != 'verified' or report.get('target') != wanted:
             raise RuntimeError('No successfully installed matching software group to verify')
         if report.get('copy_only_policy') != list(COPY_ONLY_PACKAGES):
             raise RuntimeError('Software delivery policy changed; run setup --software before checking')
+        if (report.get('manifest', {}).get('group', False) is None and
+                not any(report.get(k) for k in ('packages', 'package_files', 'copy_only_packages', 'archives', 'node_join', 'fyhoc_unlock'))):
+            print('SKIPPED: no software or node configuration matched this host on the last run.')
+            return
         verify(report['packages'], family)
         verify_archives(report.get('archives', []))
         verify_archives(report.get('package_files', []))
@@ -708,6 +806,8 @@ def execute(mode):
     if not config.get('enabled'):
         if mode == '--install-fyhoct':
             raise RuntimeError('Controller software library is not configured')
+        if mode == '--software':
+            save_report(dict(status='skipped', target=wanted))
         print('SKIPPED: controller software library is not configured.')
         return
     client = Client(config)
@@ -725,9 +825,6 @@ def execute(mode):
     for f in archives:
         print('  FILE (copy only): %s  %s bytes  sha256=%s' % (f['path'], f['size'], f['sha256']))
     if mode == '--list-software':
-        return
-    if group is None and not archives and not config.get('node_join'):
-        print('SKIPPED: no default software group for %(os)s %(version)s %(arch)s.' % wanted)
         return
     # Immutable manifest hashes plus native installed versions allow repeat runs
     # to avoid retransferring already verified payloads. A replaced/new file
@@ -788,6 +885,10 @@ def execute(mode):
         if config.get('node_join'):
             node_join_attempted = True
             report['node_join'] = configure_nodes(client, family)
+        if not files and not archives and not report.get('node_join') and not report.get('fyhoc_unlock'):
+            report['status'] = 'skipped'
+            print('SKIPPED: no software or node configuration matched %(os)s %(version)s %(arch)s.' % wanted)
+            return
         report['status'], report['changed'] = 'verified', changed
         if unchanged is not None:
             print('VERIFIED: unchanged software group; installed versions and retained package files checked; no installation needed.')

@@ -145,6 +145,8 @@ autoinstall:
       [Service]
       Type=oneshot
       ExecStart=/usr/local/sbin/ventoy-center-bootstrap
+      RestartForceExitStatus=75
+      RestartSec=5min
       TimeoutStartSec=30min
       UMask=0077
       [Install]

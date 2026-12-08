@@ -9,7 +9,7 @@ sudo /root/ventoy-linux-setup.run --restore-user-login --login-user alice
 sudo /root/ventoy-linux-setup.run --check-login
 ```
 
-默认选择 `user`，提示隐藏输入该用户的当前密码，实际验证 SSH 登录及 sudo 后，才关闭 root SSH 直登并锁定 root 控制台密码登录。普通用户密码不变，登录后使用 `sudo -i` 提权；原有会话保留。缺少可用普通账户或验证不通过时停止；切换过程中失败会回退并报告结果。备份位于 `/var/lib/ventoy-center/manual-init/login-backup.*`，不保存明文密码。
+默认选择 `user`。输入该账户的当前密码后，setup 会建立新的本机 SSH 会话，验证它可通过 `sudo -i` 读取仅 root 可读的随机校验值，然后关闭 root SSH 直登并锁定 root 控制台密码登录。有按来源限制的 SSH 配置时，从实际管理客户端的 SSH 会话运行此命令，setup 会核对该客户端地址、服务器地址及端口下生效的认证规则。预检查失败会保留原有登录方式。切换过程中验证失败会回退并报告结果。普通用户密码和已有会话均保留。备份位于 `/var/lib/ventoy-center/manual-init/login-backup.*`，明文密码仅在本次验证期间使用。
 
 这是手动选择的恢复功能，**新装系统默认允许 root 直登的行为不变**。恢复后，完整 setup、升级和开机恢复均保留普通用户模式，不再弹出 root 改密提示。`--check-login` 只检查当前配置及账户状态，不宣称重新验证了密码登录。此选项不改变软件、网络、内核锁定、自动更新策略或带外网页账户。
 
@@ -41,7 +41,7 @@ alpha.24 的普通 ISO 预置依赖 iVentoy 的注入绑定。alpha.25 的 E610 
 
 alpha.33 起，首次执行新版 setup 会补齐 `user` 账户和 sudo 权限，并设置 user/root 初始密码；旧版 admin 及其文件保留。root 的密码同时用于系统控制台和 SSH，不改变 BMC 网页账户。新版已完成账户配置后再次运行不会重置用户后来修改的密码；`--keep-passwords` 保留已有密码。
 
-交互式完整 setup 开始时先询问主机名，再直接提示输入新 root 密码。按 Enter 保留当前密码。输入新密码后需要再次确认，密码字符不回显。输入和确认各有 120 秒，超时则保留当前密码。完成账户配置后应用新密码。`--keep-passwords` 和普通用户登录模式会跳过改密提示。
+交互式完整 setup 开始时先询问主机名，再提示输入新 root 密码。首次安装时按 Enter 也会保留现有 root 密码，普通 `user` 账户仍按首次安装策略配置。输入和确认各有 120 秒，超时会保留当前密码。如果保留的是已锁定的 root 账户，直接登录验证会要求先设置可用密码。输入的新密码会在账户配置阶段应用并通过本机 SSH 验证。若验证中断，请重新运行交互式 setup 输入密码或明确选择保留。`--keep-passwords` 和普通用户登录模式会跳过改密提示。
 
 完整 setup 会安装 Bash 补全。重新登录 Bash，或在当前 Bash 执行 `source /etc/profile.d/ventoy-setup-completion.sh`，然后输入 `./ventoy-linux-setup.run --` 并按 Tab。匹配的大文件下载会显示已传输量和百分比，软件包安装会显示包管理器的进度。
 
@@ -71,11 +71,14 @@ alpha.45 起：网卡链路建立较慢或稍后接网线时，先加载新增 D
 
 ```bash
 sudo bash /opt/ventoy-manual/current/install.sh --check
+sudo cat /var/lib/ventoy-center/manual-init/system-check-status
 sudo cat /var/lib/ventoy-center/manual-init/status
 sudo journalctl -u ventoy-manual-init.service
 ```
 
-`VERIFIED` 表示当前适用检查通过；`PENDING` / 退出码 3 表示仍需要驱动重启、证书注册或 DHCP 租约。已安装服务在以后每次启动继续处理和检查，不自动重启机器。没有 E610 时输出 `E610_NOT_PRESENT`，不能据此认定实际 E610 硬件已验收。
+`--check` 的独立结果写入 `system-check-status`，成功时输出 `SYSTEM_CHECK_VERIFIED`。完整安装结果在 `status` 中，只有系统检查和本次请求的账户、软件操作都成功才会写入 `verified`。退出码 3 表示仍有待办，例如驱动重启、证书注册或 DHCP 租约。已安装服务在以后每次启动继续处理和检查。没有 E610 时输出 `E610_NOT_PRESENT`。
+
+完整执行成功后，`payload_sha256` 记录已验证的包内 `SHA256SUMS` 文件摘要，`runner_sha256` 记录提供该配置的整份 `.run` 文件摘要。单独下载中心新包会保留上次实际应用的摘要。直接用原始 tar 包执行时只可关联配置内容，`runner_sha256` 显示 `unknown`。旧版本的成功记录缺少这项关联信息。
 
 alpha.32 将用户请求的软件安装与这些待完成检查分开：例如启动网卡已联网、附加网卡尚未取得 DHCP 地址时，仍会安装中心软件。软件安装结果单独输出；系统检查仍未完成时继续报告 `PENDING`，不会把附加网卡误报为已获得地址。软件下载或安装失败保留重试请求，`--check` 只检查系统、不触发软件安装。
 
@@ -94,3 +97,5 @@ Ubuntu 20.04.3 的 Subiquity 尚无原生 postinst 目录，因此在安装器�
 更新预置绑定时，只有尚未执行的托管旧包才可刷新：`PRELOADED_ONLY`、原校验文件和实际 SHA-256 必须一致，且不存在 `manual-init` 已应用状态。旧文件以 `.preload-backup.<摘要>` 保留。用户修改、无标记或已应用的文件继续保护，不覆盖；介质内置 E610 驱动不受此更新影响。
 
 用户提供的 `safe-server-init` 保留为独立工具；本项目另加激活和检查封装。此处适配增加 Debian 10 范围，以及仅在 sysfs 确认永久地址未被修改时识别 networkd 的 `PermanentMACAddress`。原脚本未知配置保护仍保留；完整包的新增网卡激活行为不能解释为原脚本单独运行也会全局应用网络。
+
+安装和升级会保留 `/usr/local/sbin/safe-server-init` 中管理员已有的可执行文件或链接。setup 创建该命令时会记录文件身份、权限和摘要，卸载时据此识别可移除的文件。原先版本留下的同名文件若缺少归属记录，也会保留。重新安装会再次检查命令是否可用。

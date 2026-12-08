@@ -32,11 +32,12 @@ Keep it in a restricted administrator directory, never a public repository.
    components. A stock Windows ISO normally lacks these components. The guard
    deliberately blocks installation when they are absent. Include NIC/storage
    drivers for the target hardware. Windows 11 requires supported UEFI hardware.
-{{else if eq .OS "ubuntu"}}   user-data (matching Ubuntu Server live-server ISO, not Desktop or legacy-server).
-{{if .InjectionName}}   Also bind {{.InjectionName}} to this task image to enable unattended
-   confirmation on Ubuntu 22.04. The compatibility hook verifies the exact
-   user-data before starting Subiquity with its autoinstall option. All disk
-   identity and one-use authorization checks still run in early-commands.
+{{else if eq .Target.Installer "ubiquity"}}   preseed.cfg and {{.InjectionName}} (matching Ubuntu Desktop {{.Target.Version}} amd64 ISO).
+   The injection verifies this task's preseed before starting Ubiquity.
+{{else if eq .OS "ubuntu"}}   user-data (matching Ubuntu {{if .Target.Desktop}}Desktop {{.Target.Version}} amd64{{else}}Server {{.Target.Version}} live-server{{end}} ISO).
+{{if .InjectionName}}   Also bind {{.InjectionName}} to this task image. The compatibility hook verifies
+   the task's user-data before starting Subiquity with its autoinstall option.
+   Disk identity and one-use authorization checks run in early-commands.
 {{end}}
 {{else if eq .OS "debian"}}   preseed.cfg (matching Debian amd64 netinst or DVD-1, not Live ISO).
    The installer requires access to the selected Debian suite's package mirror,
