@@ -35,7 +35,7 @@ class Lifecycle(unittest.TestCase):
         os.utime(self.iv/'iso/test.iso', ns=(1700000000123456700, 1700000000123456700))
         self.cfg=self.root/'config.json'
         self.cfg.write_text(json.dumps(dict(iventoy_root=str(self.iv),data_dir=str(self.data),admin_token_file=str(self.root/'admin'),software_dir=str(self.root/'tools'))))
-        self.entry=dict(id='entry',iso='test.iso',profile='ubuntu-22.04',preparation=dict(root=str(self.iv),script_path='user/scripts/menu/user-data',files={'user-data':release.digest(self.script)}))
+        self.entry=dict(id='entry',iso='test.iso',profile='ubuntu-22.04',enabled=True,preparation=dict(root=str(self.iv),iso_path='iso/test.iso',script_path='user/scripts/menu/user-data',files={'user-data':release.digest(self.script)}))
         self.entry['preparation'].update(source_size=8, source_modified='2023-11-14T22:13:20.1234567Z')
         release.save(self.data/'state.json',dict(jobs=[],pxe_entries=[self.entry]))
         self.r=release.Release(SimpleNamespace(config=str(self.cfg),binary=str(self.binary),releases=str(self.base),name='alpha49',apply=True))
@@ -59,7 +59,7 @@ class Lifecycle(unittest.TestCase):
         self.audit=mock.patch.object(self.r,'audit_published');self.audit.start();self.addCleanup(self.audit.stop)
         self.network=mock.patch.object(self.r,'network_snapshot',return_value={'status':'running','start':{'ip':'192.168.1.2'}});self.network.start();self.addCleanup(self.network.stop)
         self.restore_net=mock.patch.object(self.r,'restore_network');self.restore_net.start();self.addCleanup(self.restore_net.stop)
-        self.native_view=mock.patch.object(self.r,'native_view',return_value={'config':{'dhcp_mode':4,'sb_level':0},'images':{'test.iso':{'auto_scripts':['old script']}}});self.native_view.start();self.addCleanup(self.native_view.stop)
+        self.native_view=mock.patch.object(self.r,'native_view',return_value={'config':{'dhcp_mode':4,'sb_level':0},'images':{'test.iso':{'auto_scripts':[str(self.script)]}}});self.native_view.start();self.addCleanup(self.native_view.stop)
 
     def test_expired_ready_jobs_do_not_block_idle_tools(self):
         for state, expires, active in [
@@ -336,7 +336,10 @@ class Lifecycle(unittest.TestCase):
 
         # Ambiguity or a private key must fail before switching services or modifying history.
         self.calls.clear()
-        for entry in (dict(first, iso='changed.iso'), dict(first, token='fixture-private-field')):
+        for entry in (dict(first, iso='changed.iso'), dict(first, token='fixture-private-field'),
+                      dict(second, enabled=True), dict(second, retired_at='0001-01-01T00:00:00Z'),
+                      dict(second, preparation=dict(prep, source_size='8')),
+                      dict(second, preparation=dict(prep, files={'user-data': 23}))):
             with self.assertRaisesRegex(ValueError, 'retired PXE archive'):
                 self.r.prepare_rollback_state({'retired_pxe_entries': [entry]}, '0.3.0-alpha.72', apply=True)
         with self.assertRaisesRegex(ValueError, 'Conflicting'):
@@ -381,6 +384,83 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'bindings changed'):self.r.activate()
         self.assertEqual(release.read(self.r.dir/'transaction.json')['state'],'rolled-back')
         self.assertEqual(self.binary.read_bytes(),b'old binary')
+
+    def test_existing_native_drift_blocks_stage_preflight_and_activation_before_stop(self):
+        native = self.r.native_view.return_value['images']['test.iso']
+        native['auto_scripts'] = [str(self.iv/'user/scripts/another-entry/user-data')]
+        with mock.patch.object(self.r, 'native', return_value={'status': 'running'}):
+            with self.assertRaisesRegex(RuntimeError, 'auto-install script'):
+                self.r.stage()
+            for apply in (False, True):
+                self.r.args.apply = apply
+                with self.assertRaisesRegex(RuntimeError, 'auto-install script'):
+                    self.r.activate()
+        self.assertFalse(any(c[:2] == ['systemctl', 'stop'] for c in self.calls))
+        self.assertFalse((self.r.dir/'transaction.json').exists())
+        self.assertEqual(self.binary.read_bytes(), b'old binary')
+
+    def test_running_native_bindings_match_full_paths_and_allow_other_manual_scripts(self):
+        iso = 'linux/edition/media.iso'
+        folder = Path('user/scripts/ventoy-center/pxe-menu/fixture')
+        for name, archive in [('user-data', 'ubuntu-iventoy.tar.gz'), ('preseed.cfg', 'debian-iventoy.tar.gz'),
+                              ('kickstart.cfg', 'rocky-iventoy.tar.gz'), ('preseed.cfg', None)]:
+            with self.subTest(script=name, injection=archive):
+                files = {name: 'fixture'}
+                if archive:
+                    files[archive] = 'fixture'
+                prep = dict(iso_path='iso/'+iso, script_path=(folder/name).as_posix(), files=files)
+                entry = dict(self.entry, iso=iso, preparation=prep)
+                disabled = dict(id='draft', enabled=False)
+                manual = str(self.iv/'user/scripts/operator/answer')
+                expected = str(self.iv/folder/name)
+                image = dict(auto_scripts=[manual, expected], injection=str(self.iv/folder/archive) if archive else manual)
+                view = dict(images={iso: image, 'other/media.iso': dict(image)})
+                self.assertEqual(self.r.native_bindings([entry, disabled], 'running', view),
+                                 dict(status='verified', enabled=1, checked=1))
+                if archive:
+                    for wrong in (None, archive, str(folder/archive), str(self.iv/'user/scripts/other-entry'/archive)):
+                        image['injection'] = wrong
+                        with self.assertRaisesRegex(RuntimeError, 'Prepared injection'):
+                            self.r.native_bindings([entry], 'running', view)
+                    image['injection'] = str(self.iv/folder/archive)
+                for wrong in ([manual], expected, [name], [str(folder/name)]):
+                    image['auto_scripts'] = wrong
+                    with self.assertRaisesRegex(RuntimeError, 'auto-install script'):
+                        self.r.native_bindings([entry], 'running', view)
+                del view['images'][iso]
+                with self.assertRaisesRegex(RuntimeError, 'Native image missing'):
+                    self.r.native_bindings([entry], 'running', view)
+
+    def test_ready_publication_records_deferred_without_querying_image_bindings(self):
+        self.r.network_snapshot.return_value = {'status': 'ready'}
+        def config_only(include_images):
+            self.assertFalse(include_images)
+            return {'config': {'dhcp_mode': 4}}
+        self.r.native_view.side_effect = config_only
+        self.r.activate()
+        public = self.r.public_status()['native_bindings']
+        self.assertEqual((public['status'], public['enabled'], public['checked']), ('deferred', 1, 0))
+        self.assertEqual(release.read(self.r.dir/'backup/native.json')['bindings'], public)
+        self.r.rollback()
+        self.assertEqual(self.r.native_view.call_count, 3)
+
+    def test_uncertain_native_evidence_cannot_pass_a_running_release(self):
+        entries = [self.entry]
+        with mock.patch.object(self.r, 'native', side_effect=OSError('offline fixture')):
+            self.assertEqual(self.r.native_bindings(entries, staging=True)['status'], 'deferred')
+            with self.assertRaisesRegex(RuntimeError, 'Cannot read iVentoy status'):
+                self.r.native_bindings(entries)
+        with self.assertRaisesRegex(RuntimeError, 'did not provide'):
+            self.r.native_bindings(entries, 'running', {'config': {}})
+        self.entry['preparation']['files'].update({'a.tar.gz': 'a', 'b.tar.gz': 'b'})
+        with self.assertRaisesRegex(ValueError, 'Ambiguous prepared injection'):
+            self.r.native_bindings(entries, 'running', self.r.native_view.return_value)
+
+    def test_changed_prepared_binding_since_stage_requires_restage(self):
+        self.entry['preparation']['script_path'] = 'user/scripts/other-menu/user-data'
+        release.save(self.r.state, dict(jobs=[], pxe_entries=[self.entry]))
+        with self.assertRaisesRegex(ValueError, 'binding paths changed since staging'):
+            self.r.verify()
 
     def test_tampered_native_backup_blocks_rollback_before_stop(self):
         self.r.activate();self.calls.clear()
@@ -523,6 +603,7 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(r.data, self.data)
         self.assertEqual(r.root, self.iv)
         with mock.patch.object(release, 'require_resources'), mock.patch.object(r, 'api', return_value=b'{"version":"old"}'), \
+             mock.patch.object(r, 'native', return_value={'status': 'ready'}), \
              mock.patch.object(release.subprocess, 'Popen', side_effect=RuntimeError('fixture startup boundary')):
             with self.assertRaisesRegex(RuntimeError, 'fixture startup boundary'):
                 r.stage()
@@ -684,6 +765,24 @@ class IPv6Health(unittest.TestCase):
             self.r.verify_ipv6_health({'healthy_ipv6': []}, 'alpha.73')
             https.assert_not_called()
             http.assert_not_called()
+
+    def test_alpha72_cache_without_health_route_is_identified_without_fetching_an_object(self):
+        missing = mock.Mock(status=404)
+        missing.read.return_value = b'404 page not found\n'
+        for version, route_status, allow, expected in [
+            ('0.3.0-alpha.72', 405, 'GET, HEAD', True), ('0.3.0-alpha.72', 404, '', False),
+            ('0.3.0-alpha.72', 405, 'GET, POST', False), ('0.3.0-alpha.73', 405, 'GET, HEAD', False),
+        ]:
+            with self.subTest(version=version, allow=allow), mock.patch.object(release.http.client, 'HTTPConnection') as http:
+                route = mock.MagicMock()
+                route.__enter__.return_value.status = route_status
+                route.__enter__.return_value.getheader.return_value = allow
+                http.return_value.getresponse.side_effect = [missing, route]
+                self.assertEqual(self.r.ipv6_healthy('installer-cache', version), expected)
+                calls = [mock.call('GET', '/healthz')]
+                if version.endswith('.72'):
+                    calls.append(mock.call('OPTIONS', '/installer-cache/debian/dists/stable/Release'))
+                self.assertEqual(http.return_value.request.call_args_list, calls)
 
     def test_persistent_loss_fails_and_temporary_loss_retries(self):
         network = {'healthy_ipv6': ['controller', 'installer-cache']}

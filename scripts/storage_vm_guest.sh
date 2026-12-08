@@ -133,9 +133,10 @@ partx -d --nr 1 /dev/vdb
 udevadm settle
 [ ! -b /dev/vdb1 ]
 check inactive-md-missing deny single 'RAID array has a missing member'
-partx -a --nr 1 /dev/vdb
-udevadm settle
-mdadm --zero-superblock /dev/vda1 /dev/vdb1
+# Keep the missing partition offline for the rest of this disposable guest.
+# Re-adding it can let udev assemble the old array before fixture cleanup.
+# Later MD fixtures use vdc1, and Btrfs uses the independent vdb2 partition.
+mdadm --zero-superblock /dev/vda1
 mdadm --create /dev/md0 --run --level=1 --raid-devices=2 --assume-clean /dev/vda1 /dev/vdc1
 udevadm settle
 check md-third deny raid 'Existing storage spans an unselected disk'

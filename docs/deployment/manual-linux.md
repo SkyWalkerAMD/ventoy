@@ -9,7 +9,7 @@ sudo /root/ventoy-linux-setup.run --restore-user-login --login-user alice
 sudo /root/ventoy-linux-setup.run --check-login
 ```
 
-默认选择 `user`，提示隐藏输入该用户的当前密码，实际验证 SSH 登录及 sudo 后，才关闭 root SSH 直登并锁定 root 控制台密码登录。普通用户密码不变，登录后使用 `sudo -i` 提权；原有会话保留。缺少可用普通账户或验证不通过时停止；切换过程中失败会回退并报告结果。备份位于 `/var/lib/ventoy-center/manual-init/login-backup.*`，不保存明文密码。
+默认选择 `user`。输入该账户的当前密码后，setup 会建立新的本机 SSH 会话，验证它可通过 `sudo -i` 读取仅 root 可读的随机校验值，然后关闭 root SSH 直登并锁定 root 控制台密码登录。有按来源限制的 SSH 配置时，从实际管理客户端的 SSH 会话运行此命令，setup 会核对该客户端地址、服务器地址及端口下生效的认证规则。预检查失败会保留原有登录方式。切换过程中验证失败会回退并报告结果。普通用户密码和已有会话均保留。备份位于 `/var/lib/ventoy-center/manual-init/login-backup.*`，明文密码仅在本次验证期间使用。
 
 这是手动选择的恢复功能，**新装系统默认允许 root 直登的行为不变**。恢复后，完整 setup、升级和开机恢复均保留普通用户模式，不再弹出 root 改密提示。`--check-login` 只检查当前配置及账户状态，不宣称重新验证了密码登录。此选项不改变软件、网络、内核锁定、自动更新策略或带外网页账户。
 

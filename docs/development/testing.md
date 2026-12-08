@@ -39,9 +39,9 @@ alpha.33 增加 `TestCapacityTierLayout` 和 `scripts/validate_storage_layouts.p
 
 ### 云端旧存储重装检查
 
-`scripts/validate_raid_guard.py` 对单盘重建和双盘 RAID1 各执行 39 个隔离场景，覆盖同名但 UUID 不同的独立卷组、相同 UUID 的克隆卷组、目标卷组名称冲突、缺失身份/成员、LVM/MD 工具失败、活动 holder、挂载和 swap。卷组范围按 UUID 判断；单纯同名不扩大清盘范围，真正跨盘的成员仍必须全部选中。实际渲染的领取授权及后续准备步骤另检查授权失败不写、授权成功才按 UUID 改名、存储变化中止、临时名称冲突和改名失败。swap 预检不改变启用状态；只有成功领取才关闭所选块设备上的 swap。用例覆盖关闭失败、关闭命令返回成功但 swap 仍启用、领取期间出现新挂载/成员/设备身份变化，以及同时需要关闭 swap 和改名时的执行顺序。Python 和原生 Debian 客户端另验证 swap 进入确认选盘、取消不下发任务，挂载/只读状态不会被 swap 状态覆盖。
+`scripts/validate_raid_guard.py` 对单盘重建和双盘 RAID1 各执行 67 个隔离场景，覆盖同名但 UUID 不同的独立卷组、相同 UUID 的克隆卷组、目标卷组名称冲突、缺失身份/成员、LVM/MD 工具失败、活动 holder、挂载和 swap。卷组范围按 UUID 判断；单纯同名不扩大清盘范围，真正跨盘的成员仍必须全部选中。实际渲染的领取授权及后续准备步骤另检查授权失败不写、授权成功才按 UUID 改名、存储变化中止、临时名称冲突和改名失败。swap 预检不改变启用状态；只有成功领取才关闭所选块设备上的 swap。用例覆盖关闭失败、关闭命令返回成功但 swap 仍启用、领取期间出现新挂载/成员/设备身份变化，以及同时需要关闭 swap 和改名时的执行顺序。Python 和原生 Debian 客户端另验证 swap 进入确认选盘、取消不下发任务，挂载/只读状态不会被 swap 状态覆盖。
 
-`scripts/validate_storage_vm.py` 在 QEMU TCG 中运行实际生成的存储预检脚本，创建临时虚拟磁盘和真实 LVM/MD 元数据。需要 Debian/Ubuntu 的 `qemu-system-x86`、`linux-image-amd64`（或对应 Ubuntu 内核及模块）、`initramfs-tools`、`busybox-static`、`lvm2`、`mdadm`、`udev`、`fdisk`、`e2fsprogs`。在安装了这些依赖的隔离环境中运行：
+`scripts/validate_storage_vm.py` 在 QEMU TCG 中运行实际生成的存储预检脚本，在临时虚拟盘上验证空盘、LVM、MD 及 Btrfs 元数据。GitHub Actions 的 storage-vm 作业运行同一验证器。需要 Debian/Ubuntu 的 `qemu-system-x86`、`linux-image-amd64`（或对应 Ubuntu 内核及模块）、`initramfs-tools`、`busybox-static`、`lvm2`、`mdadm`、`btrfs-progs`、`util-linux`、`udev`、`fdisk` 和 `e2fsprogs`。可在具备这些依赖的隔离环境中运行下列命令。
 
 ```sh
 VENTOY_TEST_OUTPUT=/tmp/ventoy-fixtures go test ./internal/center -run 'Test(SingleRebuildInstallerFiles|RAID)'
@@ -49,7 +49,7 @@ python3 scripts/validate_storage_vm.py /tmp/ventoy-fixtures \
   --kernel /boot/vmlinuz-实际版本 --log /tmp/ventoy-storage-vm.log
 ```
 
-默认执行 27 项真实块设备检查，含所选旧卷组改名及重复准备、分区/LVM/MD 上的 swap 释放，以及未选 swap 与同名 swap 文件保持启用；可用 `--baseline 旧版导出目录` 增加一项旧版同名卷组误拦截的对照。每项检查均校验未选虚拟磁盘的完整 SHA-256。宿主只创建临时稀疏文件，无需 KVM，不映射宿主块设备，不给虚拟机配置网络。不要直接运行 `storage_vm_guest.sh`，它是测试 initramfs 的入口。检查通过只能证明存储预检与准备行为；原生安装器完整安装、硬盘重启、物理硬件和 iVentoy 网启应分别记录。
+默认执行 36 项虚拟块设备检查，覆盖旧卷组改名、重复准备、所选 swap 释放、未选 swap 保留、缺席或降级的 MD 成员，以及挂载、跨盘与缺席成员的 Btrfs。可用 `--baseline 旧版导出目录` 增加一项旧版同名卷组误拦截的对照。每项检查均校验未选虚拟磁盘的完整 SHA-256。宿主只创建临时稀疏文件，无需 KVM，不映射宿主块设备，不给虚拟机配置网络。不要直接运行 `storage_vm_guest.sh`，它是测试 initramfs 的入口。检查通过只能证明存储预检与准备行为；原生安装器完整安装、硬盘重启、物理硬件和 iVentoy 网启应分别记录。
 
 Ubuntu 重启收尾由 `scripts/validate_ubuntu_reboot.py` 检查：只有 Ubuntu Casper、overlay 根文件系统、精确挂载于 `/cdrom` 的只读 ISO 才写入运行时卸载配置；已安装系统、其他安装器、缺失挂载和可写介质均不修改。另检查重复执行、daemon-reload 失败、配置回读失败和符号链接保护。模板验证保证该步骤位于目标系统配置成功之后，仍使用安装器正常 `shutdown: reboot`，首次硬盘启动验证前不报告 installed。
 

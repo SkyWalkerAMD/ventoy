@@ -414,6 +414,24 @@ esac
                 self.assertEqual(path.is_symlink(), kind == 'link')
                 path.unlink()
 
+    def test_operator_replacement_or_mode_change_releases_ownership(self):
+        path = self.root / 'sbin/safe-server-init'
+        for change in ('identical replacement', 'new permissions'):
+            with self.subTest(change=change):
+                self.assertEqual(self.resume().returncode, 0)
+                if change == 'identical replacement':
+                    replacement = path.with_name('operator-command')
+                    replacement.write_bytes(path.read_bytes())
+                    replacement.chmod(0o755)
+                    replacement.replace(path)
+                else:
+                    path.chmod(0o700)
+                before = path.stat()
+                self.remove_helper()
+                after = path.stat()
+                self.assertEqual((after.st_ino, after.st_mode), (before.st_ino, before.st_mode))
+                path.unlink()
+
     def test_managed_command_upgrade_removal_and_same_version_reinstall(self):
         path = self.root / 'sbin/safe-server-init'
         source = self.here / 'safe-server-init.sh'

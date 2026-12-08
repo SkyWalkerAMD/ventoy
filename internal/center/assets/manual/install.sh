@@ -262,6 +262,7 @@ if [[ $mode == --apply ]]; then
             (cd "$tmp" && sha256sum --status -c SHA256SUMS) || die 'Installed package copy failed validation.'
             mv -T "$tmp" "$dest"
         fi
+        cmp -s -- "$here/SHA256SUMS" "$dest/SHA256SUMS" || die 'Stored package manifest does not match the requested release.'
         (cd "$dest" && sha256sum --status -c SHA256SUMS) || die 'Stored package was modified.'
     fi
     # A boot retry may finish later. Only reuse this identity for the exact

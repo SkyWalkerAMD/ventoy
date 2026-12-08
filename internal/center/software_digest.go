@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"time"
 )
 
 type softwareRevision struct {
@@ -33,53 +34,79 @@ func (a softwareRevision) matches(b softwareRevision) bool {
 type softwareDigestEntry struct {
 	revision softwareRevision
 	ready    chan struct{}
-	digest   string
+	digest   softwareDigest
 	err      error
 }
 
 type softwareDigestCache struct {
 	mu      sync.Mutex
 	entries map[string]*softwareDigestEntry
+	blocks  int64
 }
 
-type softwareHashReader struct {
-	ctx context.Context
-	src io.Reader
+const softwareBlockSize = 1 << 20
+
+func softwareBlockCount(size int64) int64 { return (size + softwareBlockSize - 1) / softwareBlockSize }
+
+type softwareDigest struct {
+	sum    string
+	blocks [][sha256.Size]byte
 }
 
-func (r softwareHashReader) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
+func readSoftwareBlock(ctx context.Context, f io.ReaderAt, p []byte, offset int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return r.src.Read(p)
+	n, err := f.ReadAt(p, offset)
+	if n != len(p) {
+		if err != nil {
+			return err
+		}
+		return io.ErrUnexpectedEOF
+	}
+	return nil
 }
 
-func hashSoftwareFile(ctx context.Context, f *os.File, revision softwareRevision) (string, error) {
+func hashSoftwareFile(ctx context.Context, f *os.File, revision softwareRevision) (softwareDigest, error) {
+	var digest softwareDigest
 	hash := sha256.New()
-	reader := io.NewSectionReader(f, 0, revision.info.Size()+1)
-	n, err := io.Copy(hash, softwareHashReader{ctx, reader})
-	if err != nil {
-		return "", err
+	size := revision.info.Size()
+	digest.blocks = make([][sha256.Size]byte, 0, softwareBlockCount(size))
+	buffer := make([]byte, min(size, softwareBlockSize))
+	for offset := int64(0); offset < size; offset += softwareBlockSize {
+		block := buffer[:min(size-offset, softwareBlockSize)]
+		if err := readSoftwareBlock(ctx, f, block, offset); err != nil {
+			return softwareDigest{}, err
+		}
+		hash.Write(block)
+		digest.blocks = append(digest.blocks, sha256.Sum256(block))
 	}
 	after, err := softwareFileRevision(f)
-	if err != nil || n != revision.info.Size() || !revision.matches(after) {
-		return "", errors.New("software changed while hashing")
+	if err != nil || !revision.matches(after) {
+		return softwareDigest{}, errors.New("software changed while hashing")
 	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
+	digest.sum = hex.EncodeToString(hash.Sum(nil))
+	return digest, nil
 }
 
 // A manifest and all downloads share the digest of the same open-file revision.
-// Filesystems without a change timestamp use the fully verified cold path.
-func (c *softwareDigestCache) sum(ctx context.Context, name string, f *os.File, size int64) (string, error) {
+// Platforms without a reliable revision rehash the open file for each request.
+func (c *softwareDigestCache) sum(ctx context.Context, name string, f *os.File, size int64) (softwareDigest, error) {
+	return c.sumAt(ctx, name, f, size, time.Now())
+}
+
+func (c *softwareDigestCache) sumAt(ctx context.Context, name string, f *os.File, size int64, now time.Time) (softwareDigest, error) {
 	for {
 		if err := ctx.Err(); err != nil {
-			return "", err
+			return softwareDigest{}, err
 		}
 		r, err := softwareFileRevision(f)
 		if err != nil || r.info.Size() != size || size <= 0 || size > softwareMaxFile {
-			return "", errors.New("invalid software size or file revision")
+			return softwareDigest{}, errors.New("invalid software size or file revision")
 		}
-		if !r.cacheOK {
+		// Even local Linux filesystems can record rapid writes in the same
+		// timestamp tick. Only admit a digest first read after that tick.
+		if !r.cacheOK || now.Sub(time.Unix(0, r.change)) < 2*time.Second {
 			return hashSoftwareFile(ctx, f, r)
 		}
 		c.mu.Lock()
@@ -91,12 +118,12 @@ func (c *softwareDigestCache) sum(ctx context.Context, name string, f *os.File, 
 			default:
 				select {
 				case <-ctx.Done():
-					return "", ctx.Err()
+					return softwareDigest{}, ctx.Err()
 				case <-entry.ready:
 				}
 				current, err := softwareFileRevision(f)
 				if err != nil || !r.matches(current) {
-					return "", errors.New("software changed while waiting for digest")
+					return softwareDigest{}, errors.New("software changed while waiting for digest")
 				}
 			}
 			// The request that won the hash may have disconnected independently.
@@ -105,17 +132,24 @@ func (c *softwareDigestCache) sum(ctx context.Context, name string, f *os.File, 
 			}
 			return entry.digest, entry.err
 		}
-		if c.entries == nil || len(c.entries) >= 20000 {
+		blocks := softwareBlockCount(size)
+		// Bound the block digests of completed and in-progress cache entries to 32 MiB.
+		if c.entries == nil || len(c.entries) >= 20000 || c.blocks+blocks > (32<<20)/sha256.Size {
 			c.entries = make(map[string]*softwareDigestEntry)
+			c.blocks = 0
+		} else if entry != nil {
+			c.blocks -= softwareBlockCount(entry.revision.info.Size())
 		}
 		entry = &softwareDigestEntry{revision: r, ready: make(chan struct{})}
 		c.entries[name] = entry
+		c.blocks += blocks
 		c.mu.Unlock()
 
 		entry.digest, entry.err = hashSoftwareFile(ctx, f, r)
 		c.mu.Lock()
 		if entry.err != nil && c.entries[name] == entry {
 			delete(c.entries, name)
+			c.blocks -= blocks
 		}
 		close(entry.ready)
 		c.mu.Unlock()

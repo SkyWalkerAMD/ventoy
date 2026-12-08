@@ -14,9 +14,9 @@ def check_raid_guard(source, single=False):
     cases = ('blank','single-pv','unrelated-vg','both-pvs','third-pv','missing-pv','hidden-pv','vg-collision',
              'same-name-vgs','same-name-destination','cloned-vg','missing-vg-uuid','orphan-pv','pvs-failed',
              'mounted','swap','mounted-lv','swap-lv','holder-third','readonly','external','duplicate',
-             'fc-path','fc-host','fc-udev','multipath','btrfs-single','btrfs-multi','btrfs-missing','btrfs-mounted','btrfs-corrupt',
+             'fc-path','fc-host','fc-udev','multipath','btrfs-single','btrfs-multi','btrfs-missing','btrfs-mounted','btrfs-corrupt','btrfs-wrong-member',
              'blank-probe','busybox-blkid','busybox-fallback','probe-empty-zero','probe-error','probe-ambiguous','probe-unreadable','probe-silent-error',
-             'md-third','md-both','md-no-uuid','md-scan-failed','md-missing','md-duplicate-slot','md-state','md-count','md-stale','md-spare','md-active-degraded','md-legacy',
+             'md-third','md-both','md-no-uuid','md-scan-failed','md-missing','md-duplicate-slot','md-state','md-count','md-stale','md-multipath','md-spare','md-active-degraded','md-legacy','md-after-claim',
              'prepare-allowed','claim-denied','storage-changed','rename-failed','rename-collision',
              'swap-prepare','swap-and-rename','swap-claim-denied','swap-failed','swap-still-active','swap-new-mount','swap-new-member','swap-device-changed')
     for case in cases:
@@ -131,7 +131,11 @@ btrfs-*:*/sda1) echo btrfs;;
 hidden-pv:*/sda1|single-pv:*/sda1|unrelated-vg:*/sda1|both-pvs:*/sda1|third-pv:*/sda1|missing-pv:*/sda1|same-name-*:*/sda1|cloned-vg:*/sda1|missing-vg-uuid:*/sda1|orphan-pv:*/sda1) echo LVM2_member;;
 md-missing:*/sdb1) :;; md-*:*/sda1|md-*:*/sdb1|md-third:*/sdc1|md-spare:*/sda2) echo linux_raid_member;;
 esac''',
-                'btrfs':'''if [ "$1" = filesystem ]; then printf 'Total devices 1 FS bytes used 0\\n  devid 1 size 512 used 0 path %s\\n' "$4"; exit 0; fi
+                'btrfs':'''if [ "$1" = filesystem ]; then
+    member=$4
+    test "$CASE" != btrfs-wrong-member || member=$ROOT/dev/sdc1
+    printf 'Total devices 1 FS bytes used 0\\n  devid 1 size 512 used 0 path %s\\n' "$member"; exit 0
+fi
 case "$CASE" in btrfs-missing) exit 1;; btrfs-multi) count=2;; *) count=1;; esac
 echo "num_devices $count"; echo 'flags 0x1'
 if [ "$CASE" = btrfs-corrupt ]; then echo "csum 0x123 [BAD]"; else echo "csum 0x123 [match]"; fi''',
@@ -146,8 +150,11 @@ md-count) if [ "$slot" = 1 ]; then n=3; state=AAA; fi;;
 md-stale) if [ "$slot" = 1 ]; then events=3; fi;;
 esac
 if [ "$2" = --export ]; then
-    test "$CASE" = md-no-uuid || echo MD_UUID=fixture-array
-    echo MD_DEVICES=$n; echo MD_LEVEL=raid1; echo MD_EVENTS=$events
+    uuid=fixture-array
+    if [ "$CASE" = md-after-claim ] && [ -f "$ROOT/events" ]; then uuid=replaced-array; fi
+    test "$CASE" = md-no-uuid || echo MD_UUID=$uuid
+    echo MD_DEVICES=$n; echo MD_EVENTS=$events
+    if [ "$CASE" = md-multipath ]; then echo MD_LEVEL=multipath; else echo MD_LEVEL=raid1; fi
 else
     echo '       Checksum : abc - correct'
     if [ "$CASE" = md-legacy ]; then
@@ -186,7 +193,7 @@ printf 'rename\\n' >> "$ROOT/events"
             # Substitute regular fixture files for device predicates only in this
             # sandbox. No real block device, partitioner, mount or network is used.
             script=source
-            if case in prepare_cases+swap_prepare_cases:
+            if case in prepare_cases+swap_prepare_cases or case=='md-after-claim':
                 # Execute the actual rendered one-use claim and prepare order.
                 claim=full_source.index('# CentOS 7\'s installer omits base64')
                 end=full_source.index('\nvc_storage_prepare\n',claim)+len('\nvc_storage_prepare\n')
@@ -214,6 +221,7 @@ printf 'rename\\n' >> "$ROOT/events"
                 'md-duplicate-slot': 'Duplicate RAID member slot',
                 'md-count': 'RAID member geometry disagrees',
                 'md-stale': 'RAID member generations disagree',
+                'md-multipath': 'Cannot verify RAID level',
                 'md-state': 'RAID array is degraded or changing',
                 'md-active-degraded': 'Active RAID array is degraded',
                 'probe-error': 'Cannot verify storage signatures',
@@ -233,6 +241,8 @@ printf 'rename\\n' >> "$ROOT/events"
             }
             if case in reasons:
                 assert reasons[case] in result.stderr, (case,result.stderr)
+            if case=='md-after-claim' and not single:
+                assert 'Storage changed after verification' in result.stderr and (root/'events').read_text()=='claim\n'
             if case=='same-name-destination' and not single:
                 assert 'destination volume group name belongs to unselected storage' in result.stderr
             if case in ('prepare-allowed','rename-failed','swap-and-rename'):

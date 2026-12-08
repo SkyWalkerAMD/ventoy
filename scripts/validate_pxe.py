@@ -148,8 +148,8 @@ assert c.read(str(work/'selected.cfg'))==content.strip()
 # default mirror, LVM layout and kernel instead of the confirmed job settings.
 selected_source = (root / "ubuntu-22.04" / "selected.cfg").read_text(encoding="utf-8")
 direct = yaml.safe_load(client.selected_config("autoinstall", selected_source))
-expected = yaml.safe_load(selected_source)["autoinstall"]
-assert direct == expected and direct["version"] == 1 and "autoinstall" not in direct
+expected_autoinstall = yaml.safe_load(selected_source)["autoinstall"]
+assert direct == expected_autoinstall and direct["version"] == 1 and "autoinstall" not in direct
 assert direct["storage"]["layout"]["match"]["path"] == "/dev/ventoy-center-unverified"
 assert direct["apt"]["primary"][0]["uri"] == "https://archive.ubuntu.com/ubuntu"
 assert direct["identity"]["username"] == "deployadmin" and direct["late-commands"]
@@ -202,7 +202,7 @@ with patch.object(client, "output", side_effect=fake_output), patch.object(clien
     for signature in ('isw_raid_member', 'ddf_raid_member', 'zfs_member', 'bcache', 'btrfs', 'mpath_member'):
         with patch.object(client, 'output', side_effect=lambda args: signature if 'storage-probe' in args else fake_output(args)):
             assert client.inventory(mac)['disks'][0]['blocked'] == 'Unsupported storage metadata: ' + signature
-    for probe, expected in [('btrfs_single', ''), (None, 'Cannot verify storage signatures')]:
+    for probe, expected_block_reason in [('btrfs_single', ''), (None, 'Cannot verify storage signatures')]:
         def probe_output(args):
             if 'storage-probe' in args:
                 if probe is None:
@@ -210,7 +210,7 @@ with patch.object(client, "output", side_effect=fake_output), patch.object(clien
                 return probe
             return fake_output(args)
         with patch.object(client, 'output', side_effect=probe_output):
-            assert client.inventory(mac)['disks'][0]['blocked'] == expected
+            assert client.inventory(mac)['disks'][0]['blocked'] == expected_block_reason
     for properties in ('ID_BUS=scsi\nID_PATH=pci-0000:01:00.0-fc-0x123-lun-0', 'DM_MULTIPATH_DEVICE_PATH=1'):
         with patch.object(client, 'output', side_effect=lambda args: properties if args[0] == 'udevadm' else fake_output(args)):
             assert client.inventory(mac)['disks'][0]['location'] == 'unknown'
@@ -447,7 +447,7 @@ for scenario in ("automatic", "xfs", "preset", "changed-before-issue", "changed-
             client.main()
             assert calls == ["discover", "install"]
             assert execute.call_args_list[-1].args[0] == ["/bin/bash", "/mock/preinstall.sh"]
-            assert yaml.safe_load(writes["/autoinstall.yaml"]) == expected
+            assert yaml.safe_load(writes["/autoinstall.yaml"]) == expected_autoinstall
             assert writes["/run/ventoy-center-install-failed.py"] == "pass\n"
         if scenario in ('preset','policy-mismatch','target-mismatch','multi-disk'):
             console.assert_not_called(); prompt.assert_not_called(); reserve.assert_not_called()

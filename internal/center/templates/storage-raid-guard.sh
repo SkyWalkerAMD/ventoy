@@ -142,7 +142,7 @@ if [ -s "$vc_scope/md-uuids" ]; then
         vc_events=$(sed -n 's/^MD_EVENTS=//p' "$vc_scope/md-info")
         case "$vc_count" in ''|0*|*[!0-9]*) vc_storage_fail 'Invalid expected RAID member count';; esac
         case "$vc_events" in ''|*[!0-9]*) vc_storage_fail 'Missing RAID member generation';; esac
-        case "$vc_level" in raid0|raid1|raid4|raid5|raid6|raid10|linear|multipath) ;; *) vc_storage_fail 'Cannot verify RAID level';; esac
+        case "$vc_level" in raid0|raid1|raid4|raid5|raid6|raid10|linear) ;; *) vc_storage_fail 'Cannot verify RAID level';; esac
         LC_ALL=C mdadm --examine "$vc_dev" > "$vc_scope/md-detail" || vc_storage_fail 'Cannot inspect RAID member role'
         grep -Eq '^[[:space:]]*Checksum : [[:xdigit:]]+ - correct$' "$vc_scope/md-detail" || vc_storage_fail 'Invalid RAID member checksum'
         vc_role=$(sed -n 's/^[[:space:]]*Device Role : //p' "$vc_scope/md-detail")

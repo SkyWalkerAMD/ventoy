@@ -15,7 +15,7 @@ import (
 
 func reportMetadata(text string) map[string]string {
 	allowed := map[string]bool{}
-	for _, k := range strings.Fields("node_id attempt_id boot_id hostname system mode release cpu_vendor rootfs raid setup_sha256 setup_applied_sha256 setup_applied_payload_sha256 setup_status update_policy failure_stage exit_status") {
+	for _, k := range strings.Fields("node_id attempt_id boot_id hostname system mode release cpu_vendor rootfs raid setup_sha256 setup_expected_sha256 setup_applied_sha256 setup_applied_payload_sha256 setup_status update_policy failure_stage exit_status") {
 		allowed[k] = true
 	}
 	out := map[string]string{}

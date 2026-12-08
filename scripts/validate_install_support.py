@@ -289,6 +289,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert downloaded['setup_applied_sha256'] == checksum and downloaded['setup'] != 'verified'
     fields = run(metadata, env=env).stdout.splitlines()
     assert 'VC_META setup_sha256='+changed in fields and 'VC_META setup_applied_sha256='+checksum in fields
+    assert 'VC_META setup_expected_sha256='+changed in fields
     assert 'VC_META setup_applied_payload_sha256='+payload in fields and 'VC_META setup_status=verified' not in fields
     run(script, env=env)
     report = (target/'run/ventoy-install-report.txt').read_text()

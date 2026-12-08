@@ -33,7 +33,7 @@ def digest(p):
 
 
 def read(p):
-    return json.loads(Path(p).read_text())
+    return json.loads(Path(p).read_text(encoding='utf-8'))
 
 
 def deadline_is_live(expires):
@@ -396,7 +396,8 @@ class Release:
     @staticmethod
     def prepared_bindings(entry):
         prep = entry.get('preparation') or {}
-        script = Path(prep.get('script_path') or '')
+        script_name = prep.get('script_path')
+        script = Path(script_name) if isinstance(script_name, str) else Path()
         files = prep.get('files')
         if (prep.get('iso_path') != 'iso/' + entry['iso'] or script.parts[:2] != ('user', 'scripts') or
                 '..' in script.parts or not isinstance(files, dict) or script.name not in files):
@@ -414,19 +415,20 @@ class Release:
             return result
         if status is None:
             try:
-                status = self.native('query_status')['status']
+                reply = self.native('query_status')
             except (OSError, subprocess.CalledProcessError):
                 if staging:
                     return dict(result, status='deferred', reason='iVentoy unavailable during staging')
                 raise RuntimeError('Cannot read iVentoy status to verify enabled PXE bindings')
+            status = reply.get('status') if isinstance(reply, dict) else None
         if status == 'ready':
             # get_img_info blocks while ready. Leave the operator's stopped PXE network alone.
             return dict(result, status='deferred', reason='iVentoy is ready; image bindings require running PXE')
         if status != 'running':
-            raise RuntimeError('Cannot verify enabled PXE bindings while iVentoy is transitioning')
+            raise RuntimeError('iVentoy must report running or ready to verify enabled PXE bindings')
         if view is None:
             view = self.native_view(True)
-        images = view.get('images')
+        images = view.get('images') if isinstance(view, dict) else None
         if not isinstance(images, dict):
             raise RuntimeError('Running iVentoy did not provide its native image bindings')
         for entry in enabled:
@@ -434,11 +436,12 @@ class Release:
             image = images.get(entry['iso'])
             if not isinstance(image, dict):
                 raise RuntimeError('Native image missing for enabled PXE entry ' + entry['id'])
-            # Match the complete managed path. A same-named file for another entry is distinct.
+            # The controller stores root-relative paths. Its binding screen and the native
+            # image API use full host paths for the selected script and injection.
             scripts = image.get('auto_scripts')
-            if not isinstance(scripts, list) or not any(p in scripts for p in (str(self.root/script), str(script))):
+            if not isinstance(scripts, list) or str(self.root/script) not in scripts:
                 raise RuntimeError('Prepared auto-install script is not bound to enabled PXE entry ' + entry['id'])
-            if injection and image.get('injection') not in (str(self.root/injection), str(injection)):
+            if injection and image.get('injection') != str(self.root/injection):
                 raise RuntimeError('Prepared injection is not bound to enabled PXE entry ' + entry['id'])
         return dict(result, status='verified', checked=len(enabled))
 
@@ -880,6 +883,8 @@ class Release:
             raise ValueError('Invalid retired PXE archive')
         if not history and not archive.exists():
             return
+        if archive.exists() and not archive.is_file():
+            raise ValueError('Retired PXE archive must be a regular file')
         saved = read(archive) if archive.exists() else {'schema': 1, 'entries': []}
         if (not isinstance(saved, dict) or set(saved) != {'schema', 'entries'} or
                 type(saved['schema']) is not int or saved['schema'] != 1 or
@@ -887,16 +892,8 @@ class Release:
             raise ValueError('Invalid retired PXE archive')
         active = {e['id'] for e in state.get('pxe_entries') or []}
         merged = {}
-        public_fields = {'id', 'label', 'profile', 'iso', 'disk_policy', 'enabled', 'created', 'preparation', 'retired_at'}
-        prep_fields = {'release', 'setup_sha256', 'prepared_at', 'root', 'iso_path', 'script_path',
-                       'source_size', 'source_modified', 'files'}
         for entry in saved['entries'] + history:
-            if (not isinstance(entry, dict) or set(entry) - public_fields or
-                    not re.fullmatch(r'[0-9a-f]{24}', entry.get('id', '')) or entry.get('enabled') or
-                    not entry.get('iso') or not entry.get('profile') or
-                    not isinstance(entry.get('preparation'), dict) or set(entry['preparation']) - prep_fields):
-                raise ValueError('Invalid retired PXE archive entry')
-            rfc3339_ns(entry.get('retired_at'))
+            self.check_retired_entry(entry)
             key = entry['id']
             if key in active or (key in merged and merged[key] != entry):
                 raise ValueError('Conflicting retired PXE archive entry: ' + key)
@@ -906,6 +903,32 @@ class Release:
             # publishing it. Either controller can restart after an interruption.
             save(archive, {'schema': 1, 'entries': list(merged.values())}, metadata=self.state.stat())
         state.pop('retired_pxe_entries', None)
+
+    @staticmethod
+    def check_retired_entry(entry):
+        # Keep this schema readable by Go's strict RetiredPXEEntry decoder.
+        strings = {'id', 'label', 'profile', 'iso', 'disk_policy'}
+        fields = strings | {'enabled', 'created', 'preparation', 'retired_at'}
+        if (not isinstance(entry, dict) or set(entry) - fields or
+                any(not isinstance(entry[k], str) for k in strings.intersection(entry)) or
+                not re.fullmatch(r'[0-9a-f]{24}', entry.get('id', '')) or
+                entry.get('enabled', False) is not False or not isinstance(entry.get('preparation'), dict)):
+            raise ValueError('Invalid retired PXE archive entry')
+        prep = entry['preparation']
+        strings = {'release', 'setup_sha256', 'root', 'iso_path', 'script_path'}
+        fields = strings | {'prepared_at', 'source_modified', 'source_size', 'files'}
+        size = prep.get('source_size', 0)
+        checksums = prep.get('files')
+        if (set(prep) - fields or any(not isinstance(prep[k], str) for k in strings.intersection(prep)) or
+                type(size) is not int or not -(2**63) <= size < 2**63 or
+                checksums is not None and (not isinstance(checksums, dict) or
+                                           any(not isinstance(v, str) for v in checksums.values()))):
+            raise ValueError('Invalid retired PXE archive preparation')
+        if rfc3339_ns(entry.get('retired_at')) == rfc3339_ns('0001-01-01T00:00:00Z'):
+            raise ValueError('Invalid retired PXE archive retirement time')
+        for value in (entry.get('created'), prep.get('prepared_at'), prep.get('source_modified')):
+            if value is not None:
+                rfc3339_ns(value)
 
     @staticmethod
     def check_restore_inventory(previous, state):

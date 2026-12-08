@@ -354,7 +354,7 @@ func (s *Server) sendSoftwareManifest(w http.ResponseWriter, ctx context.Context
 				fail(w, 409, "Software changed while reading manifest")
 				return
 			}
-			files[i].SHA256 = digest
+			files[i].SHA256 = digest.sum
 		}
 	}
 	// Additive field: older clients continue receiving an unchanged package group.
@@ -488,11 +488,21 @@ func (s *Server) softwarePackage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	digest, err := s.softwareHashes.sum(r.Context(), name, f, info.Size())
-	if err != nil || digest != expected {
+	if err != nil || digest.sum != expected {
+		fail(w, 409, "Software package changed; rerun setup to obtain a fresh manifest")
+		return
+	}
+	reader := verifiedSoftwareDownload(r.Context(), f, info.Size(), digest)
+	if err := reader.checkBlock(0); err != nil {
 		fail(w, 409, "Software package changed; rerun setup to obtain a fresh manifest")
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("X-Content-SHA256", expected)
-	http.ServeContent(w, r, filepath.Base(name), info.ModTime(), f)
+	http.ServeContent(w, r, filepath.Base(name), info.ModTime(), reader)
+	if reader.failed.Load() {
+		// ServeContent may already have written 200/206 headers. Abort the
+		// HTTP stream rather than letting a truncated response finish normally.
+		panic(http.ErrAbortHandler)
+	}
 }

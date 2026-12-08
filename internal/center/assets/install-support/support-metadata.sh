@@ -48,4 +48,5 @@ emit rootfs "$(findmnt -n -o FSTYPE / 2>/dev/null || true)"
 emit raid "$(if grep -q '^md' /proc/mdstat; then echo present; else echo absent; fi)"
 actual=$(sha256sum /root/ventoy-linux-setup.run 2>/dev/null | cut -d ' ' -f 1)
 emit setup_sha256 "$actual"
+emit setup_expected_sha256 "$(cut -d ' ' -f 1 /root/ventoy-linux-setup.run.sha256 2>/dev/null || true)"
 setup_fields "$state/manual-init" "$actual" | sed 's/^setup=/setup_status=/;s/^/VC_META /'
