@@ -1,6 +1,7 @@
 package center
 
 import (
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -67,7 +68,6 @@ func TestBootstrapRequiresHumanLogin(t *testing.T) {
 				"hostname":  "echo LAB-001",
 				"id":        "case \"$BOOT_TEST_MODE\" in system-uid) echo 11;; missing-user) exit 1;; *) echo 1000;; esac",
 				"getent":    "case \"$BOOT_TEST_MODE\" in nologin) echo 'deployadmin:x:1000:1000::/home/deployadmin:/sbin/nologin';; *) echo 'deployadmin:x:1000:1000::/home/deployadmin:/bin/bash';; esac",
-				"curl":      "printf '%s\\n' \"$@\" >> \"$BOOT_TEST_LOG\"",
 				"systemctl": "exit 0",
 			}
 			for name, body := range commands {
@@ -84,27 +84,35 @@ func TestBootstrapRequiresHumanLogin(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			d := renderData{Base: "https://controller.invalid/bootstrap/test", VersionCheck: ":", PrivateJob: PrivateJob{Job: Job{Machine: Machine{Name: "LAB-001"}}, Request: JobRequest{Username: "deployadmin"}, Token: "fixture-token"}}
+			s := fixture(t)
+			job := arm(t, s, createFixtureJob(t, s, "rocky", false))
+			base := "/bootstrap/" + job.ID
+			mustCode(t, request(s, "POST", base+"/event", job.Token, map[string]string{"state": "installing"}), 200)
+			controller := httptest.NewServer(s.Handler())
+			t.Cleanup(controller.Close)
+			d := renderData{Base: controller.URL + base, VersionCheck: ":", PrivateJob: job}
 			script, err := render("bootstrap.sh", d)
 			if err != nil {
 				t.Fatal(err)
 			}
 			// Redirect all writable script paths into the fixture directory.
 			script = strings.NewReplacer("/var/lib/", root+"/var/lib/", "/usr/local/", root+"/usr/local/").Replace(script)
-			logPath := filepath.Join(root, "events.log")
 			cmd := exec.Command("/bin/bash")
 			cmd.Stdin = strings.NewReader(script)
-			cmd.Env = append(os.Environ(), "PATH="+bin+":/usr/bin:/bin", "BOOT_TEST_MODE="+mode, "BOOT_TEST_LOG="+logPath)
+			cmd.Env = append(os.Environ(), "PATH="+bin+":/usr/bin:/bin", "BOOT_TEST_MODE="+mode, "no_proxy=127.0.0.1,localhost", "NO_PROXY=127.0.0.1,localhost")
 			output, err := cmd.CombinedOutput()
-			log, _ := os.ReadFile(logPath)
-			installed := strings.Contains(string(log), `{"state":"installed"}`)
-			failed := strings.Contains(string(log), `{"state":"failed"}`)
+			state := savedJob(s, job.ID).State
+			stateDir := filepath.Join(root, "var", "lib", "ventoy-center")
+			receipt, receiptErr := os.ReadFile(filepath.Join(stateDir, "completion-confirmed"))
 			if mode == "valid" {
-				if err != nil || !installed || failed {
-					t.Fatalf("valid account: %v, %s, %s", err, log, output)
+				if err != nil || state != "installed" || receiptErr != nil || string(receipt) != "installed\n" {
+					t.Fatalf("valid account: bootstrap=%v, state=%s, receipt=%q (%v): %s", err, state, receipt, receiptErr, output)
 				}
-			} else if err == nil || installed || !failed {
-				t.Fatalf("invalid account reported success: %v, %s, %s", err, log, output)
+			} else {
+				_, checksErr := os.Stat(filepath.Join(stateDir, "automatic-checks"))
+				if err == nil || state != "failed" || !os.IsNotExist(receiptErr) || !os.IsNotExist(checksErr) {
+					t.Fatalf("invalid account or policy: bootstrap=%v, state=%s, receipt=%v, checks=%v: %s", err, state, receiptErr, checksErr, output)
+				}
 			}
 		})
 	}
@@ -165,6 +173,7 @@ func TestLinuxGuardDiskIdentity(t *testing.T) {
 			}
 			write("bin/udevadm", "#!/bin/sh\ncase \"$GUARD_TEST_MODE\" in multipath) echo DM_MULTIPATH_DEVICE_PATH=1;; fc) echo ID_PATH=pci-0000:01:00.0-fc-0x01-lun-0;; esac\n", 0700)
 			write("bin/blkid", `#!/bin/sh
+[ "$1" != -V ] || { echo 'blkid from util-linux 2.23'; exit 0; }
 [ "$2" != -i ] || { echo LOGICAL_SECTOR_SIZE=512; exit 0; }
 case "$GUARD_TEST_MODE" in
  raid|ubuntu-raid) echo linux_raid_member;; unsupported-storage) echo zfs_member;;
@@ -208,6 +217,7 @@ exit 0
 				t.Fatal(err)
 			}
 			script = strings.NewReplacer("/sys/", root+"/sys/", "/dev/", root+"/dev/", "/etc/", root+"/etc/", "/tmp/", root+"/tmp/", "[ -b ", "[ -f ").Replace(script)
+			script = strings.NewReplacer("/usr/sbin/blkid", root+"/bin/blkid", "/sbin/blkid", root+"/bin/blkid").Replace(script)
 			script += "\nprintf 'SELECTED %s\\n' \"$disk\" >> \"$GUARD_TEST_LOG\"\n"
 			logPath := filepath.Join(root, "operations.log")
 			cmd := exec.Command("/bin/bash")
@@ -331,7 +341,7 @@ func TestDebianGuardAuthorizesOnlyAfterChecks(t *testing.T) {
 					probe = "exit 8"
 				}
 			}
-			write("bin/blkid", "#!/bin/sh\n"+probe+"\n", 0700)
+			write("bin/blkid", "#!/bin/sh\nif [ \"$1\" = -V ]; then echo 'blkid from util-linux 2.38'; exit 0; fi\nif [ \"$2\" = -i ]; then echo LOGICAL_SECTOR_SIZE=512; exit 0; fi\n"+probe+"\n", 0700)
 			annaExit := "0"
 			if mode == "no-wget-udeb" {
 				annaExit = "1"
@@ -357,6 +367,7 @@ func TestDebianGuardAuthorizesOnlyAfterChecks(t *testing.T) {
 			}
 			// Substitute the failure hold with a test exit, and block tests with files.
 			script = strings.NewReplacer("/etc/lsb-release", root+"/etc/lsb-release", "/proc/", root+"/proc/", "/sys/", root+"/sys/", "/dev/", root+"/dev/", "/tmp/", root+"/tmp/", "[ -b ", "[ -f ", "while :; do sleep 60; done", "exit 77").Replace(script)
+			script = strings.NewReplacer("/usr/sbin/blkid", root+"/bin/blkid", "/sbin/blkid", root+"/bin/blkid").Replace(script)
 			cmd := exec.Command("/bin/sh")
 			cmd.Stdin = strings.NewReader(script)
 			logPath := filepath.Join(root, "operations.log")

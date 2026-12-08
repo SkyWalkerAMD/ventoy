@@ -107,3 +107,37 @@ func TestExpiredPresetTicketRequiresNewDiscovery(t *testing.T) {
 		t.Fatal("fresh discovery reused the expired authorization")
 	}
 }
+
+// The release tool maps expired to canceled when restoring alpha.72 and older.
+// Keep this test self-contained so the same state contract can run on alpha.72.
+func TestRolledBackExpirationKeepsHistoryAndAllowsNewDraft(t *testing.T) {
+	s := fixture(t)
+	job := arm(t, s, createFixtureJob(t, s, "rocky", false))
+	deadline := time.Now().UTC().Add(-time.Hour)
+	if err := s.store.update(func(st *State) error {
+		old := findJob(st, job.ID)
+		old.Expires = deadline
+		addEvent(old, "canceled", "启动授权已过期")
+		event := &old.Events[len(old.Events)-1]
+		event.State, event.Time = "expired", deadline
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewServer(s.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := reopened.store.snapshot()
+	old := findJob(&st, job.ID)
+	if old == nil || old.State != "canceled" || !old.Expires.Equal(deadline) || len(old.Events) != len(job.Events)+1 {
+		t.Fatal("rollback lost the terminal job or its deadline")
+	}
+	event := old.Events[len(old.Events)-1]
+	if event.State != "expired" || !event.Time.Equal(deadline) || event.Message == "" {
+		t.Fatal("rollback lost the reason for closure")
+	}
+	mustCode(t, request(reopened, "GET", "/api/jobs/"+job.ID+"/bundle", reopened.admin, nil), 409)
+	mustCode(t, request(reopened, "POST", "/bootstrap/"+job.ID+"/event", job.Token, map[string]string{"state": "installing"}), 401)
+	mustCode(t, request(reopened, "POST", "/api/jobs", reopened.admin, job.Request), 201)
+}

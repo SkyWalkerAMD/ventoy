@@ -17,7 +17,7 @@ def run_case(name, hardware=True, native=False, mode='--apply', preflight=0,
              install=0, result=3, marker='', calls=None, corrupt=False,
              disk_src='GOOD', live_src=None, disk_version='', live_version='',
              module_path='/lib/modules/fixture/kernel/drivers/net/ethernet/intel/ixgbe/ixgbe.ko.xz',
-             interface=True, delayed=False):
+             interface=True, delayed=False, bound_driver='ixgbe'):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         mock = root / 'bin'
@@ -30,7 +30,7 @@ def run_case(name, hardware=True, native=False, mode='--apply', preflight=0,
         (pci / 'net').mkdir()
         if interface:
             (pci / 'net/eth0').mkdir()
-        driver = root / 'drivers/ixgbe'
+        driver = root / 'drivers' / bound_driver
         driver.mkdir(parents=True)
         (pci / 'driver').symlink_to(driver, target_is_directory=True)
         module = root / 'sys/module/ixgbe'
@@ -130,6 +130,9 @@ run_case('late enrollment requirement remains pending', install=3,
          marker='E610_MOK_PENDING', calls=[check, apply])
 run_case('native driver without optional fingerprints verifies from a bound netdev',
          native=True, disk_src='', live_src='', result=0, marker='E610_DRIVER_VERIFIED')
+run_case('native driver with only a disk fingerprint compares available versions',
+         native=True, live_src='', disk_version='2', live_version='2',
+         result=0, marker='E610_DRIVER_VERIFIED')
 run_case('builtin driver without srcversion still checks the available version',
          native=True, module_path='(builtin)', disk_src='', live_src='',
          disk_version='2', live_version='1', marker='E610_REBOOT_REQUIRED')
@@ -138,6 +141,8 @@ run_case('missing replacement fingerprint cannot confirm new offline driver',
          disk_src='', live_src='', marker='E610_DRIVER_PENDING')
 run_case('empty netdev directory is still pending', native=True, mode='--check',
          interface=False, marker='E610_PENDING')
+run_case('netdev using another driver is still pending', native=True, mode='--check',
+         bound_driver='other', marker='E610_PENDING')
 run_case('apply waits only for the selected adapter to acquire a netdev',
          native=True, interface=False, delayed=True, result=0, marker='E610_DRIVER_VERIFIED')
 

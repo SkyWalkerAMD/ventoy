@@ -36,21 +36,23 @@ def read(p):
     return json.loads(Path(p).read_text())
 
 
+def deadline_is_live(expires):
+    try:
+        deadline = rfc3339_ns(expires)
+    except (TypeError, ValueError, OverflowError):
+        return True
+    # Round down on Python 3.6 where the nanosecond clock is unavailable.
+    now = time.time_ns() if hasattr(time, 'time_ns') else int(time.time()) * 10**9
+    return deadline > now
+
+
 def has_active_jobs(jobs):
     for job in jobs:
         state = job.get('state')
         if state in ('installed', 'failed', 'canceled', 'enrolled', 'expired'):
             continue
-        if state != 'ready':
-            return True
         # Older snapshots retain ready after its deadline until the next controller write.
-        try:
-            deadline = rfc3339_ns(job.get('expires'))
-        except (TypeError, ValueError, OverflowError):
-            return True
-        # Round down on Python 3.6 where the nanosecond clock is unavailable.
-        now = time.time_ns() if hasattr(time, 'time_ns') else int(time.time()) * 10**9
-        if deadline > now:
+        if state != 'ready' or deadline_is_live(job.get('expires')):
             return True
     return False
 
@@ -82,9 +84,9 @@ def child(root, name):
     return p
 
 
-def replace(p, data, mode=0o600):
+def replace(p, data, mode=0o600, metadata=None):
     p = real(p)
-    st = p.stat() if p.exists() else None
+    st = metadata if metadata is not None else (p.stat() if p.exists() else None)
     fd, tmp = tempfile.mkstemp(prefix='.' + p.name + '.release-', dir=str(p.parent))
     try:
         with os.fdopen(fd, 'wb') as f:
@@ -109,8 +111,8 @@ def replace(p, data, mode=0o600):
         subprocess.run(['restorecon', str(p)], check=True)
 
 
-def save(p, data):
-    replace(p, (json.dumps(data, indent=2, ensure_ascii=False)+'\n').encode())
+def save(p, data, metadata=None):
+    replace(p, (json.dumps(data, indent=2, ensure_ascii=False)+'\n').encode(), metadata=metadata)
 
 
 def rfc3339_ns(timestamp):
@@ -121,7 +123,20 @@ def rfc3339_ns(timestamp):
         raise ValueError('Missing or invalid RFC3339 timestamp')
     zone = match.group(3).replace('Z', '+0000').replace(':', '')
     stamp = datetime.datetime.strptime(match.group(1) + zone, '%Y-%m-%dT%H:%M:%S%z')
-    return int(stamp.timestamp()) * 10**9 + int((match.group(2) or '').ljust(9, '0'))
+    epoch = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+    seconds = (stamp - epoch) // datetime.timedelta(seconds=1)
+    return seconds * 10**9 + int((match.group(2) or '').ljust(9, '0'))
+
+
+def before_alpha73(version):
+    match = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)(?:-([\w.-]+))?(?:\+[\w.-]+)?', version)
+    if not match:
+        return False
+    core = tuple(int(n) for n in match.groups()[:3])
+    if core == (0, 3, 0):
+        alpha = re.fullmatch(r'alpha(?:\.(\d+))?', match.group(4) or '')
+        return alpha is not None and int(alpha.group(1) or 0) < 73
+    return core < (0, 3, 0)
 
 
 def require_resources(allocations, memory_bytes):
@@ -185,10 +200,14 @@ class Release:
             conn.close()
 
     def idle(self):
-        active = has_active_jobs(read(self.state)['jobs'])
+        state = read(self.state)
+        active = has_active_jobs(state['jobs'])
+        # A discovered client may be at its disk selection screen without an
+        # established media connection or installation job yet.
+        waiting = any(deadline_is_live(t.get('expires')) for t in state.get('pxe_tickets') or [])
         connections = subprocess.check_output(['ss', '-Htn', 'state', 'established',
             '( sport = :3260 or sport = :10809 or sport = :12049 or sport = :10445 or sport = :16000 )'], universal_newlines=True)
-        if active or connections.strip():
+        if active or waiting or connections.strip():
             raise RuntimeError('Active tasks or network media clients: publication deferred')
 
     def healthy(self, version, services=('iventoy.service', 'ventoy-center.service')):
@@ -205,6 +224,59 @@ class Release:
 
     def running_version(self):
         return json.loads(self.api('/healthz'))['version']
+
+    def ipv6_healthy(self, channel, version):
+        origin = self.cfg.get('pxe_ipv6_url')
+        if not origin:
+            return False
+        conn = None
+        try:
+            pxe = urlsplit(origin)
+            if channel == 'controller':
+                context = ssl.create_default_context(cafile=self.cfg.get('bootstrap_ca_file'))
+                conn = http.client.HTTPSConnection(pxe.hostname, pxe.port, timeout=2, context=context)
+            elif channel == 'installer-cache' and self.cfg.get('installer_cache_listen') and self.cfg.get('installer_cache_url'):
+                cache_port = urlsplit(self.cfg['installer_cache_url']).port
+                conn = http.client.HTTPConnection(pxe.hostname, cache_port, timeout=2)
+            else:
+                return False
+            conn.request('GET', '/healthz')
+            response = conn.getresponse()
+            body = response.read(1025)
+            if len(body) > 1024:
+                return False
+            if channel == 'installer-cache':
+                if response.status == 404 and before_alpha73(version):
+                    # Earlier cache listeners expose only the GET object route. OPTIONS
+                    # resolves the route without retrieving or storing an object.
+                    conn.request('OPTIONS', '/installer-cache/debian/dists/stable/Release')
+                    with conn.getresponse() as route:
+                        allow = (route.getheader('Allow') or '').split(',')
+                        return route.status == 405 and {method.strip() for method in allow} == {'GET', 'HEAD'}
+                return response.status == 200 and body.strip() == b'ventoy-installer-cache'
+            if response.status != 200:
+                return False
+            status = json.loads(body)
+            return isinstance(status, dict) and status.get('status') == 'ok' and status.get('version') == version
+        except (OSError, ValueError, http.client.HTTPException):
+            return False
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def verify_ipv6_health(self, network, version):
+        expected = network.get('healthy_ipv6', [])
+        if not expected:
+            return
+        # The controller retries an unavailable IPv6 bind every 30 seconds.
+        deadline = time.monotonic() + 45
+        while True:
+            failed = [name for name in expected if not self.ipv6_healthy(name, version)]
+            if not failed:
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError('Previously healthy IPv6 endpoint unavailable: ' + ', '.join(failed))
+            time.sleep(1)
 
     def public_status(self):
         path = self.data/'release-status.json'
@@ -321,6 +393,55 @@ class Release:
                 view['images'][path] = {k: v for k, v in self.native('get_img_info', id=image_id).items() if k != 'id'}
         return view
 
+    @staticmethod
+    def prepared_bindings(entry):
+        prep = entry.get('preparation') or {}
+        script = Path(prep.get('script_path') or '')
+        files = prep.get('files')
+        if (prep.get('iso_path') != 'iso/' + entry['iso'] or script.parts[:2] != ('user', 'scripts') or
+                '..' in script.parts or not isinstance(files, dict) or script.name not in files):
+            raise ValueError('Invalid prepared binding paths for enabled PXE entry ' + entry['id'])
+        # The entry screen shows the prepared .tar.gz alongside its selected script.
+        archives = [name for name in files if name.endswith('.tar.gz')]
+        if len(archives) > 1 or any(Path(name).name != name for name in archives):
+            raise ValueError('Ambiguous prepared injection for enabled PXE entry ' + entry['id'])
+        return script, script.parent / archives[0] if archives else None
+
+    def native_bindings(self, entries, status=None, view=None, staging=False):
+        enabled = [e for e in entries if e.get('enabled')]
+        result = dict(enabled=len(enabled), checked=0, status='not-applicable')
+        if not enabled:
+            return result
+        if status is None:
+            try:
+                status = self.native('query_status')['status']
+            except (OSError, subprocess.CalledProcessError):
+                if staging:
+                    return dict(result, status='deferred', reason='iVentoy unavailable during staging')
+                raise RuntimeError('Cannot read iVentoy status to verify enabled PXE bindings')
+        if status == 'ready':
+            # get_img_info blocks while ready. Leave the operator's stopped PXE network alone.
+            return dict(result, status='deferred', reason='iVentoy is ready; image bindings require running PXE')
+        if status != 'running':
+            raise RuntimeError('Cannot verify enabled PXE bindings while iVentoy is transitioning')
+        if view is None:
+            view = self.native_view(True)
+        images = view.get('images')
+        if not isinstance(images, dict):
+            raise RuntimeError('Running iVentoy did not provide its native image bindings')
+        for entry in enabled:
+            script, injection = self.prepared_bindings(entry)
+            image = images.get(entry['iso'])
+            if not isinstance(image, dict):
+                raise RuntimeError('Native image missing for enabled PXE entry ' + entry['id'])
+            # Match the complete managed path. A same-named file for another entry is distinct.
+            scripts = image.get('auto_scripts')
+            if not isinstance(scripts, list) or not any(p in scripts for p in (str(self.root/script), str(script))):
+                raise RuntimeError('Prepared auto-install script is not bound to enabled PXE entry ' + entry['id'])
+            if injection and image.get('injection') not in (str(self.root/injection), str(injection)):
+                raise RuntimeError('Prepared injection is not bound to enabled PXE entry ' + entry['id'])
+        return dict(result, status='verified', checked=len(enabled))
+
     def backup_native(self, network):
         # Native config writes are not atomic. A quick service rollback can
         # interrupt a save and make the next start silently use factory defaults.
@@ -329,11 +450,12 @@ class Release:
         st = path.stat()
         before = digest(path)
         view = self.native_view(network['status'] == 'running')
+        bindings = self.native_bindings(read(self.state).get('pxe_entries') or [], network['status'], view)
         replace(saved, path.read_bytes())
         if digest(saved) != before or digest(path) != before:
             raise ValueError('Native configuration changed during backup')
         save(self.dir/'backup/native.json', dict(sha256=before, uid=st.st_uid,
-             gid=st.st_gid, mode=st.st_mode & 0o777, view=view))
+             gid=st.st_gid, mode=st.st_mode & 0o777, view=view, bindings=bindings))
 
     def verified_native_backup(self):
         record = read(self.dir/'backup/native.json')
@@ -353,17 +475,22 @@ class Release:
         os.chown(target, record['uid'], record['gid'])
         os.chmod(target, record['mode'])
 
-    def audit_native(self):
+    def audit_native(self, restoring=False):
         record, _ = self.verified_native_backup()
         expected = record['view']
         # get_img_info blocks while ready, so preserve its on-disk configuration
         # without starting a server that the operator intentionally stopped.
-        if self.native_view('images' in expected) != expected:
+        online = 'images' in expected
+        view = self.native_view(online)
+        if view != expected:
             raise RuntimeError('Native settings or image bindings changed after restart')
+        if not restoring:
+            return self.native_bindings(read(self.state).get('pxe_entries') or [], 'running' if online else 'ready', view)
 
     def stage(self):
         baseline = self.baseline()
         original = read(self.state)
+        bindings = self.native_bindings(original.get('pxe_entries') or [], staging=True)
         previous_size = 0
         for entry in original.get('pxe_entries') or []:
             prep = entry.get('preparation')
@@ -444,12 +571,12 @@ class Release:
                             raise ValueError('Preloaded setup differs from release')
         manifest = dict(schema=1, name=self.args.name, version=version, created=datetime.datetime.utcnow().isoformat()+'Z',
                         source_commit=self.args.commit, files=files, entries=entries, config_sha256=digest(self.cfgpath),
-                         baseline=baseline, previous_version=baseline['version'], entry_count=len(entries))
+                         baseline=baseline, previous_version=baseline['version'], entry_count=len(entries), native_bindings=bindings)
         if self.baseline() != baseline:
             raise ValueError('Production release changed during staging; restage')
         save(self.dir/'manifest.json', manifest)
         self.verify()
-        print('STAGED: '+str(self.dir), flush=True)
+        print('STAGED: %s (native bindings: %s)' % (self.dir, bindings['status']), flush=True)
 
     def verify(self):
         m = read(self.dir/'manifest.json')
@@ -463,11 +590,14 @@ class Release:
 
     def verify_media(self, m):
         entries = read(self.state).get('pxe_entries') or []
+        enabled = {e['id']: e for e in entries if e.get('enabled')}
         keys = {(e['id'], e['iso'], e['profile']) for e in entries}
         if (len(keys) != len(entries) or len(keys) != len(m['entries']) or
                 keys != {(e['id'], e['iso'], e['profile']) for e in m['entries']}):
             raise ValueError('Production entry inventory changed; restage')
         for e in m['entries']:
+            if e['id'] in enabled and self.prepared_bindings(enabled[e['id']]) != self.prepared_bindings(e):
+                raise ValueError('Enabled PXE binding paths changed since staging; restage')
             iso = child(self.root/'iso', e['iso']).stat()
             staged = child(self.dir/'stage/iventoy/iso', e['iso']).stat()
             prep = e['preparation']
@@ -503,7 +633,8 @@ class Release:
         memory = max(1 << 30, 2 * max(current + [src.stat().st_size for src, _ in targets]) + (256 << 20))
         require_resources([(self.dir, sum(current) + native_size + state_size)] + replacements, memory)
         if not self.args.apply:
-            print(json.dumps(dict(action='activate', version=m['version'], entries=m['entry_count'], idle=True, apply=False)))
+            bindings = self.native_bindings(read(self.state).get('pxe_entries') or [])
+            print(json.dumps(dict(action='activate', version=m['version'], entries=m['entry_count'], native_bindings=bindings, idle=True, apply=False)))
             return
         backup = self.dir/'backup'
         transaction_path = self.dir/'transaction.json'
@@ -537,6 +668,8 @@ class Release:
         old_public = self.data/'release-status.json'
         save(backup/'release-status.json', read(old_public) if old_public.exists() else {})
         network = self.network_snapshot()
+        network['healthy_ipv6'] = [name for name in ('controller', 'installer-cache')
+                                   if self.ipv6_healthy(name, baseline['version'])]
         save(backup/'network.json', network)
         self.backup_native(network)
         transaction_id = uuid.uuid4().hex
@@ -586,20 +719,22 @@ class Release:
             # media clients. Native image bindings can be read only when PXE runs.
             subprocess.run(['systemctl', 'start', 'ventoy-center.service'], check=True)
             self.healthy(m['version'], ('ventoy-center.service',))
+            self.verify_ipv6_health(network, m['version'])
             for src, target in targets:
                 if digest(src) != digest(target):
                     raise ValueError('Published file mismatch')
             self.audit_published(m['entry_count'])
             subprocess.run(['systemctl', 'start', 'iventoy.service'], check=True)
             self.restore_network(network)
-            self.audit_native()
+            public['native_bindings'] = self.audit_native()
             self.healthy(m['version'])
+            self.verify_ipv6_health(network, m['version'])
             save(old_public, public)
             st = self.state.stat()
             os.chown(old_public, st.st_uid, st.st_gid)
             transaction.update(public, state='published', phase='complete')
             save(transaction_path, transaction)
-            print('PUBLISHED '+m['version'], flush=True)
+            print('PUBLISHED %s (native bindings: %s)' % (m['version'], public['native_bindings']['status']), flush=True)
         except Exception:
             self.rollback_transaction(m, read(transaction_path), apply=True)
             raise
@@ -657,6 +792,7 @@ class Release:
         subprocess.run(['systemctl', 'start', 'ventoy-center.service', 'iventoy.service'], check=True)
         self.restore_network(network)
         self.healthy(version)
+        self.verify_ipv6_health(network, version)
 
     def rollback_transaction(self, m, transaction, apply):
         if ('manifest_sha256' in transaction and
@@ -678,7 +814,9 @@ class Release:
         if untouched and (current != status or current_binary != binary):
             raise ValueError('Live release differs from predecessor before replacement')
         if not untouched:
-            self.check_restore_inventory(previous, read(self.state))
+            state = read(self.state)
+            self.check_restore_inventory(previous, state)
+            self.prepare_rollback_state(state, version, apply=False)
             # During final native validation the network may already have
             # accepted clients. Leave their services running for a later retry.
             self.idle()
@@ -703,6 +841,7 @@ class Release:
             state = read(self.state)
             self.check_restore_inventory(previous, state)
             self.idle()
+            self.prepare_rollback_state(state, version, apply=True)
         except Exception:
             subprocess.run(['systemctl', 'start', 'ventoy-center.service', 'iventoy.service'], check=True)
             self.restore_network(network)
@@ -721,10 +860,52 @@ class Release:
         os.chown(public, st.st_uid, st.st_gid)
         self.restore_native_file()
         self.start_previous(network, version)
-        self.audit_native()
+        self.audit_native(restoring=True)
         transaction.update(state='rolled-back', version=version)
         save(transaction_path, transaction)
         print('ROLLED_BACK '+version, flush=True)
+
+    def prepare_rollback_state(self, state, version, apply):
+        if not before_alpha73(version):
+            return
+        for job in state.get('jobs') or []:
+            if job.get('state') == 'expired':
+                # Keep expiration events, times and cleared credentials intact.
+                job['state'] = 'canceled'
+        archive = real(self.data/'retired-pxe-entries.json')
+        history = state.get('retired_pxe_entries', [])
+        if history is None:
+            history = []
+        if not isinstance(history, list):
+            raise ValueError('Invalid retired PXE archive')
+        if not history and not archive.exists():
+            return
+        saved = read(archive) if archive.exists() else {'schema': 1, 'entries': []}
+        if (not isinstance(saved, dict) or set(saved) != {'schema', 'entries'} or
+                type(saved['schema']) is not int or saved['schema'] != 1 or
+                not isinstance(saved['entries'], list)):
+            raise ValueError('Invalid retired PXE archive')
+        active = {e['id'] for e in state.get('pxe_entries') or []}
+        merged = {}
+        public_fields = {'id', 'label', 'profile', 'iso', 'disk_policy', 'enabled', 'created', 'preparation', 'retired_at'}
+        prep_fields = {'release', 'setup_sha256', 'prepared_at', 'root', 'iso_path', 'script_path',
+                       'source_size', 'source_modified', 'files'}
+        for entry in saved['entries'] + history:
+            if (not isinstance(entry, dict) or set(entry) - public_fields or
+                    not re.fullmatch(r'[0-9a-f]{24}', entry.get('id', '')) or entry.get('enabled') or
+                    not entry.get('iso') or not entry.get('profile') or
+                    not isinstance(entry.get('preparation'), dict) or set(entry['preparation']) - prep_fields):
+                raise ValueError('Invalid retired PXE archive entry')
+            rfc3339_ns(entry.get('retired_at'))
+            key = entry['id']
+            if key in active or (key in merged and merged[key] != entry):
+                raise ValueError('Conflicting retired PXE archive entry: ' + key)
+            merged[key] = entry
+        if apply:
+            # Set the service's owner and mode on the temporary inode before
+            # publishing it. Either controller can restart after an interruption.
+            save(archive, {'schema': 1, 'entries': list(merged.values())}, metadata=self.state.stat())
+        state.pop('retired_pxe_entries', None)
 
     @staticmethod
     def check_restore_inventory(previous, state):

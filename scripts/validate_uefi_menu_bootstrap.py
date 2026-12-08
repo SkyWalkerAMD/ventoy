@@ -26,7 +26,11 @@ class BootstrapTests(unittest.TestCase):
                 replacement.write_bytes(b'different input')
                 replacement.replace(source)
                 self.assertEqual(snapshot.read_bytes(), b'reviewed input')
+                replacement.write_bytes(b'reviewed input')
+                replacement.replace(source)
+                self.assertEqual(snapshot.read_bytes(), b'reviewed input')
             self.assertFalse(snapshot.exists())
+            source.write_bytes(b'different input')
             with self.assertRaisesRegex(ValueError, 'SHA256 mismatch'):
                 with bootstrap.verified_base_image(source, expected, root):
                     self.fail('unreviewed snapshot was yielded')

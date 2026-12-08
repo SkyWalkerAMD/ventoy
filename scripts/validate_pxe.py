@@ -272,7 +272,11 @@ for transport, removable, path, location in [
         ("fc", "0", "/sys/devices/pci0000:00/host0/block/sda", "unknown"),
         ("", "0", "/sys/devices/platform/unrecognized/block/sda", "unknown")]:
     with patch.object(client.os.path, "realpath", return_value=path):
-        assert client.disk_location(dict(NAME="sda", TRAN=transport, RM=removable)) == location
+        with patch.object(client.os.path, 'exists', return_value=False):
+            assert client.disk_location(dict(NAME="sda", TRAN=transport, RM=removable)) == location
+with patch.object(client.os.path, 'realpath', return_value='/sys/devices/pci0000:00/host2/target2:0:1/block/sda'), \
+        patch.object(client.os.path, 'exists', side_effect=lambda path: path == '/sys/class/fc_host/host2'):
+    assert client.disk_location(dict(NAME='sda', TRAN='', RM='0')) == 'unknown'
 
 assert client.single_internal_disk(inv) == "DISK-ONE"
 initial = dict(inv, disks=[])

@@ -307,6 +307,28 @@ func TestInstallerCacheByHashRejectsCorruptionAndRecovers(t *testing.T) {
 			mustCode(t, request(s, "GET", url+"f", "", nil), 400)
 		})
 	}
+	t.Run("other repository hash family", func(t *testing.T) {
+		s := fixture(t)
+		s.config.InstallerCacheDir = t.TempDir()
+		const name = "dists/noble/main/by-hash/OtherHash/object"
+		const url = "/installer-cache/ubuntu/" + name
+		s.cacheClient = &http.Client{Transport: repositoryTransport(func(*http.Request) (*http.Response, error) {
+			return cacheResponse(good), nil
+		})}
+		mustCode(t, request(s, "GET", url, "", nil), 200)
+		when := time.Now().Add(-2 * installerMetadataFallbackAge)
+		if err := os.Chtimes(fixtureCachePath(t, s.config.InstallerCacheDir, name), when, when); err != nil {
+			t.Fatal(err)
+		}
+		s.cacheClient = &http.Client{Transport: repositoryTransport(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("offline")
+		})}
+		w := request(s, "GET", url, "", nil)
+		mustCode(t, w, 200)
+		if w.Body.String() != good {
+			t.Fatal("changed the object served for the package manager's hash check")
+		}
+	})
 }
 
 func TestInstallerCacheAdminVerifiesAndEvictsOnlyCorruptPackage(t *testing.T) {

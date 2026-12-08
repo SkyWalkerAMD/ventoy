@@ -47,12 +47,14 @@ def run(args):
         hook = config / 'hooks/ventoy-storage-test'
         hook.parent.mkdir(exist_ok=True)
         # copy_exec preserves the binaries and their shared-library dependencies.
-        hook.write_text('''#!/bin/sh
+        hook.write_text(r'''#!/bin/sh
 set -eu
 case "${1:-}" in prereqs) exit 0;; esac
 . /usr/share/initramfs-tools/hook-functions
 mkdir -p "$DESTDIR/qa/bin"
-for tool in sh bash udevadm sfdisk partx lsblk blkid sha256sum mkfs.ext4 mkfs.btrfs btrfs mkswap swapon swapoff pvs pvcreate pvremove vgcreate vgchange vgextend vgrename vgremove lvcreate mdadm; do
+for tool in sh bash dd chmod grep sed sort tr mktemp readlink sha256sum \
+    udevadm sfdisk partx lsblk blkid mkfs.ext4 mkfs.btrfs btrfs mkswap swapon swapoff \
+    pvs pvcreate pvremove vgcreate vgchange vgextend vgrename vgremove lvcreate mdadm; do
     copy_exec "$(readlink -f "$(command -v "$tool")")" "/qa/bin/$tool"
 done
 copy_exec /lib/systemd/systemd-udevd

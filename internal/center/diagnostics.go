@@ -26,6 +26,9 @@ type InstallationReport struct {
 	Metadata map[string]string `json:"metadata,omitempty"`
 }
 
+// Redaction and JSON escaping can expand a 64 KiB upload several times.
+const savedReportLimit = 2 << 20
+
 var reportIDRE = regexp.MustCompile(`^[a-f0-9]{32}$`)
 var reportSecretLine = regexp.MustCompile(`(?i)authorization|bearer\s|password|passwd|token|secret|--key|ssh-(rsa|ed25519)|private.key|\$[1256y]\$`)
 var reportEncoded = regexp.MustCompile(`[A-Za-z0-9+/=_-]{160,}`)
@@ -183,7 +186,7 @@ func (s *Server) receiveInstallationReport(w http.ResponseWriter, r *http.Reques
 				var header struct {
 					Kind string `json:"kind"`
 				}
-				e = json.NewDecoder(io.LimitReader(f, 256<<10)).Decode(&header)
+				e = json.NewDecoder(io.LimitReader(f, savedReportLimit)).Decode(&header)
 				f.Close()
 				files = append(files, saved{filepath.Join(dir, row.Name()), st.ModTime(), e != nil || header.Kind == "failure"})
 			}
@@ -232,7 +235,7 @@ func (s *Server) receiveInstallationReport(w http.ResponseWriter, r *http.Reques
 	}
 	entry := InstallationReport{ID: id, Time: time.Now().UTC(), Kind: kind, Source: r.RemoteAddr, Category: category, Advice: advice, Text: text, Metadata: metadata}
 	raw, _ := json.MarshalIndent(entry, "", "  ")
-	if err = writeNew(filepath.Join(dir, entry.ID+".json"), raw); err != nil {
+	if err = createInitialFile(filepath.Join(dir, entry.ID+".json"), raw); err != nil {
 		fail(w, 500, "无法保存报告")
 		return
 	}
@@ -255,7 +258,7 @@ func (s *Server) installationReports(w http.ResponseWriter, r *http.Request) {
 		defer f.Close()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="installation-%s.json"`, id))
-		io.Copy(w, io.LimitReader(f, 256<<10))
+		io.Copy(w, f)
 		return
 	}
 	rows, _ := os.ReadDir(dir)
@@ -269,7 +272,7 @@ func (s *Server) installationReports(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		var entry InstallationReport
-		err = json.NewDecoder(io.LimitReader(f, 256<<10)).Decode(&entry)
+		err = json.NewDecoder(io.LimitReader(f, savedReportLimit)).Decode(&entry)
 		f.Close()
 		if err == nil {
 			entry.Text = ""

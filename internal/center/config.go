@@ -108,7 +108,7 @@ func readAdminToken(path string) (string, error) {
 	return token, nil
 }
 
-// Publish a complete token or configuration without replacing an existing file.
+// Publish a complete file without replacing an existing file.
 func createInitialFile(path string, data []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".init-*")
 	if err != nil {
@@ -119,14 +119,6 @@ func createInitialFile(path string, data []byte) error {
 		return err
 	}
 	return publishInitialFile(f.Name(), path)
-}
-
-func writeNew(path string, data []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return err
-	}
-	return writeSynced(f, data)
 }
 
 func writeSynced(f *os.File, data []byte) error {

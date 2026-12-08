@@ -18,7 +18,10 @@ installed system boots.
 The builder covers GRUB `linux`, `linuxefi` and `linux16` commands in both
 `/boot/grub` and `/boot/grub2`, EFI menus, and Syslinux
 installer `append` lines. It also checks the separate FAT EFI boot image and
-updates any installer menu stored there. The two choices use the standard
+updates any installer menu stored there. Each firmware type in the El Torito
+catalog must reach a menu with both choices. The builder follows Syslinux
+includes and simple GRUB forwarding configurations, and records the verified
+menu paths under `boot_menus` in `result.json`. The two choices use the standard
 installer kernel and initrd. Debian uses its text installer for these choices.
 Existing entries and their order, including the distribution's safe graphics
 and Ubuntu's TPM compatibility entries, are preserved.
@@ -26,7 +29,9 @@ and Ubuntu's TPM compatibility entries, are preserved.
 `nomodeset` keeps the firmware display and disables native display modesetting.
 Select compatibility based on what happens on the console. The installer
 completion hook removes inherited `nomodeset` for **install only** and ensures
-it is present for **keep after install**. Verify the installed system's
+it is present for **keep after install**. On Debian and Ubuntu it checks the
+normal generated kernel entries and accepts display arguments specific to
+recovery and custom entries. Verify the installed system's
 `/proc/cmdline` after reboot.
 
 ## Build and verification

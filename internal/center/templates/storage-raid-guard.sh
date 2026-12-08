@@ -8,6 +8,7 @@ vc_nodes=$vc_scope/nodes
 : > "$vc_selected"
 : > "$vc_nodes"
 vc_storage_fail() { echo "Ventoy storage: $*" >&2; exit 1; }
+vc_blkid_bin=$(vc_blkid_path) || vc_storage_fail 'Installer lacks util-linux blkid for storage verification'
 command -v sort >/dev/null || vc_storage_fail 'Installer storage comparison tool is missing'
 vc_serial() (
     vc_props=$(udevadm info --query=property --path="/sys/class/block/$1") || exit 1
@@ -129,7 +130,7 @@ while read -r vc_dev; do
 done < "$vc_scope/md-seeds"
 if [ -s "$vc_scope/md-uuids" ]; then
     : > "$vc_scope/md-canonical"
-    blkid -c /dev/null -t TYPE=linux_raid_member -o device > "$vc_scope/md-members" || vc_storage_fail 'Cannot enumerate RAID members'
+    "$vc_blkid_bin" -c /dev/null -t TYPE=linux_raid_member -o device > "$vc_scope/md-members" || vc_storage_fail 'Cannot enumerate RAID members'
     while read -r vc_dev; do
         vc_md_info "$vc_dev"
         grep -Fxq "$vc_uuid" "$vc_scope/md-uuids" || continue

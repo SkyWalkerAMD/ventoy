@@ -135,6 +135,10 @@ with tempfile.TemporaryDirectory() as directory:
     (target/'tmp/ventoy-center-menu.log').write_text(
         'fatal EARLY-FAILURE\nPASSWORD=redaction-check\n' + 'late progress\n' * 90 + 'RECENT-FAILURE\n')
     diag_dir = target/'usr/local/lib/ventoy-install-support'
+    metadata = base/'support-metadata.sh'
+    metadata.write_text(re.sub(r'(?<![\w/])/(var|proc|etc|root)(?=/)', lambda m: str(target)+m[0],
+                               (ASSETS/'support-metadata.sh').read_text()))
+    shutil.copy2(metadata, diag_dir/'support-metadata.sh')
     diagnostic = (ASSETS/'support-diagnostic.sh').read_text()
     diagnostic = re.sub(r'(?<![\w/])/(var|tmp|run|sys|proc|usr|dev|root)(?=/)', lambda m: str(target)+m[0], diagnostic)
     real_diag = diag_dir/'test-diagnostic.sh'
@@ -208,7 +212,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert not profile_banner.exists() and not issue_banner.exists()
     assert console.read_text() == 'operator console content\n'
     assert uploads.read_text().splitlines() == ['attempt'] * 4
-    assert 'Setup result: verified' in (target/'run/ventoy-install-report.txt').read_text()
+    assert 'Setup result: unverified applied setup identity' in (target/'run/ventoy-install-report.txt').read_text()
 
     # Report scripts are deliberately inert during installation: writing their
     # systemd units must not start any service or run the full setup.
@@ -257,19 +261,39 @@ with tempfile.TemporaryDirectory() as directory:
                      if line.startswith('Evidence saved: '))
         return acceptance.parse(saved)
 
+    manual = target/'var/lib/ventoy-center/manual-init'
+    assert capture()['setup'] == 'unverified applied setup identity'
+    for flag, reason in (('software-request', 'software request'), ('root-password-pending', 'root password request')):
+        (manual/flag).write_text('1\n')
+        assert capture()['setup'] == 'pending ' + reason
+        run(script, env=env)
+        assert 'Setup result: pending ' + reason in (target/'run/ventoy-install-report.txt').read_text()
+        assert (manual/'status').read_text() == 'verified\n'
+        (manual/flag).unlink()
+    payload = 'f' * 64
+    (manual/'status').write_text('verified boot=prev time=2026-01-01T00:00:00Z payload_sha256='+payload+' runner_sha256='+checksum+'\n')
     observed = capture()
-    assert observed['format'] == 'ventoy-acceptance-v2'
+    assert observed['format'] == 'ventoy-acceptance-v3' and observed['setup'] == 'verified'
+    assert observed['setup_applied_sha256'] == checksum and observed['setup_applied_payload_sha256'] == payload
     assert observed['disk_boot'] == 'yes'
     for mount, md in (('root','md0'), ('boot','md1')):
         assert observed[mount+'_md'] == md and observed[mount+'_members'] == 'SDA-ID,SDB-ID'
         assert observed[mount+'_level'] == 'raid1' and observed[mount+'_degraded'] == '0'
     assert observed['setup_sha256'] == observed['setup_expected_sha256'] == checksum
     runner.write_bytes(b'changed runner')
-    assert capture()['setup_sha256'] != checksum
+    changed = hashlib.sha256(runner.read_bytes()).hexdigest()
+    assert capture()['setup_sha256'] == changed and changed != checksum
+    runner.with_name(runner.name+'.sha256').write_text(changed+'  '+runner.name+'\n')
+    downloaded = capture()
+    assert downloaded['setup_sha256'] == downloaded['setup_expected_sha256'] == changed
+    assert downloaded['setup_applied_sha256'] == checksum and downloaded['setup'] != 'verified'
+    fields = run(metadata, env=env).stdout.splitlines()
+    assert 'VC_META setup_sha256='+changed in fields and 'VC_META setup_applied_sha256='+checksum in fields
+    assert 'VC_META setup_applied_payload_sha256='+payload in fields and 'VC_META setup_status=verified' not in fields
     run(script, env=env)
     report = (target/'run/ventoy-install-report.txt').read_text()
-    assert 'Preloaded setup SHA-256: '+hashlib.sha256(runner.read_bytes()).hexdigest() in report
-    assert 'Expected setup SHA-256: '+checksum in report
+    assert 'Preloaded setup SHA-256: '+changed in report and 'Expected setup SHA-256: '+changed in report
+    assert 'Last applied runner SHA-256: '+checksum in report and 'Last applied payload SHA-256: '+payload in report
     runner.unlink()
     assert capture()['setup_sha256'] == ''
     (devices/'dm-0/slaves/md0').unlink()
@@ -277,11 +301,14 @@ with tempfile.TemporaryDirectory() as directory:
     (target/'fake-bin/findmnt').write_text('#!/bin/sh\ncase "$3" in FSTYPE) echo nfs4;; SOURCE) echo server:/export;; esac\n')
     assert capture()['disk_boot'] == 'no'
 
-first = dict(format='ventoy-acceptance-v2',boot_id='a',hostname='node',kernel='fixed',rootfs='xfs',mode='automatic',release='test-release',system='test OS',node_id='node-a',attempt_id='install-a',setup_sha256='a'*64,setup_expected_sha256='a'*64,disk_boot='yes',ssh_active='yes',permitrootlogin='yes',passwordauthentication='yes',dhcp_observed='yes',update_policy='verified',raid='healthy-or-syncing',setup='verified boot=a')
+first = dict(format='ventoy-acceptance-v3',boot_id='a',hostname='node',kernel='fixed',rootfs='xfs',mode='automatic',release='test-release',system='test OS',node_id='node-a',attempt_id='install-a',setup_sha256='a'*64,setup_expected_sha256='a'*64,setup_applied_sha256='a'*64,setup_applied_payload_sha256='c'*64,disk_boot='yes',ssh_active='yes',permitrootlogin='yes',passwordauthentication='yes',dhcp_observed='yes',update_policy='verified',raid='healthy-or-syncing',setup='verified boot=a')
 second = dict(first,boot_id='b')
 assert not acceptance.check(first, second, True)
-for changes in ({'boot_id':'a'}, {'boot_id':''}, {'setup_sha256':'unknown'}, {'setup_expected_sha256':'b'*64}, {'format':'ventoy-acceptance-v1'}, {'kernel':'new'}, {'update_policy':'failed'}, {'setup':'failed'}, {'raid':'degraded'}, {'permitrootlogin':'prohibit-password'}):
+for changes in ({'boot_id':'a'}, {'boot_id':''}, {'setup_sha256':'unknown'}, {'setup_expected_sha256':'b'*64}, {'format':'ventoy-acceptance-v1'}, {'format':'ventoy-acceptance-v2'}, {'setup_applied_payload_sha256':''}, {'setup_applied_payload_sha256':'d'*64}, {'kernel':'new'}, {'update_policy':'failed'}, {'setup':'failed'}, {'setup':'verified-incomplete'}, {'raid':'degraded'}, {'permitrootlogin':'prohibit-password'}):
     assert acceptance.check(first, dict(second, **changes), True), changes
+downloaded = dict(first, setup_sha256='b'*64, setup_expected_sha256='b'*64)
+assert not acceptance.check(downloaded, dict(downloaded, boot_id='b'))
+assert any('last applied setup runner differs' in err for err in acceptance.check(downloaded, dict(downloaded, boot_id='b'), True))
 v6_first = dict(first, ipv4_global='no', ipv6_global='yes', dhcp_observed='no')
 assert acceptance.check(v6_first, dict(v6_first,boot_id='b'), True, True, True)
 for mount in ('root', 'boot'):

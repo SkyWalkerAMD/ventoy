@@ -15,7 +15,7 @@ import (
 
 func reportMetadata(text string) map[string]string {
 	allowed := map[string]bool{}
-	for _, k := range strings.Fields("node_id attempt_id boot_id hostname system mode release cpu_vendor rootfs raid setup_sha256 setup_status update_policy failure_stage exit_status") {
+	for _, k := range strings.Fields("node_id attempt_id boot_id hostname system mode release cpu_vendor rootfs raid setup_sha256 setup_applied_sha256 setup_applied_payload_sha256 setup_status update_policy failure_stage exit_status") {
 		allowed[k] = true
 	}
 	out := map[string]string{}
@@ -141,7 +141,7 @@ func (s *Server) recordAcceptance(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var report InstallationReport
-		err = json.NewDecoder(io.LimitReader(f, 128<<10)).Decode(&report)
+		err = json.NewDecoder(io.LimitReader(f, savedReportLimit)).Decode(&report)
 		f.Close()
 		if err != nil || (report.Metadata["release"] != "" && report.Metadata["release"] != a.Release) {
 			fail(w, 400, "关联报告的版本与验收版本不一致")
@@ -166,7 +166,9 @@ func (s *Server) recordAcceptance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b, _ := json.MarshalIndent(a, "", "  ")
-	if err := writeNew(filepath.Join(dir, a.ID+".json"), b); err != nil {
+	if err := createInitialFile(filepath.Join(dir, a.ID+".json"), b); err != nil {
+		// A directory sync can fail after the complete record became visible.
+		s.reportRefs = nil
 		fail(w, 500, "无法保存验收记录")
 		return
 	}

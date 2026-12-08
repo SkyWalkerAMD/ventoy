@@ -20,7 +20,8 @@ trap 'vc_status=$?; [ "$vc_status" -eq 0 ] || report_failure "Debian installer h
 work=$(mktemp -d /tmp/ventoy-pxe.XXXXXX)
 anna-install wget-udeb || fail 'Cannot load the Debian installer HTTPS client (wget-udeb)'
 wget --version | grep -q 'GNU Wget' || fail 'GNU Wget is unavailable in the Debian installer'
-command -v blkid >/dev/null || fail 'Debian installer is missing blkid for storage discovery'
+anna-install util-linux-udeb || fail 'Cannot load Debian installer storage discovery tools'
+vc_blkid_bin=$(vc_blkid_path) || fail 'Debian installer lacks util-linux blkid for storage discovery'
 printf '%s' {{sh .CA}} > "$work/ca.crt"
 test -s "$work/ca.crt"
 printf 'header = Authorization: Bearer %s\n' {{sh .Token}} > "$work/wget.conf"
@@ -65,14 +66,16 @@ inventory() {
         case "$name" in ''|*[!A-Za-z0-9_-]*) fail 'Unexpected block device name';; esac
         sectors=$(cat "$block/size")
         [ "$sectors" -gt 0 ] || continue
-        properties=$(udevadm info --query=property --path="$block")
+        udev_ok=yes
+        properties=$(udevadm info --query=property --path="$block") || { properties=; udev_ok=no; }
         disk_serial=$(printf '%s\n' "$properties" | sed -n 's/^ID_SERIAL_SHORT=//p')
         for fallback in "$block/device/serial" "$block/serial"; do
             if [ -z "$disk_serial" ] && [ -r "$fallback" ]; then
                 disk_serial=$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//' "$fallback")
             fi
         done
-        location=$(vc_disk_location "$block" "$properties" '')
+        location=unknown
+        if [ "$udev_ok" = yes ]; then location=$(vc_disk_location "$block" "$properties" ''); fi
         [ "$(cat "$block/removable")" = 0 ] || location=external
         blocked=
         storage_blocked=

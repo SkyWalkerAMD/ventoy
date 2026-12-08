@@ -29,6 +29,7 @@ def transactions():
         return
     runtime_socket_checks()
     check_private_probe()
+    check_management_origin()
     for scenario in ('success', 'repeated', 'wrong-password', 'no-sudo', 'id-only-sudo', 'no-user',
                      'locked-user', 'invalid-user', 'noninteractive', 'match-override',
                      'reload-failure', 'post-sudo-failure', 'root-already-locked',
@@ -123,6 +124,7 @@ def transactions():
                 hashes['user'] = '!locked'
             with mock.patch.object(mod, 'run', run), mock.patch.object(mod, 'snapshot', snapshot), \
                  mock.patch.object(mod, 'atomic', atomic), mock.patch.object(mod, 'credentials', credentials), \
+                 mock.patch.object(mod, 'ssh_origin', return_value=None), \
                  mock.patch.object(sys.stdin, 'isatty', return_value=scenario != 'noninteractive'), \
                  mock.patch.object(sys.stdout, 'isatty', return_value=True), \
                  mock.patch.object(mod.getpass, 'getpass', return_value='fixture secret'), \
@@ -331,6 +333,52 @@ def runtime_socket_checks():
             if shape == 'file':
                 assert runtime.read_text() == 'keep\n'
     print('PASS: ordinary-user checks support idle SSH sockets and reject unsafe runtime paths/failed daemons')
+
+
+def check_management_origin():
+    mod = load()
+    user = 'maintainer'
+    expected = ('192.0.2.10', '198.51.100.1', 2222)
+    with mock.patch.dict(os.environ, SSH_CONNECTION='192.0.2.10 49152 198.51.100.1 2222'):
+        assert mod.ssh_origin() == expected
+    with tempfile.TemporaryDirectory(prefix='vc-management-origin-') as temp:
+        config = Path(temp) / 'sshd_config'
+        extra = Path(temp) / 'source.conf'
+        config.write_text('PermitRootLogin no\nInclude ' + extra.as_posix() + '\n')
+        for origin, conditional, remote_rules, allowed in (
+            (expected, 'Match Address 192.0.2.0/24\n DenyUsers maintainer', 'denyusers maintainer\ndenyusers other', False),
+            (expected, '', 'allowusers other\nallowusers maintainer@192.0.2.0/24', True),
+            (expected, '', 'allowusers maintainer@203.0.113.0/24', False),
+            (expected, '', 'allowgroups operators\ndenygroups staff', True),
+            (expected, '', 'denygroups staff\ndenygroups operators', False),
+            (expected, '', 'authenticationmethods publickey,password', False),
+            (expected, '', 'forcecommand internal-sftp', False),
+            (None, 'Match Address 192.0.2.0/24\n DenyUsers maintainer', '', False),
+            (None, 'Match Address 192.0.2.0/24 User other\n PasswordAuthentication no', '', True),
+            (None, 'Match Address 192.0.2.0/24\n DenyUsers other', '', True),
+            (None, 'Match Address 192.0.2.0/24\n Banner /etc/banner', '', True),
+        ):
+            extra.write_text(conditional + '\n')
+            contexts = []
+            def inspect(args, **kw):
+                if args[:2] == ['id', '-Gn']:
+                    return 'operators wheel\n'
+                if args[1] == '-t':
+                    return ''
+                assert args[1] == '-T'
+                context = args[args.index('-C') + 1]
+                contexts.append(context)
+                values = 'port 2222\npermitrootlogin no\npasswordauthentication yes\n'
+                return values + (remote_rules if 'addr=192.0.2.10,' in context else '')
+            with mock.patch.object(mod, 'prepare_ssh_runtime'), mock.patch.object(mod, 'run', inspect):
+                try:
+                    mod.check_ssh(user, config, recovery=True, origin=origin)
+                except mod.PolicyError:
+                    assert not allowed, (origin, conditional, remote_rules)
+                else:
+                    assert allowed, (origin, conditional, remote_rules)
+                if origin:
+                    assert 'user=maintainer,host=192.0.2.10,addr=192.0.2.10,laddr=198.51.100.1,lport=2222' in contexts
 
 
 def check_private_probe():

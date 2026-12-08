@@ -167,11 +167,16 @@ test('admin forms, expiration and polling use the shipped DOM and API contracts'
       .replace('<script src="/app.js" defer></script>',()=>`<script>(${installAPI})();</script><script>${app}</script><script>(${verifyConsole})();</script>`);
     const fixture=path.join(temp,'index.html');
     fs.writeFileSync(fixture,html);
+    const browserEnv={...process.env,TEMP:temp,TMP:temp,TMPDIR:temp};
+    for (const name of process.platform==='win32'?['APPDATA','LOCALAPPDATA']:['XDG_CONFIG_HOME','XDG_CACHE_HOME']) {
+      browserEnv[name]=path.join(temp,name);
+      fs.mkdirSync(browserEnv[name]);
+    }
     const run=spawnSync(browser,['--headless','--disable-gpu','--disable-background-networking','--disable-component-update',
       '--disable-extensions','--disable-sync','--no-first-run','--no-default-browser-check','--host-resolver-rules=MAP * ~NOTFOUND',
       '--user-data-dir='+path.join(temp,'profile'),'--crash-dumps-dir='+temp,
       '--virtual-time-budget=3000','--dump-dom',pathToFileURL(fixture).href],
-      {encoding:'utf8',windowsHide:true,timeout:30000,env:{...process.env,TEMP:temp,TMP:temp,TMPDIR:temp}});
+      {encoding:'utf8',windowsHide:true,timeout:30000,env:browserEnv});
     if (run.error) throw run.error;
     assert.equal(run.status,0,run.stderr);
     const output=run.stdout.match(/<pre id="admin-web-result">([\s\S]*?)<\/pre>/);

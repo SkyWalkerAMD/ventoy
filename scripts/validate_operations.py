@@ -202,6 +202,24 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.binary.read_bytes(), b'old binary')
         self.assertEqual(release.read(self.r.state)['jobs'], state['jobs'])
 
+    def test_client_waiting_for_disk_selection_defers_rollback_until_ticket_expires(self):
+        def discover_then_fail():
+            state = release.read(self.r.state)
+            state['pxe_tickets'] = [dict(entry_id=self.entry['id'], expires='2099-01-01T00:00:00Z')]
+            release.save(self.r.state, state)
+            raise RuntimeError('native validation failed')
+        self.r.audit_native = mock.Mock(side_effect=discover_then_fail)
+        with self.assertRaisesRegex(RuntimeError, 'Active tasks'):
+            self.r.activate()
+        self.assertEqual(sum(c[:2] == ['systemctl', 'stop'] for c in self.calls), 1)
+        self.assertEqual(self.binary.read_bytes(), b'new binary')
+        state = release.read(self.r.state)
+        state['pxe_tickets'][0]['expires'] = '0001-01-01T00:00:00Z'
+        release.save(self.r.state, state)
+        self.r.audit_native.side_effect = None
+        self.r.rollback()
+        self.assertEqual(self.binary.read_bytes(), b'old binary')
+
     def test_preflight_checks_backup_metadata_and_foreign_interrupted_transaction(self):
         self.r.activate()
         self.r.args.apply = False
@@ -238,6 +256,93 @@ class Lifecycle(unittest.TestCase):
         self.r.args.apply = True
         self.r.rollback()
         self.assertEqual(self.binary.read_bytes(), b'old binary')
+
+    def test_published_rollback_waits_for_its_interrupted_successor(self):
+        self.r.activate()
+        other = self.base/'successor'
+        other.mkdir()
+        (other/'.release-owned').touch()
+        release.save(other/'transaction.json', {'state': 'activating', 'phase': 'stopping'})
+        self.calls.clear()
+        with self.assertRaisesRegex(ValueError, 'unfinished release'):
+            self.r.rollback()
+        self.assertFalse(any('stop' in c for c in self.calls))
+        self.assertEqual(self.binary.read_bytes(), b'new binary')
+
+    def test_legacy_rollback_checks_entry_hash_against_actual_backup(self):
+        self.r.activate()
+        status = release.read(self.data/'release-status.json')
+        status.pop('transaction_id')
+        release.save(self.data/'release-status.json', status)
+        release.save(self.r.dir/'transaction.json', dict(state='published', **status))
+        entries = release.read(self.r.dir/'backup/entries.json')
+        entries[0]['preparation']['files']['user-data'] = '0' * 64
+        release.save(self.r.dir/'backup/entries.json', entries)
+        self.calls.clear()
+        self.r.args.apply = False
+        with self.assertRaisesRegex(ValueError, 'entry checksum'):
+            self.r.rollback()
+        self.assertFalse(any('stop' in c for c in self.calls))
+
+    def test_rollback_preserves_expiration_history_for_older_controllers(self):
+        expired = dict(id='expired-grant', state='expired', token='', expires='2001-01-01T00:00:00Z',
+                       request={'password': ''}, events=[dict(state='expired', time='2001-01-01T00:00:00Z')])
+        installed = dict(id='completed', state='installed', events=[dict(state='installed')])
+        for predecessor, expected in [('0.3.0-alpha.73', 'expired'), ('0.3.0-alpha.72', 'canceled')]:
+            with self.subTest(predecessor=predecessor):
+                self.manifest['previous_version'] = predecessor
+                release.save(self.r.dir/'manifest.json', self.manifest)
+                self.r.running_version.return_value = predecessor
+                self.r.activate()
+                state = release.read(self.r.state)
+                state['jobs'] = [expired, installed]
+                release.save(self.r.state, state)
+                self.r.rollback()
+                restored = release.read(self.r.state)['jobs']
+                self.assertEqual(restored, [dict(expired, state=expected), installed])
+                self.r.idle()
+                if expected == 'canceled':
+                    legacy_terminal = {'installed', 'failed', 'canceled', 'enrolled'}
+                    self.assertTrue(all(j['state'] in legacy_terminal for j in restored))
+
+    def test_rollback_archives_public_retirement_history_before_old_store_writes(self):
+        self.manifest['previous_version'] = '0.3.0-alpha.72'
+        release.save(self.r.dir/'manifest.json', self.manifest)
+        self.r.running_version.return_value = self.manifest['previous_version']
+        self.r.activate()
+        when = '2026-12-08T01:00:00Z'
+        prep = dict(self.entry['preparation'], iso_path='iso/test.iso', prepared_at=when)
+        first = dict(id='a'*24, label='old', iso='test.iso', profile='ubuntu-22.04',
+                     enabled=False, created=when, preparation=prep, retired_at=when)
+        second = dict(first, id='b'*24, label='recent')
+        archive = self.data/'retired-pxe-entries.json'
+        original = {'schema': 1, 'entries': [first]}
+        release.save(archive, original)
+        state = release.read(self.r.state)
+        state['retired_pxe_entries'] = [first, second]
+        release.save(self.r.state, state)
+        self.r.args.apply = False
+        self.r.rollback()
+        self.assertEqual(release.read(archive), original)
+        self.assertEqual(release.read(self.r.state), state)
+        self.r.args.apply = True
+        self.r.rollback()
+        old_state = release.read(self.r.state)
+        self.assertNotIn('retired_pxe_entries', old_state)
+        old_state['jobs'] = [dict(id='new-old-controller-job', state='installed')]
+        release.save(self.r.state, old_state)
+        self.assertEqual(release.read(archive), {'schema': 1, 'entries': [first, second]})
+        self.assertEqual(archive.stat().st_mode & 0o777, self.r.state.stat().st_mode & 0o777)
+
+        # Ambiguity or a private key must fail before switching services or modifying history.
+        self.calls.clear()
+        for entry in (dict(first, iso='changed.iso'), dict(first, token='fixture-private-field')):
+            with self.assertRaisesRegex(ValueError, 'retired PXE archive'):
+                self.r.prepare_rollback_state({'retired_pxe_entries': [entry]}, '0.3.0-alpha.72', apply=True)
+        with self.assertRaisesRegex(ValueError, 'Conflicting'):
+            self.r.prepare_rollback_state({'pxe_entries': [dict(id=first['id'])]}, '0.3.0-alpha.72', apply=True)
+        self.assertFalse(any('stop' in c for c in self.calls))
+        self.assertEqual(release.read(archive), {'schema': 1, 'entries': [first, second]})
 
     def test_publish_and_rollback_preserve_jobs_and_modes(self):
         self.binary.chmod(0o755)
@@ -432,6 +537,34 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(staged['public_url'], 'https://center.example')
         self.assertEqual(release.read(path)['software_dir'], '../tools')
 
+    def test_previously_healthy_ipv6_is_required_to_publish_and_restore(self):
+        self.r.cfg['pxe_ipv6_url'] = 'https://[2001:db8::5]:26080'
+        with mock.patch.object(self.r, 'ipv6_healthy', side_effect=lambda name, version: name == 'controller'):
+            with mock.patch.object(self.r, 'verify_ipv6_health', side_effect=[RuntimeError('lost IPv6'), None]) as verify:
+                with self.assertRaisesRegex(RuntimeError, 'lost IPv6'):
+                    self.r.activate()
+        network = release.read(self.r.dir/'backup/network.json')
+        self.assertEqual(network['healthy_ipv6'], ['controller'])
+        self.assertEqual(verify.call_args_list, [mock.call(network, 'new'), mock.call(network, 'old')])
+        self.assertEqual(self.binary.read_bytes(), b'old binary')
+        self.assertEqual(release.read(self.r.dir/'transaction.json')['state'], 'rolled-back')
+        self.assertNotIn(['systemctl', 'start', 'iventoy.service'], self.calls)
+
+    def test_successful_publication_and_operator_rollback_check_saved_ipv6_channels(self):
+        self.r.cfg.update(pxe_ipv6_url='https://[2001:db8::5]:26080', installer_cache_listen='0.0.0.0:26081',
+                          installer_cache_url='http://192.0.2.5:26081')
+        observed = []
+        def verify(network, version):
+            phase = release.read(self.r.dir/'transaction.json')['state']
+            observed.append((network['healthy_ipv6'], version, phase))
+        with mock.patch.object(self.r, 'ipv6_healthy', side_effect=lambda name, version: name == 'installer-cache'), \
+                mock.patch.object(self.r, 'verify_ipv6_health', side_effect=verify):
+            self.r.activate()
+            self.r.rollback()
+        self.assertEqual(observed, [(['installer-cache'], 'new', 'activating'), (['installer-cache'], 'new', 'activating'),
+                                    (['installer-cache'], 'old', 'rolling-back')])
+        self.assertEqual(release.read(self.r.dir/'transaction.json')['state'], 'rolled-back')
+
     def test_maintenance_reads_active_jobs_from_config_directory(self):
         config = release.read(self.cfg)
         config.update(data_dir='data', iventoy_root='iventoy')
@@ -506,6 +639,61 @@ class Lifecycle(unittest.TestCase):
         self.assertFalse(maintenance.safe_tree(self.r.dir,[self.r.dir/'stage'])[0])
         (self.base/'foreign').mkdir()
         self.assertIn('foreign',maintenance.inventory(self.base,'old0',[],now=2000000)[1])
+
+
+class IPv6Health(unittest.TestCase):
+    def setUp(self):
+        self.r = release.Release.__new__(release.Release)
+        self.r.cfg = dict(pxe_ipv6_url='https://[2001:db8::5]:26080', bootstrap_ca_file='fixture-ca.pem',
+                          installer_cache_listen='0.0.0.0:26081', installer_cache_url='http://192.0.2.5:26081')
+
+    def test_controller_and_cache_verify_their_own_health_responses(self):
+        with mock.patch.object(release.ssl, 'create_default_context') as tls, \
+                mock.patch.object(release.http.client, 'HTTPSConnection') as https, \
+                mock.patch.object(release.http.client, 'HTTPConnection') as http:
+            controller = https.return_value.getresponse.return_value
+            controller.status = 200
+            controller.read.return_value = b'{"status":"ok","version":"alpha.73"}'
+            self.assertTrue(self.r.ipv6_healthy('controller', 'alpha.73'))
+            self.assertFalse(self.r.ipv6_healthy('controller', 'alpha.72'))
+            tls.assert_called_with(cafile='fixture-ca.pem')
+            https.assert_called_with('2001:db8::5', 26080, timeout=2, context=tls.return_value)
+            https.return_value.request.assert_called_with('GET', '/healthz')
+            https.return_value.close.assert_called()
+            cache = http.return_value.getresponse.return_value
+            cache.status = 200
+            cache.read.return_value = b'ventoy-installer-cache\n'
+            self.assertTrue(self.r.ipv6_healthy('installer-cache', 'alpha.73'))
+            http.assert_called_once_with('2001:db8::5', 26081, timeout=2)
+            http.return_value.request.assert_called_once_with('GET', '/healthz')
+            for status, body in [(503, b'ventoy-installer-cache'), (200, b'wrong service')]:
+                cache.status, cache.read.return_value = status, body
+                self.assertFalse(self.r.ipv6_healthy('installer-cache', 'alpha.73'))
+            tls.side_effect = OSError('invalid CA')
+            self.assertFalse(self.r.ipv6_healthy('controller', 'alpha.73'))
+
+    def test_unconfigured_and_previously_unavailable_channels_stay_optional(self):
+        self.r.cfg = {}
+        with mock.patch.object(release.http.client, 'HTTPSConnection') as https, \
+                mock.patch.object(release.http.client, 'HTTPConnection') as http:
+            self.assertFalse(self.r.ipv6_healthy('controller', 'alpha.73'))
+            self.assertFalse(self.r.ipv6_healthy('installer-cache', 'alpha.73'))
+            self.r.cfg['pxe_ipv6_url'] = 'https://[2001:db8::5]:26080'
+            self.assertFalse(self.r.ipv6_healthy('installer-cache', 'alpha.73'))
+            self.r.verify_ipv6_health({}, 'alpha.73')
+            self.r.verify_ipv6_health({'healthy_ipv6': []}, 'alpha.73')
+            https.assert_not_called()
+            http.assert_not_called()
+
+    def test_persistent_loss_fails_and_temporary_loss_retries(self):
+        network = {'healthy_ipv6': ['controller', 'installer-cache']}
+        with mock.patch.object(release.time, 'sleep') as sleep, \
+                mock.patch.object(release.time, 'monotonic', side_effect=[0, 1, 0, 46]), \
+                mock.patch.object(self.r, 'ipv6_healthy', side_effect=[True, False, True, True, False, True]):
+            self.r.verify_ipv6_health(network, 'alpha.73')
+            sleep.assert_called_once_with(1)
+            with self.assertRaisesRegex(RuntimeError, 'IPv6 endpoint unavailable: controller'):
+                self.r.verify_ipv6_health(network, 'alpha.72')
 
 
 if __name__=='__main__':unittest.main()

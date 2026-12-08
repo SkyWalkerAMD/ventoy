@@ -676,6 +676,13 @@ func (s *Server) armJob(w http.ResponseWriter, r *http.Request) {
 		if !confirmation.Erase || confirmation.Name != j.Machine.Name || confirmation.DiskSerial != j.Machine.DiskSerial {
 			return errors.New("请核对节点名和磁盘序列号，并明确同意清空目标盘")
 		}
+		profile, err := resolveProfile(j.Profile, j.OS)
+		if err != nil {
+			return err
+		}
+		if err := s.checkInstallerTrust(profile); err != nil {
+			return err
+		}
 		j.Token = randomID(32)
 		j.Expires = time.Now().UTC().Add(24 * time.Hour)
 		addEvent(j, "ready", "已授权，有效期 24 小时；等待 iVentoy 启动目标机器")

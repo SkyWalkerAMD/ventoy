@@ -10,11 +10,13 @@ import contextlib
 import fcntl
 import getpass
 import glob
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import socket
 import stat
 import subprocess
 import sys
@@ -127,19 +129,134 @@ def check_user(user):
     run(['sudo', '-l', '-U', user, '-u', 'root', '--', root[6]])
 
 
-def effective(user, config=None):
+def ssh_origin():
+    value = os.environ.get('SSH_CONNECTION')
+    # sudo can drop SSH_CONNECTION. The originating login shell still has the
+    # value that sshd supplied on exec. Read only this field from its ancestry.
+    pid = os.getppid()
+    while not value and pid > 1:
+        proc = Path('/proc') / str(pid)
+        try:
+            for field in (proc / 'environ').read_bytes().split(b'\0'):
+                if field.startswith(b'SSH_CONNECTION='):
+                    value = os.fsdecode(field.partition(b'=')[2])
+                    break
+            parent = re.search(r'^PPid:\s*(\d+)$', (proc / 'status').read_text(), re.M)
+        except OSError:
+            break
+        if not parent or int(parent[1]) == pid:
+            break
+        pid = int(parent[1])
+    if not value:
+        return None
+    try:
+        remote, sport, local, port = value.split()
+        if not (0 < int(sport) < 65536 and 0 < int(port) < 65536):
+            raise ValueError()
+        return str(ipaddress.ip_address(remote.split('%')[0])), str(ipaddress.ip_address(local.split('%')[0])), int(port)
+    except ValueError:
+        raise PolicyError('Cannot identify this SSH connection. Keep the current administrator session open.')
+
+
+def client_hostname(address):
+    try:
+        host = socket.gethostbyaddr(address)[0].lower().rstrip('.')
+        if re.fullmatch(r'[a-z0-9_.-]+', host) and any(
+                ipaddress.ip_address(item[4][0].split('%')[0]) == ipaddress.ip_address(address)
+                for item in socket.getaddrinfo(host, None)):
+            return host
+    except (OSError, ValueError):
+        pass
+    return address
+
+
+def effective(user, config=None, origin=None, host=None):
     args = ['/usr/sbin/sshd', '-T']
     if config is not None:
         args += ['-f', str(config)]
-    args += ['-C', 'user={},host=localhost,addr=127.0.0.1'.format(user)]
-    return dict(line.split(None, 1) for line in run(args).splitlines() if ' ' in line)
+    connection = 'user={},host=localhost,addr=127.0.0.1'.format(user)
+    if origin:
+        remote, local, port = origin
+        connection = 'user={},host={},addr={},laddr={},lport={}'.format(user, host or remote, remote, local, port)
+    options = {}
+    for line in run(args + ['-C', connection]).splitlines():
+        if ' ' in line:
+            key, value = line.split(None, 1)
+            if key in ('allowusers', 'denyusers', 'allowgroups', 'denygroups') and key in options:
+                value = options[key] + ' ' + value
+            options[key] = value
+    return options
 
 
-def check_match_overrides(config):
+def name_matches(value, pattern):
+    return re.fullmatch(re.escape(pattern).replace(r'\*', '.*').replace(r'\?', '.'), value) is not None
+
+
+def pattern_list_matches(value, patterns):
+    parts = patterns.split(',')
+    return (any(name_matches(value, p) for p in parts if not p.startswith('!')) and
+            not any(name_matches(value, p[1:]) for p in parts if p.startswith('!')))
+
+
+def host_matches(address, host, patterns):
+    match = False
+    for part in patterns.split(','):
+        pattern = part.lstrip('!')
+        if '/' in pattern:
+            try:
+                yes = ipaddress.ip_address(address) in ipaddress.ip_network(pattern, strict=False)
+            except ValueError:
+                raise PolicyError('Cannot verify a host network in the SSH account access list.')
+        else:
+            yes = name_matches(address, pattern) or name_matches(host.lower(), pattern.lower())
+        if yes and part.startswith('!'):
+            return False
+        match |= yes
+    return match
+
+
+def check_user_rules(user, options, address=None, host=None):
+    for key in ('denyusers', 'allowusers', 'denygroups', 'allowgroups'):
+        if not options.get(key):
+            continue
+        allow = key.startswith('allow')
+        names = run(['id', '-Gn', user]).split() if key.endswith('groups') else [user]
+        matched = False
+        uncertain = False
+        for item in options[key].split():
+            selector, sep, hosts = item.partition('@') if key.endswith('users') else (item, '', '')
+            matches = pattern_list_matches if key.endswith('groups') else name_matches
+            if not any(matches(name, selector) for name in names):
+                continue
+            if sep and address is None and hosts != '*':
+                uncertain = True
+            elif not sep or hosts == '*' or host_matches(address, host, hosts):
+                matched = True
+        if (allow and not matched) or (not allow and (matched or uncertain)):
+            raise PolicyError('SSH {} does not establish access for {} from the management client.'.format(key, user))
+
+
+def check_recovery_origin(user, config, selected, origin):
+    if not origin:
+        check_user_rules(user, selected)
+        return
+    remote = origin[0]
+    host = client_hostname(remote) if selected.get('usedns') == 'yes' else remote
+    external = effective(user, config, origin, host)
+    check_user_rules(user, external, remote, host)
+    methods = external.get('authenticationmethods', 'any').split()
+    if (external.get('passwordauthentication') != 'yes' or not set(methods).intersection(('any', 'password')) or
+            external.get('refuseconnection') == 'yes' or external.get('maxsessions') == '0' or
+            any(external.get(key) != selected.get(key) and external.get(key, 'none') != 'none'
+                for key in ('forcecommand', 'chrootdirectory'))):
+        raise PolicyError('SSH policy for the management client does not allow the verified password and maintenance shell.')
+
+
+def check_match_overrides(config, unknown_source_user=None):
     # A global setting can be overridden by a Match/Include applying only to a
     # remote subnet, invisible in a localhost login probe. Refuse such competing
     # root permissions instead of claiming every root SSH login is disabled.
-    def visit(path, in_match=False, stack=()):
+    def visit(path, in_match=False, source_match=False, stack=()):
         resolved = path.resolve()
         if resolved in stack or len(stack) >= 16:
             raise PolicyError('Recursive SSH Include requires manual review.')
@@ -150,15 +267,30 @@ def check_match_overrides(config):
             keyword = words[0].lower()
             if keyword == 'match':
                 in_match = True
+                criteria = dict(zip((s.lower() for s in words[1::2]), words[2::2]))
+                source_match = bool(unknown_source_user and set(criteria).intersection(('address', 'host', 'localaddress', 'localport', 'rdomain')))
+                for key in ('user', 'group'):
+                    if not source_match or key not in criteria:
+                        continue
+                    names = [unknown_source_user] if key == 'user' else run(['id', '-Gn', unknown_source_user]).split()
+                    source_match = any(pattern_list_matches(name, criteria[key]) for name in names)
             elif keyword == 'include':
                 for pattern in words[1:]:
                     if not os.path.isabs(pattern):
                         pattern = '/etc/ssh/' + pattern
                     for name in sorted(glob.glob(pattern)):
-                        in_match = visit(Path(name), in_match, stack + (resolved,))
+                        in_match, source_match = visit(Path(name), in_match, source_match, stack + (resolved,))
             elif keyword == 'permitrootlogin' and in_match and words[1:] != ['no']:
                 raise PolicyError('An SSH Match block permits root login. Remove that override before restoring user-only login.')
-        return in_match
+            elif source_match:
+                if keyword in ('allowusers', 'denyusers', 'allowgroups', 'denygroups'):
+                    check_user_rules(unknown_source_user, {keyword: ' '.join(words[1:])})
+                if ((keyword == 'passwordauthentication' and words[1:] == ['no']) or
+                    (keyword == 'authenticationmethods' and not set(words[1:]).intersection(('any', 'password'))) or
+                    (keyword in ('chrootdirectory', 'forcecommand') and words[1:] != ['none']) or
+                    (keyword == 'refuseconnection' and words[1:] == ['yes']) or (keyword == 'maxsessions' and words[1:] == ['0'])):
+                    raise PolicyError('Source-specific SSH access requires verification from the management SSH session.')
+        return in_match, source_match
     visit(config)
 
 
@@ -198,33 +330,35 @@ def check_listener():
             raise PolicyError('The socket-activated SSH daemon is not healthy.')
 
 
-def check_ssh(user, config=None, restricted=True):
+def check_ssh(user, config=None, restricted=True, recovery=False, origin=None):
     prepare_ssh_runtime()
     args = ['/usr/sbin/sshd', '-t']
     if config is not None:
         args += ['-f', str(config)]
     run(args)
     if restricted:
-        check_match_overrides(CONFIG if config is None else config)
+        check_match_overrides(CONFIG if config is None else config, user if recovery and not origin else None)
     if restricted and effective('root', config).get('permitrootlogin') != 'no':
         raise PolicyError('Effective root SSH policy is not disabled (check Match overrides).')
     selected = effective(user, config)
     if selected.get('passwordauthentication') != 'yes':
         raise PolicyError('Ordinary user SSH password authentication must already be enabled.')
+    if recovery:
+        check_recovery_origin(user, config, selected, origin)
     port = selected.get('port', '')
     if not port.isdigit() or not 0 < int(port) < 65536:
         raise PolicyError('Cannot determine the local SSH port.')
     return port
 
 
-def check(policy=None):
+def check(policy=None, recovery=False, origin=None):
     policy = saved_policy() if policy is None else policy
     if policy is None:
         print('LOGIN_MODE: no user-only policy selected; installation defaults are unchanged.')
         return
     check_user(policy['user'])
     check_listener()
-    check_ssh(policy['user'])
+    check_ssh(policy['user'], recovery=recovery, origin=origin)
     if not shadow('root').startswith(('!', '*')):
         raise PolicyError('Root console password is not locked.')
     print('USER_LOGIN_CONFIG_VERIFIED: user={}; root SSH disabled; root console password locked; sudo policy present.'.format(policy['user']))
@@ -288,7 +422,8 @@ def restore(user):
     # Fail before any account/SSH changes when a recovery login is unavailable.
     check_user(user)
     check_listener()
-    port = check_ssh(user, restricted=False)
+    origin = ssh_origin()
+    port = check_ssh(user, restricted=False, recovery=True, origin=origin)
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise PolicyError('Run this action in an interactive terminal to verify the ordinary user password.')
     print('Selected login account: {}. New logins will use this account, then sudo -i.'.format(user))
@@ -310,7 +445,7 @@ def restore(user):
         os.close(fd)
         try:
             Path(temp).write_bytes(new)
-            check_ssh(user, Path(temp))
+            check_ssh(user, Path(temp), recovery=True, origin=origin)
         finally:
             os.unlink(temp)
         backup = Path(tempfile.mkdtemp(prefix='login-backup.', dir=str(STATE)))
@@ -340,7 +475,7 @@ def restore(user):
                 locked = True
                 run(['usermod', '--lock', 'root'])
             run(['systemctl', 'reload', 'ssh.service'])
-            check(policy)
+            check(policy, recovery=True, origin=origin)
             # HUP reload can return before sshd has re-execed. Require a fresh
             # ordinary-user login and sudo after the lock, with bounded retries.
             for attempt in range(3):

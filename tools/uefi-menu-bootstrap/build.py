@@ -107,7 +107,8 @@ def build(args):
     source, base, output = (p.resolve() for p in (args.ipxe_source, args.base_iso, args.output))
     if output.exists():
         raise ValueError('output directory already exists; choose a new directory')
-    if not re.fullmatch(r'[0-9a-fA-F]{64}', args.base_iso_sha256) or digest(base) != args.base_iso_sha256.lower():
+    if (not base.is_file() or not re.fullmatch(r'[0-9a-fA-F]{64}', args.base_iso_sha256)
+            or digest(base) != args.base_iso_sha256.lower()):
         raise ValueError('base ISO SHA256 mismatch')
     # EMBED is later expanded in upstream Make recipes, not only subprocess argv.
     if any(not re.fullmatch(r'/[A-Za-z0-9_./-]+', str(path)) for path in (source, output)):

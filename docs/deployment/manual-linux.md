@@ -41,7 +41,7 @@ alpha.24 的普通 ISO 预置依赖 iVentoy 的注入绑定。alpha.25 的 E610 
 
 alpha.33 起，首次执行新版 setup 会补齐 `user` 账户和 sudo 权限，并设置 user/root 初始密码；旧版 admin 及其文件保留。root 的密码同时用于系统控制台和 SSH，不改变 BMC 网页账户。新版已完成账户配置后再次运行不会重置用户后来修改的密码；`--keep-passwords` 保留已有密码。
 
-交互式完整 setup 开始时先询问主机名，再直接提示输入新 root 密码。按 Enter 保留当前密码。输入新密码后需要再次确认，密码字符不回显。输入和确认各有 120 秒，超时则保留当前密码。完成账户配置后应用新密码。`--keep-passwords` 和普通用户登录模式会跳过改密提示。
+交互式完整 setup 开始时先询问主机名，再提示输入新 root 密码。首次安装时按 Enter 也会保留现有 root 密码，普通 `user` 账户仍按首次安装策略配置。输入和确认各有 120 秒，超时会保留当前密码。如果保留的是已锁定的 root 账户，直接登录验证会要求先设置可用密码。输入的新密码会在账户配置阶段应用并通过本机 SSH 验证。若验证中断，请重新运行交互式 setup 输入密码或明确选择保留。`--keep-passwords` 和普通用户登录模式会跳过改密提示。
 
 完整 setup 会安装 Bash 补全。重新登录 Bash，或在当前 Bash 执行 `source /etc/profile.d/ventoy-setup-completion.sh`，然后输入 `./ventoy-linux-setup.run --` 并按 Tab。匹配的大文件下载会显示已传输量和百分比，软件包安装会显示包管理器的进度。
 
@@ -77,6 +77,8 @@ sudo journalctl -u ventoy-manual-init.service
 ```
 
 `--check` 的独立结果写入 `system-check-status`，成功时输出 `SYSTEM_CHECK_VERIFIED`。完整安装结果在 `status` 中，只有系统检查和本次请求的账户、软件操作都成功才会写入 `verified`。退出码 3 表示仍有待办，例如驱动重启、证书注册或 DHCP 租约。已安装服务在以后每次启动继续处理和检查。没有 E610 时输出 `E610_NOT_PRESENT`。
+
+完整执行成功后，`payload_sha256` 记录已验证的包内 `SHA256SUMS` 文件摘要，`runner_sha256` 记录提供该配置的整份 `.run` 文件摘要。单独下载中心新包会保留上次实际应用的摘要。直接用原始 tar 包执行时只可关联配置内容，`runner_sha256` 显示 `unknown`。旧版本的成功记录缺少这项关联信息。
 
 alpha.32 将用户请求的软件安装与这些待完成检查分开：例如启动网卡已联网、附加网卡尚未取得 DHCP 地址时，仍会安装中心软件。软件安装结果单独输出；系统检查仍未完成时继续报告 `PENDING`，不会把附加网卡误报为已获得地址。软件下载或安装失败保留重试请求，`--check` 只检查系统、不触发软件安装。
 

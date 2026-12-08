@@ -120,10 +120,15 @@ The comparison checks two distinct boots of the same node and installation attem
 and the recorded DHCP, SSH and update-policy settings. Add `--require-setup` to
 require completed setup on both boots.
 
-Each v2 snapshot hashes the actual setup runner and records the expected checksum
-from its sidecar. Both boots must have matching, verified hashes. Historical v1
-snapshots remain readable. A fresh snapshot is needed for checksum verification
-because v1 recorded only the sidecar.
+Each v3 snapshot records the SHA-256 of the preloaded runner, its sidecar checksum,
+and the runner and payload digests recorded by the last successful full setup.
+Both boots must have matching, verified runner hashes. With `--require-setup`,
+the applied runner must match that file on each boot, with the same applied
+payload across both boots. Downloading a new runner leaves the previous
+application record intact. Historical v1 and v2 snapshots remain readable.
+Version 1 recorded only the sidecar. Version 2 measured the runner and can
+support a two-boot comparison without `--require-setup`. To prove that the
+current runner was applied, collect v3 evidence after full setup.
 
 Use `--ipv6-only` to check installed-system addresses on both boots. Record the
 actual PXE transport, SSH/KVM login and disk-size checks separately. For the

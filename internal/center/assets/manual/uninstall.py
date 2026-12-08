@@ -190,7 +190,7 @@ def uninstall(args):
     # A same-release reinstall must reapply and check what uninstall removes.
     # Keep account ownership and login policy across reinstalls.
     for name in ('configured', 'configuration-release', 'applied-version', 'system-check-status',
-                 'software-request', 'root-password-pending', 'hostname-pending', 'offline', 'keep-passwords'):
+                 'software-request', 'root-password-pending', 'hostname-pending', 'runner-request', 'offline', 'keep-passwords'):
         unlink(os.path.join(state, name))
     remove_units(('ventoy-manual-init.service', 'ventoy-fyhoc-unlock.service',
                   'ventoy-install-report.timer', 'ventoy-install-report.service'))

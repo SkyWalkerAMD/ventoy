@@ -286,9 +286,14 @@ func TestBootReportIDPreservesStateChanges(t *testing.T) {
 }
 
 func TestReportRetentionPrefersFailuresAndDeduplicatesResults(t *testing.T) {
-	s := fixture(t)
+	s, entry := pxeFixture(t, "rocky-9")
 	dir := filepath.Join(s.config.DataDir, "installation-reports")
 	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// A valid report can exceed 256 KiB on disk due to JSON escaping.
+	large, err := json.Marshal(InstallationReport{Kind: "result", Text: strings.Repeat(">", 50<<10)})
+	if err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 500; i++ {
@@ -297,7 +302,11 @@ func TestReportRetentionPrefersFailuresAndDeduplicatesResults(t *testing.T) {
 			kind = "failure"
 		}
 		file := filepath.Join(dir, fmt.Sprintf("%032x.json", i))
-		if err := os.WriteFile(file, []byte(fmt.Sprintf(`{"kind":"%s"}`, kind)), 0600); err != nil {
+		body := []byte(fmt.Sprintf(`{"kind":"%s"}`, kind))
+		if i == 2 {
+			body = large
+		}
+		if err := os.WriteFile(file, body, 0600); err != nil {
 			t.Fatal(err)
 		}
 		old := time.Now().Add(time.Duration(i-500) * time.Hour)
@@ -319,16 +328,16 @@ func TestReportRetentionPrefersFailuresAndDeduplicatesResults(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(acceptanceDir, randomID(16)+".json"), record, 0600); err != nil {
 		t.Fatal(err)
 	}
-	submit := func() *httptest.ResponseRecorder {
-		r := httptest.NewRequest("POST", "/diagnostics/v1/report", strings.NewReader("VC_META node_id=qa-node\nVC_META boot_id=qa-boot\nBooted installed system: host\n"))
+	submit := func(boot string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/diagnostics/v1/report", strings.NewReader("VC_META node_id=qa-node\nVC_META boot_id="+boot+"\nBooted installed system: host\n"))
 		r.Header.Set("Authorization", "Bearer "+s.diagnosticToken())
 		r.Header.Set("X-Ventoy-Report-Kind", "result")
 		w := httptest.NewRecorder()
 		s.Handler().ServeHTTP(w, r)
 		return w
 	}
-	mustCode(t, submit(), 201)
-	mustCode(t, submit(), 200)
+	mustCode(t, submit("qa-boot"), 201)
+	mustCode(t, submit("qa-boot"), 200)
 	if _, err := os.Stat(filepath.Join(dir, fmt.Sprintf("%032x.json", 0))); err != nil {
 		t.Fatal("oldest failure was evicted", err)
 	}
@@ -339,6 +348,17 @@ func TestReportRetentionPrefersFailuresAndDeduplicatesResults(t *testing.T) {
 	mustCode(t, w, 200)
 	if w.Body.String() != `{"kind":"result"}` {
 		t.Fatalf("archived evidence changed: %s", w.Body.String())
+	}
+	// Register the next oldest report after the historical index is loaded.
+	id := fmt.Sprintf("%032x", 2)
+	a := AcceptanceRecord{EntryID: entry.ID, Release: Version, Mode: "automatic", Platform: "VM", Storage: "single", Node: "qa-node", Result: "failed", Reports: []string{id}}
+	mustCode(t, request(s, "POST", "/api/acceptance", s.admin, a), 201)
+	s.lastReport = time.Time{}
+	mustCode(t, submit("qa-second-boot"), 201)
+	w = request(s, "GET", "/api/installation-reports/"+id, s.admin, nil)
+	mustCode(t, w, 200)
+	if w.Body.String() != string(large) {
+		t.Fatal("large referenced evidence was changed or truncated")
 	}
 }
 

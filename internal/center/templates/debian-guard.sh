@@ -13,7 +13,7 @@ for nic in /sys/class/net/*/address; do
 done
 [ "$matched" -eq 1 ] || { echo 'MAC mismatch' >&2; exit 1; }
 udevadm settle
-command -v blkid >/dev/null
+anna-install util-linux-udeb
 {{if .StorageGuard}}anna-install lvm2-udeb mdadm-udeb
 {{.StorageGuard}}
 {{else}}{{template "storage-probe.sh" .}}
@@ -39,7 +39,8 @@ properties=$(udevadm info --query=property --path="/sys/block/$disk")
 [ "$(vc_disk_location "/sys/block/$disk" "$properties" '')" = internal ] || { echo 'External or unverified target rejected' >&2; exit 1; }
 [ "$(cat "/sys/block/$disk/ro")" = 0 ] && [ "$(cat "/sys/block/$disk/removable")" = 0 ] || { echo 'Read-only or removable target rejected' >&2; exit 1; }
 for node in "/sys/block/$disk" /sys/block/"$disk"/"$disk"*; do
-    [ -r "$node/dev" ] || continue
+    [ "$node" = "/sys/block/$disk" ] || [ -f "$node/partition" ] || continue
+    [ -r "$node/dev" ] || { echo 'Cannot verify storage device' >&2; exit 1; }
     minor=$(cat "$node/dev")
     while read -r mount_id parent_id mounted_dev mount_rest; do
         if [ "$mounted_dev" = "$minor" ]; then

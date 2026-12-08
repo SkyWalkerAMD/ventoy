@@ -8,6 +8,7 @@ import errno
 import io
 import os
 from pathlib import Path
+import re
 import select
 import shlex
 import subprocess
@@ -15,6 +16,8 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 if sys.platform != 'linux':
     print('SKIP: Linux existing-node upgrade tests')
@@ -24,10 +27,11 @@ import pty
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / 'internal/center/assets'
 LAUNCHER = (ASSETS / 'manual-launcher.sh').read_text().replace(
-    "[[ $EUID == 0 ]] || { echo 'Run with root or sudo.' >&2; exit 1; }", ':')
+    "[[ $EUID == 0 ]] || { echo 'Run with root or sudo.' >&2; exit 1; }", ':').replace(
+    '/var/tmp/ventoy-manual.XXXXXXXX', '"$UPGRADE_FIXTURE/launcher.XXXXXXXX"')
 
 
-def bundle(version):
+def bundle(version, payload=None):
     # Only the root ownership check is modeled for unprivileged CI fixtures.
     updater = (ASSETS / 'manual/setup-release.py').read_text().replace(
         'from software import Client, HERE', '''from software import Client, HERE
@@ -65,6 +69,10 @@ class Client:
         'install.sh': '#!/bin/bash\nprintf "%s\\n" ' + shlex.quote(version) + ' "$@" >> "$UPGRADE_FIXTURE/applied"\nexit "${APPLY_RC:-0}"\n',
         'root-password.sh': '#!/bin/bash\nexit 99\n',
     }
+    if payload:
+        files.update(payload)
+    files['SHA256SUMS'] = ''.join(hashlib.sha256(files[name].encode()).hexdigest() + '  ' + name + '\n'
+                                  for name in sorted(files) if name != 'SHA256SUMS')
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode='w:gz') as archive:
         for name, text in files.items():
@@ -149,7 +157,7 @@ class InstalledMigration(unittest.TestCase):
         self.bin = self.root / 'bin'
         self.bin.mkdir()
         self.env = dict(os.environ, MIGRATION_FIXTURE=str(self.root), PATH=str(self.bin) + ':' + os.environ['PATH'])
-        for key in ('BASH_ENV', 'ENV', 'FAIL_POLICY'):
+        for key in ('BASH_ENV', 'ENV', 'FAIL_POLICY', 'VENTOY_SETUP_RUNNER_IDENTITY'):
             self.env.pop(key, None)
         for name, value in [('configured', ''), ('accounts-set', 'user\n'), ('offline', '0\n'),
                             ('keep-passwords', '0\n'), ('software-request', '0\n')]:
@@ -339,6 +347,44 @@ esac
         self.assertTrue((self.state / 'status').read_text().startswith('verified '))
         self.assertEqual((self.state / 'software-request').read_text(), '0\n')
 
+    def test_verified_runner_identity_advances_only_after_complete_application(self):
+        def runner_bytes(version):
+            self.release(version)
+            return bundle(version, {p.name: p.read_text() for p in self.here.iterdir() if p.is_file()})
+        self.env['UPGRADE_FIXTURE'] = str(self.root)
+        runner = self.root / 'setup.run'
+        old, new = runner_bytes('old'), runner_bytes('new')
+        runner.write_bytes(old)
+        runner.chmod(0o700)
+        (self.root / 'center.run').write_bytes(new)
+        def run(*args):
+            return subprocess.run(['bash', str(runner), *args], env=self.env, capture_output=True, text=True, timeout=20)
+        result = run('--apply', '--offline')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        status = self.state / 'status'
+        old_receipt = status.read_text()
+        self.assertIn('payload_sha256=' + (self.state / 'configuration-release').read_text().strip(), old_receipt)
+        self.assertIn('runner_sha256=' + hashlib.sha256(old).hexdigest(), old_receipt)
+        result = run('--update-setup')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(runner.read_bytes(), new)
+        self.assertEqual(status.read_text(), old_receipt)
+        self.assertNotEqual(run('--check').returncode, 0)
+        self.assertEqual(status.read_text(), old_receipt)
+        self.env['FAIL_POLICY'] = '--check'
+        self.assertNotEqual(run('--apply', '--offline').returncode, 0)
+        self.assertTrue(status.read_text().startswith('failed '))
+        self.env.pop('FAIL_POLICY')
+        # Model the service continuing after a boot. The .run is gone from
+        # the execution path and only the verified, installed payload runs.
+        result = subprocess.run(['bash', str(self.root / 'opt/ventoy-manual/current/install.sh'), '--resume'],
+                                env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('runner_sha256=' + hashlib.sha256(new).hexdigest(), status.read_text())
+        self.assertIn('payload_sha256=' + (self.state / 'configuration-release').read_text().strip(), status.read_text())
+        self.assertEqual(self.resume('--apply', '--offline').returncode, 0)
+        self.assertIn('runner_sha256=unknown', status.read_text())
+
     def remove_helper(self):
         result = subprocess.run(['bash', str(self.here / 'safe-server-init-file.sh'), '--remove', str(self.state),
                                  str(self.here / 'safe-server-init.sh'), str(self.root / 'sbin/safe-server-init')],
@@ -387,6 +433,48 @@ esac
         self.assertEqual(self.resume().returncode, 0)
         self.remove_helper()
         self.assertEqual(path.read_bytes(), b'#!/bin/sh\n# operator modification\n')
+
+    def test_confirmed_uninstall_then_reinstall_same_runner(self):
+        result = self.resume('--apply', '--offline')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        command = self.root / 'sbin/safe-server-init'
+        shadow = self.root / 'uninstall-root'
+        (shadow / 'root').mkdir(parents=True)
+        mapping = {
+            '/var/lib/ventoy-center/manual-init': str(self.state),
+            '/usr/local/sbin/safe-server-init': str(command),
+            '/opt/ventoy-manual': str(self.root / 'opt/ventoy-manual'),
+            '/etc/systemd/system/': str(self.root / 'systemd') + '/',
+        }
+        source = (ASSETS / 'manual/uninstall.py').read_text()
+        source = re.sub(r"""(['"])(/(?:etc|root|opt|usr|var)(?:/[^'"]*)?)\1""",
+                        lambda m: repr(mapping.get(m[2], str(shadow) + m[2])), source)
+        def run(args, echo=False):
+            if args[0] == 'systemctl':
+                return ''
+            self.assertEqual(args, ['bash', str(self.here / 'safe-server-init-file.sh'), '--remove',
+                                    str(self.state), str(self.here / 'safe-server-init.sh'), str(command)])
+            subprocess.run(args, env=self.env, check=True, capture_output=True, timeout=10)
+        software = SimpleNamespace(HERE=str(self.here), STATE=str(shadow / 'software'), ARCHIVES=str(shadow / 'archives'),
+                                   target=lambda: {'os': 'rocky'}, installed=lambda family: {},
+                                   read_state=lambda name, default: default, run=run)
+        namespace = {'__name__': 'uninstall_fixture'}
+        with patch.dict(sys.modules, {'software': software}):
+            exec(compile(source, 'uninstall.py', 'exec'), namespace)
+        data_in, data_out = io.StringIO('yes\nyes\n'), io.StringIO()
+        with patch.object(sys, 'stdin', data_in), patch.object(sys, 'stdout', data_out), \
+             patch.object(data_in, 'isatty', return_value=True), patch.object(data_out, 'isatty', return_value=True):
+            for _ in range(2):
+                namespace['uninstall'](SimpleNamespace(login_user=None, include_legacy_packages=False, runner=''))
+                self.assertEqual((self.state / 'status').read_text(), 'uninstalled\n')
+                self.assertFalse(command.exists())
+                for name in ('configured', 'applied-version', 'configuration-release', 'system-check-status'):
+                    self.assertFalse((self.state / name).exists(), name)
+                self.assertEqual((self.state / 'accounts-set').read_text(), 'user\n')
+        result = self.resume('--apply', '--offline')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(command.is_file())
+        self.assertTrue((self.state / 'status').read_text().startswith('verified '))
 
     def test_failed_apply_and_failed_verification_retry_migration(self):
         for stage in ('--apply', '--check'):

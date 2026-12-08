@@ -223,7 +223,11 @@ func (s *Server) savePXEEntry(w http.ResponseWriter, r *http.Request) {
 		if previous != nil && previous.Preparation == nil {
 			e.ID, e.Token, e.Created = previous.ID, previous.Token, previous.Created
 		} else {
-			e.ID, e.Token, e.Created = randomID(12), randomID(32), time.Now().UTC()
+			e.ID = randomID(12)
+			if findPXEEntry(st, e.ID) != nil || slices.ContainsFunc(st.RetiredPXEEntries, func(old RetiredPXEEntry) bool { return old.ID == e.ID }) {
+				return errors.New("入口编号已使用，请重试")
+			}
+			e.Token, e.Created = randomID(32), time.Now().UTC()
 		}
 		if previous == nil {
 			st.PXEEntries = append(st.PXEEntries, e)

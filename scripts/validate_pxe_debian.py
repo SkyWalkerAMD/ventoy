@@ -22,12 +22,13 @@ def check_debian_client(wrapper):
     source = debian_client_source(wrapper)
     if os.name == "nt":
         return
-    for scenario in ("single", "xfs", "bad-fs", "cancel-fs", "usb", "multiple", "second-blocked", "unknown", "fc-path", "fc-udev", "multipath", "probe-error", "probe-ambiguous", "btrfs-single", "btrfs-multi", "no-disk", "late-disk", "unsupported-storage", "mounted", "swap", "swap-mounted", "swap-readonly", "swap-cancel", "readonly", "raid", "preset", "changed", "mismatch", "select-second", "bad-choice", "cancel", "blank", "blocked-choice", "local-changed", "local-mismatch", "legacy-multiple", "no-stty", "raid-pair", "raid-duplicate", "raid-cancel", "raid-small", "raid-readonly", "single-rebuild", "rebuild-cancel", "rebuild-changed", "rebuild-usb", "slow-choice", "auth-changed", "install-unreachable"):
+    for scenario in ("single", "xfs", "bad-fs", "cancel-fs", "usb", "multiple", "second-blocked", "unknown", "fc-path", "fc-udev", "multipath", "busybox-blkid", "probe-empty-zero", "probe-error", "probe-ambiguous", "btrfs-single", "btrfs-multi", "no-disk", "late-disk", "unsupported-storage", "mounted", "swap", "swap-mounted", "swap-readonly", "swap-cancel", "readonly", "raid", "preset", "changed", "mismatch", "select-second", "bad-choice", "cancel", "blank", "blocked-choice", "local-changed", "local-mismatch", "legacy-multiple", "no-stty", "raid-pair", "raid-duplicate", "raid-cancel", "raid-small", "raid-readonly", "single-rebuild", "rebuild-cancel", "rebuild-changed", "rebuild-usb", "slow-choice", "auth-changed", "install-unreachable"):
         with tempfile.TemporaryDirectory(prefix="vc-debian-") as directory:
             root = Path(directory)
             devices = root / "devices/pci0000:00"
             blocks = root / "sys/block"
             blocks.mkdir(parents=True)
+            (root/'dev').mkdir()
             proc = root / "proc/self"
             proc.mkdir(parents=True)
             (proc / "mountinfo").write_text("")
@@ -45,6 +46,7 @@ def check_debian_client(wrapper):
                 for field, value in {"size":"268435456", "dev":"8:0" if name == "sda" else "8:16", "removable":"1" if external else "0", "ro":"0", "serial":serial}.items():
                     (p / field).write_text(value+"\n")
                 (blocks / name).symlink_to(p)
+                (root/'dev'/name).touch()
                 return p
             first = disk("sda", "FIRST")
             if scenario in ("no-disk", "late-disk"):
@@ -71,7 +73,10 @@ def check_debian_client(wrapper):
                 "udevadm":'''case "$1" in settle) exit 0;; esac
 echo 'ID_MODEL=Model "quoted"'
 case "$SCENARIO" in fc-udev) echo ID_BUS=scsi; echo ID_PATH=pci-0000:01:00.0-fc-0x50-lun-0;; multipath) echo DM_MULTIPATH_DEVICE_PATH=1;; *) echo ID_BUS=ata;; esac''',
-                "blkid":'''case "$SCENARIO" in probe-error) exit 4;; probe-ambiguous) exit 8;; btrfs-*) echo btrfs;; unsupported-storage) echo isw_raid_member;; raid) echo linux_raid_member;; single-rebuild|rebuild-*) for arg; do last=$arg; done; case "$last" in */sda) echo LVM2_member;; esac;; esac''',
+                "blkid":'''[ "$SCENARIO" != busybox-blkid ] || exit 0
+[ "$1" != -V ] || { echo 'blkid from util-linux 2.33'; exit 0; }
+if [ "$2" = -i ]; then test "$SCENARIO" = probe-empty-zero || echo LOGICAL_SECTOR_SIZE=512; exit 0; fi
+case "$SCENARIO" in probe-error) exit 4;; probe-ambiguous) exit 8;; btrfs-*) echo btrfs;; unsupported-storage) echo isw_raid_member;; raid) echo linux_raid_member;; single-rebuild|rebuild-*) for arg; do last=$arg; done; case "$last" in */sda) echo LVM2_member;; esac;; esac''',
                 "btrfs":'''if [ "$1" = filesystem ]; then printf 'Total devices 1 FS bytes used 0\\n  devid 1 size 512 used 0 path %s\\n' "$4"; exit 0; fi
 echo 'flags 0x1'; echo 'csum 0x123 [match]'
 if [ "$SCENARIO" = btrfs-single ]; then echo 'num_devices 1'; else echo 'num_devices 2'; fi''',
@@ -112,6 +117,8 @@ fi''',
             for name, content in commands.items():
                 p=bindir/name;p.write_text("#!/bin/sh\n"+content+"\n");p.chmod(0o755)
             script = source.replace("/sys/", str(root/"sys")+"/").replace("/proc/",str(root/"proc")+"/")
+            script=script.replace('/usr/sbin/blkid',str(bindir/'blkid')).replace('/sbin/blkid',str(bindir/'blkid'))
+            script=script.replace('vc_storage_signature "$dev"', 'vc_storage_signature "$ROOT/dev/${node##*/}"').replace('[ -b "$vc_dev" ]', '[ -f "$vc_dev" ]')
             # Keep all temporary files in the disposable fixture; no disks or network are used.
             script=script.replace("/tmp/ventoy-pxe.XXXXXX",str(root/"work.XXXXXX"))
             script=script.replace("test -s \"$work/ca.crt\"", ":")
@@ -145,6 +152,10 @@ fi''',
             (root/'original-input').write_text('preserved-input\n')
             runner='exec 3>"$ROOT/protocol" 4<"$ROOT/original-input" 5>"$ROOT/original-output" 6>"$ROOT/original-error"; exec /bin/sh "$ROOT/client.sh"'
             result=subprocess.run(['/bin/sh','-c',runner],text=True,capture_output=True,env=env,timeout=15)
+            if scenario == 'busybox-blkid':
+                assert result.returncode != 0 and 'lacks util-linux blkid' in result.stderr, result
+                assert not (root/'discover.json').exists() and not (root/'guard-passed').exists()
+                continue
             if scenario in ('no-disk', 'unknown', 'fc-path', 'fc-udev', 'multipath'):
                 assert result.returncode != 0 and 'controller driver' in result.stderr, result
                 assert not (root/'discover.json').exists() and not (root/'guard-passed').exists()
@@ -158,7 +169,7 @@ fi''',
                 assert 'installation authorization failed' in result.stderr, result
             if scenario == 'unsupported-storage':
                 assert 'Unsupported storage metadata: isw_raid_member' in result.stderr
-            if scenario in ('probe-error', 'probe-ambiguous'):
+            if scenario in ('probe-error', 'probe-ambiguous', 'probe-empty-zero'):
                 assert inv['disks'][0]['blocked'] == 'Cannot verify storage signatures'
             if scenario == 'btrfs-multi':
                 assert inv['disks'][0]['blocked'] == 'Unsupported storage metadata: btrfs'

@@ -9,6 +9,7 @@ permissions:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2022]
     runs-on: ${{ matrix.os }}
@@ -27,12 +28,16 @@ jobs:
         env:
           VENTOY_TEST_OUTPUT: ${{ runner.temp }}/ventoy-template-fixtures
       - name: Parse Linux installer templates
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         env:
           PYTHONPYCACHEPREFIX: ${{ runner.temp }}/template-pycache
         run: |
           python3 -m venv "$RUNNER_TEMP/template-validator"
           "$RUNNER_TEMP/template-validator/bin/pip" install --disable-pip-version-check pykickstart==3.78 PyYAML==6.0.3
+          # Keep diagnostics from independent validators even when one fails.
+          set +e
+          failed=0
+          trap 'failed=1' ERR
           "$RUNNER_TEMP/template-validator/bin/python" scripts/validate_templates.py "$RUNNER_TEMP/ventoy-template-fixtures"
           "$RUNNER_TEMP/template-validator/bin/python" scripts/validate_pxe.py "$RUNNER_TEMP/ventoy-template-fixtures"
           "$RUNNER_TEMP/template-validator/bin/python" scripts/validate_raid.py "$RUNNER_TEMP/ventoy-template-fixtures"
@@ -64,6 +69,7 @@ jobs:
           for f in internal/center/assets/manual/*.sh; do bash -n "$f"; done
           for f in tools/p95-priority-helper/*.sh; do bash -n "$f"; done
           bash -n tools/p95-priority-setup.sh
+          exit "$failed"
       - if: runner.os == 'Linux'
         run: go test -race ./...
       - run: node --check internal/center/web/app.js

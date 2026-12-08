@@ -247,7 +247,7 @@ def build(args):
     shutil.copyfile(efi_before, efi_after)
     fat_updates = {}
     for name, path in fat_before.items():
-        if menu_kind(name[2:]) == 'grub':
+        if name.lower().endswith('/grub.cfg') or menu_kind(name[2:]) == 'grub':
             data = path.read_bytes()
             configs[name] = data
             updated, stats[name] = compatibility_choices(data, 'grub')

@@ -55,7 +55,7 @@ swapon /dev/vda1
 swapon /dev/vdc1
 mkfs.ext4 -q /dev/vdb1
 mount /dev/vdb1 /target
-dd if=/dev/zero of=/target/vda1 bs=1M count=8
+dd if=/dev/zero of=/target/vda1 bs=1048576 count=8
 chmod 600 /target/vda1
 mkswap /target/vda1
 swapon /target/vda1

@@ -14,7 +14,7 @@ def parse(path):
             if key in result:
                 raise ValueError('Duplicate field: ' + key)
             result[key] = value
-    if result.get('format') not in ('ventoy-acceptance-v1', 'ventoy-acceptance-v2'):
+    if result.get('format') not in ('ventoy-acceptance-v1', 'ventoy-acceptance-v2', 'ventoy-acceptance-v3'):
         raise ValueError('Not a Ventoy acceptance snapshot')
     return result
 
@@ -63,7 +63,7 @@ def check(first, second, require_setup=False, ipv6_only=False, require_raid1=Fal
         actual = row.get('setup_sha256', '')
         expected = row.get('setup_expected_sha256', '')
         if row.get('format') == 'ventoy-acceptance-v1':
-            problems.append('Boot %s: legacy snapshot only recorded the checksum file; collect a v2 snapshot of the actual setup runner' % i)
+            problems.append('Boot %s: legacy snapshot only recorded the checksum file; collect a new snapshot of the actual setup runner' % i)
         elif not re.fullmatch(r'[a-f0-9]{64}', actual) or not re.fullmatch(r'[a-f0-9]{64}', expected):
             problems.append('Boot %s: missing measured setup SHA-256 or expected checksum' % i)
         elif actual != expected:
@@ -76,8 +76,17 @@ def check(first, second, require_setup=False, ipv6_only=False, require_raid1=Fal
             mirrors.append(raid1_members(row, i, problems, raid1_targets))
         elif row.get('raid') not in ('healthy-or-syncing', 'not-present'):
             problems.append('Boot %s: RAID needs attention' % i)
-        if require_setup and not row.get('setup', '').lower().startswith('verified'):
-            problems.append('Boot %s: setup verification incomplete' % i)
+        if require_setup:
+            applied = row.get('setup_applied_sha256', '')
+            payload = row.get('setup_applied_payload_sha256', '')
+            if row.get('format') != 'ventoy-acceptance-v3' or not all(re.fullmatch(r'[a-f0-9]{64}', d) for d in (applied, payload)):
+                problems.append('Boot %s: missing full-application evidence linking the applied setup runner and payload; collect a v3 snapshot after full setup' % i)
+            elif applied != actual:
+                problems.append('Boot %s: last applied setup runner differs from the currently preloaded runner' % i)
+            if row.get('setup', '').split(' ', 1)[0].lower() != 'verified':
+                problems.append('Boot %s: setup verification incomplete' % i)
+    if require_setup and first.get('setup_applied_payload_sha256') != second.get('setup_applied_payload_sha256'):
+        problems.append('Applied setup payload changed across boots')
     if mirrors and mirrors[0] and mirrors[1] and mirrors[0] != mirrors[1]:
         problems.append('RAID1 physical member serials changed across boots')
     return problems

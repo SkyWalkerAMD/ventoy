@@ -4,9 +4,15 @@ set -eu
 umask 077
 mode=$1 state=$2 source_file=$3 target=$4
 receipt=$state/safe-server-init.ownership
+directory=${target%/*}
 case "$mode" in --apply|--check|--remove) ;; *) exit 2;; esac
 [[ ! -L $receipt && ( ! -e $receipt || -f $receipt ) ]] || { echo "Invalid ownership record: $receipt" >&2; exit 1; }
-[[ $(readlink -f -- "${target%/*}") == "${target%/*}" ]] || { echo "Unexpected command directory: ${target%/*}" >&2; exit 1; }
+if [[ $(readlink -m -- "$directory") != "$directory" ]]; then
+    echo "PRESERVED_FILE: $target (command directory is redirected)"
+    if [[ $mode != --check ]]; then rm -f -- "$receipt"; fi
+    [[ $mode == --remove || ( -f $target && -x $target ) ]] || exit 1
+    exit 0
+fi
 
 # A byte-identical, independently installed command is still the operator's.
 # Record the published inode as well as its mode and digest.
@@ -14,7 +20,7 @@ identity() {
     local digest filesystem inode_mode
     digest=$(sha256sum < "$1") || return 1
     filesystem=$(stat -f -c '%i' -- "$1") || return 1
-    inode_mode=$(stat -c '%i:%a' -- "$1") || return 1
+    inode_mode=$(stat -c '%i:%a:%u:%g' -- "$1") || return 1
     printf '%s:%s %s\n' "$filesystem" "$inode_mode" "${digest%% *}"
 }
 record() {
@@ -47,7 +53,8 @@ if [[ $mode == --check ]]; then
     exit 0
 fi
 if ((!owned)) || ! cmp -s -- "$source_file" "$target"; then
-    stage=$(mktemp -- "${target%/*}/.ventoy-safe-server-init.XXXXXXXX")
+    if [[ ! -d $directory ]]; then install -d -m 0755 -- "$directory"; fi
+    stage=$(mktemp -- "$directory/.ventoy-safe-server-init.XXXXXXXX")
     trap 'rm -f -- "$stage"' EXIT
     install -m 0755 -- "$source_file" "$stage"
     staged=$(identity "$stage")
@@ -60,6 +67,7 @@ if ((!owned)) || ! cmp -s -- "$source_file" "$target"; then
     else
         record "$staged"
         ln -T -- "$stage" "$target"
+        rm -- "$stage"
     fi
     current=$staged
 fi

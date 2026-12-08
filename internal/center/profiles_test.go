@@ -173,6 +173,16 @@ func TestInstallationOnlyAndDebianCA(t *testing.T) {
 	if len(s.store.snapshot().Jobs) != 0 {
 		t.Fatal("rejected requests created tasks")
 	}
+	s.ca, _ = syntheticServicePEM(t)
+	draft := injectionFixtureJob(t, s, p.ID)
+	s.ca = nil
+	w = request(s, "POST", "/api/jobs/"+draft.ID+"/arm", s.admin, map[string]any{
+		"name": draft.Machine.Name, "disk_serial": draft.Machine.DiskSerial, "erase": true,
+	})
+	mustCode(t, w, 409)
+	if savedJob(s, draft.ID).State != "draft" || !strings.Contains(w.Body.String(), "bootstrap_ca_file") {
+		t.Fatal("an existing Debian draft must keep its state until trust is restored")
+	}
 }
 
 func TestDebianDVDUsesOnlyInstallationMedia(t *testing.T) {

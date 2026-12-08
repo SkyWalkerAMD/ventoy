@@ -90,7 +90,7 @@ mount_evidence() (
 runner=/root/ventoy-linux-setup.run
 actual=$(sha256sum "$runner" 2>/dev/null) || actual=
 {
-    printf 'format=ventoy-acceptance-v2\n'
+    printf 'format=ventoy-acceptance-v3\n'
     printf 'time=%s\nboot_id=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$boot"
     printf 'node_id=%s\nattempt_id=%s\n' "$(cat /etc/machine-id 2>/dev/null || true)" "$(cat "$state/install-attempt" 2>/dev/null || true)"
     printf 'hostname=%s\nkernel=%s\n' "$(hostname)" "$(uname -r)"
@@ -108,7 +108,7 @@ actual=$(sha256sum "$runner" 2>/dev/null) || actual=
     printf '%s\n' "$sshd_config" | awk '$1=="permitrootlogin" || $1=="passwordauthentication" {print $1 "=" $2}'
     printf 'dhcp_observed=%s\nupdate_policy=%s\nraid=%s\n' "$dhcp" "$policy" "$raid"
     printf 'ipv4_global=%s\nipv6_global=%s\n' "$ipv4" "$ipv6"
-    printf 'setup=%s\n' "$(head -n 1 "$state/manual-init/status" 2>/dev/null || echo PRELOADED_ONLY)"
+    sh "$(dirname -- "$0")/support-metadata.sh" --setup-fields "$state/manual-init" "${actual%% *}"
     printf 'setup_sha256=%s\n' "${actual%% *}"
     printf 'setup_expected_sha256=%s\n' "$(cut -d ' ' -f 1 "$runner.sha256" 2>/dev/null || true)"
     printf '\n[storage]\n'; lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT

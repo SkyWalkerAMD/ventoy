@@ -56,7 +56,9 @@ An explicit hostname is applied once; later administrator changes are retained.
 Interactive full setup asks for a hostname; Enter keeps the current name.
 Boot recovery and non-interactive runs do not prompt.
 Missing dependencies may be installed from this system's configured repositories.
-Default initial credentials: user / ventoy, root / ventoy.
+An unattended first setup uses user / ventoy and root / ventoy.
+At a terminal, Enter or timeout keeps the existing root password.
+An entered root password is applied and verified during account setup.
 Existing users and configured static networks are preserved. --keep-passwords
 retains existing account passwords (root must already have an unlocked password).
 Missing packages may be installed, but no system/kernel upgrade is performed.
@@ -207,7 +209,7 @@ finish_setup() {
     if [[ $mode == --check && -f $state/status && $(<"$state/status") == 'verified '* ]]; then
         if [[ -f $state/root-password-pending ]]; then
             write_setup_status "$state/status" "pending root password request time=$(date -Is)"
-        elif [[ -f $state/software-request && $(<"$state/software-request") == 1 ]]; then
+        elif [[ -f $state/software-request && $(<"$state/software-request") != 0 ]]; then
             write_setup_status "$state/status" "pending software request time=$(date -Is)"
         elif ((rc != 0)) && { [[ "$here" -ef /opt/ventoy-manual/current ]] ||
                 [[ -f $state/configuration-release && ${configuration_release:-} == "$(<"$state/configuration-release")" ]]; }; then
@@ -241,7 +243,15 @@ if [[ $mode == --apply ]]; then
     current_stage='setup payload installation'
     trap finish_setup EXIT
     write_setup_status "$status_file" "running $(date -Is)"
-    release=$(sha256sum "$here/SHA256SUMS" | cut -c1-16)
+    payload_sha256=$(sha256sum "$here/SHA256SUMS" | cut -d' ' -f1)
+    runner_sha256=unknown
+    if [[ -n ${VENTOY_SETUP_RUNNER_IDENTITY:-} ]]; then
+        [[ $VENTOY_SETUP_RUNNER_IDENTITY =~ ^([0-9a-f]{64})\ ([0-9a-f]{64})$ &&
+            ${BASH_REMATCH[1]} == "$payload_sha256" ]] || die 'Runner identity does not match the setup payload.'
+        runner_sha256=${BASH_REMATCH[2]}
+    fi
+    unset VENTOY_SETUP_RUNNER_IDENTITY
+    release=${payload_sha256:0:16}
     dest=/opt/ventoy-manual/$release
     [[ ! -L /opt/ventoy-manual && ! -L "$dest" ]] || die 'Unexpected package directory symlink.'
     if [[ "$here" != "$dest" ]]; then
@@ -254,6 +264,9 @@ if [[ $mode == --apply ]]; then
         fi
         (cd "$dest" && sha256sum --status -c SHA256SUMS) || die 'Stored package was modified.'
     fi
+    # A boot retry may finish later. Only reuse this identity for the exact
+    # manifest extracted from the runner that requested application.
+    write_setup_status "$state/runner-request" "$payload_sha256 $runner_sha256"
     ln -sfn "$dest" /opt/ventoy-manual/current.new
     mv -Tf /opt/ventoy-manual/current.new /opt/ventoy-manual/current
     args=(--resume)
@@ -304,6 +317,9 @@ trap finish_setup EXIT
 write_setup_status "$status_file" "running $(date -Is)"
 [[ -f "$state/offline" && -f "$state/keep-passwords" ]] || die 'Run setup without arguments (or with --apply) first.'
 offline=$(cat "$state/offline"); keep_passwords=$(cat "$state/keep-passwords")
+if [[ -f $state/software-request ]]; then
+    case "$(<"$state/software-request")" in 0|1) ;; *) die 'Invalid software request in setup state.';; esac
+fi
 # Old runners can have a configured marker but no versioned migration state.
 # The content digest also handles rebuilds with changed embedded policy/config.
 configuration_release=$(sha256sum "$here/SHA256SUMS" | cut -d' ' -f1)
@@ -488,6 +504,11 @@ fi
 if [[ $mode == --check ]]; then
     echo 'SYSTEM_CHECK_VERIFIED: SSH, hostname, networking, kernel lock, automatic-update disablement, and E610 status.'
 else
-    write_setup_status "$state/status" "$system_result"
+    runner_sha256=unknown
+    if [[ -f $state/runner-request ]] && read -r requested_payload requested_runner extra < "$state/runner-request" &&
+            [[ $requested_payload == "$configuration_release" && $requested_runner =~ ^[0-9a-f]{64}$ && -z $extra ]]; then
+        runner_sha256=$requested_runner
+    fi
+    write_setup_status "$state/status" "verified boot=$(cat /proc/sys/kernel/random/boot_id) time=$(date -Is) payload_sha256=$configuration_release runner_sha256=$runner_sha256"
     echo 'VERIFIED: system configuration and all requested setup steps completed.'
 fi

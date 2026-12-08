@@ -181,6 +181,12 @@ func openStore(dir string) (*Store, error) {
 	s := &Store{path: filepath.Join(dir, "state.json")}
 	b, err := os.ReadFile(s.path)
 	if errors.Is(err, os.ErrNotExist) {
+		if _, archiveErr := os.Lstat(filepath.Join(dir, retiredPXEArchiveName)); !errors.Is(archiveErr, os.ErrNotExist) {
+			if archiveErr != nil {
+				return nil, archiveErr
+			}
+			return nil, errors.New("retired PXE archive exists but the state snapshot is missing")
+		}
 		s.state = State{Schema: 1, Machines: []Machine{}, Jobs: []PrivateJob{}, PXEEntries: []PrivatePXEEntry{}}
 		return s, nil
 	}
@@ -198,6 +204,15 @@ func openStore(dir string) (*Store, error) {
 	}
 	if s.state.PXEEntries == nil {
 		s.state.PXEEntries = []PrivatePXEEntry{}
+	}
+	changed, err := restoreRetiredPXEEntries(dir, &s.state)
+	if err != nil {
+		return nil, err
+	}
+	if changed {
+		if err := s.saveLocked(s.state); err != nil {
+			return nil, err
+		}
 	}
 	if err := s.persistExpiredReady(); err != nil {
 		return nil, err

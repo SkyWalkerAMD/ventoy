@@ -150,8 +150,9 @@ def menu_kind(path):
 def included_menus(name, data):
     """Resolve plain Syslinux includes and the GRUB forwarding stubs on installer media."""
     volume = '::' if name.startswith('::') else ''
-    directory = posixpath.dirname(name.removeprefix(volume))
-    kind = menu_kind(name.removeprefix(volume))
+    path = name[len(volume):]
+    directory = posixpath.dirname(path)
+    kind = menu_kind(path)
     prefix = directory
     depth = 0
     for line in data.decode('utf-8').splitlines():
@@ -175,10 +176,10 @@ def included_menus(name, data):
                 volume = ''
             match = re.fullmatch(r'set\s+prefix=(\S+)', line)
             if match:
-                prefix = match[1].replace('"', '').replace("'", '').removeprefix('($root)')
+                prefix = re.sub(r'^[(][$]root[)]', '', match[1].replace('"', '').replace("'", ''))
             include = re.fullmatch(r'(?:source|configfile)\s+(\S+)(?:\s+#.*)?', line)
         if include:
-            target = include[1].replace('"', '').replace("'", '').removeprefix('($root)')
+            target = re.sub(r'^[(][$]root[)]', '', include[1].replace('"', '').replace("'", ''))
             target = re.sub(r'^[$](?:prefix|[{]prefix[}])(?=/)', lambda _: prefix, target)
             if re.fullmatch(r'[/A-Za-z0-9_.+-]+', target):
                 yield volume + posixpath.normpath(posixpath.join(directory, target))
@@ -191,18 +192,23 @@ def verify_boot_menus(record, configs, stats):
 
     names = {key(name): name for name in configs}
     shared = [name for name in ('/boot/grub/grub.cfg', '/boot/grub2/grub.cfg') if name in names]
-    efi = [name for name in configs if re.fullmatch(r'(?:::)?/efi/[^/]+/grub\.cfg', name, re.I)]
-    efi.extend(names[path] for path in ('::/boot/grub/grub.cfg', '::/boot/grub2/grub.cfg') if path in names)
+    efi = []
+    for volume in ('::', ''):
+        boot = [name for name in configs if name.lower() == volume + '/efi/boot/grub.cfg']
+        vendor = [name for name in configs if re.fullmatch(volume + r'/efi/[^/]+/grub\.cfg', name, re.I)]
+        fallback = [names[path] for path in ('::/grub.cfg', '::/boot/grub/grub.cfg', '::/boot/grub2/grub.cfg')
+                    if volume == '::' and path in names]
+        efi.extend(boot or vendor or fallback)
     bios_paths = dict(record['paths'])
     coverage = {}
     for image, firmware, *_ in record['images']:
         if firmware == 'UEFI':
             roots = efi or shared
-        elif 'isolinux' in bios_paths.get(image, '').lower() or image not in bios_paths:
+        elif image not in bios_paths or posixpath.basename(bios_paths[image]).lower() == 'isolinux.bin':
             directory = posixpath.dirname(bios_paths.get(image, ''))
             directories = [directory] if directory else ['/isolinux', '/syslinux', '/boot/isolinux', '/boot/syslinux', '/']
-            roots = [path for folder in directories for cfg in ('isolinux.cfg', 'syslinux.cfg')
-                     if (path := posixpath.join(folder, cfg)) in names]
+            candidates = (posixpath.join(folder, cfg) for folder in directories for cfg in ('isolinux.cfg', 'syslinux.cfg'))
+            roots = [path for path in candidates if path in names]
         elif bios_paths[image] in ('/boot/grub/i386-pc/eltorito.img', '/images/eltorito.img'):
             roots = shared
         else:

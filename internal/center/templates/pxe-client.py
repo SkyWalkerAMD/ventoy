@@ -65,8 +65,10 @@ def disk_location(row, properties=''):
         return 'external'
     # Network and virtual block devices must not become implicit install targets.
     remote = ('iscsi', 'fc', 'fcoe', 'tcp', 'rdma', 'fibre_channel')
+    host = re.search(r'/(host[0-9]+)/', device)
     if (re.search(r'/(?:rport-[^/]+|fc_remote_ports|session[0-9]+|virtual)/', device) or
             re.search(r'-(?:fc|iscsi|fcoe)-', props.get('ID_PATH', '')) or
+            (host and os.path.exists('/sys/class/fc_host/' + host.group(1))) or
             transport in remote or bus in remote or props.get('DM_MULTIPATH_DEVICE_PATH') == '1' or
             props.get('ID_FS_TYPE') == 'mpath_member'):
         return 'unknown'

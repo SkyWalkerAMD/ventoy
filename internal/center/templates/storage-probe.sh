@@ -1,4 +1,18 @@
 # Shared by inventory and the final guard, including minimal Debian installers.
+vc_blkid_path() (
+    # BusyBox blkid treats low-level options as filenames and can return 0
+    # without examining anything. Use an absolute path to bypass ash applets.
+    for vc_binary in "$(command -v blkid)" /sbin/blkid /usr/sbin/blkid; do
+        case "$vc_binary" in /*) ;; *) continue;; esac
+        [ -x "$vc_binary" ] || continue
+        vc_version=$(LC_ALL=C "$vc_binary" -V 2>/dev/null) || continue
+        case "$vc_version" in 'blkid from util-linux '*|'blkid from util-linux-ng '*)
+            printf '%s\n' "$vc_binary"; exit 0;;
+        esac
+    done
+    exit 1
+)
+
 vc_disk_location() (
     vc_block=$1; vc_properties=$2; vc_transport=$3
     vc_path=$(readlink -f "$vc_block") || { echo unknown; exit; }
@@ -8,6 +22,8 @@ vc_disk_location() (
     case "$vc_path:$vc_id_path" in
         */rport-*/*|*/fc_remote_ports/*|*/session[0-9]*/*|*/virtual/*|*-fc-*|*-iscsi-*|*-fcoe-*) echo unknown; exit;;
     esac
+    vc_host=$(printf '%s\n' "$vc_path" | sed -n 's@.*/\(host[0-9][0-9]*\)/.*@\1@p')
+    if [ -n "$vc_host" ] && [ -d "/sys/class/fc_host/$vc_host" ]; then echo unknown; exit; fi
     for vc_link in "$vc_bus" "$vc_transport"; do
         case "$vc_link" in iscsi|fc|fcoe|tcp|rdma|fibre_channel) echo unknown; exit;; esac
     done
@@ -26,30 +42,32 @@ vc_disk_location() (
 vc_storage_signature() (
     vc_dev=$1
     vc_result=0
-    vc_fs=$(LC_ALL=C blkid -p -o value -s TYPE "$vc_dev" 2>&1) || vc_result=$?
+    vc_fs=$(LC_ALL=C "$vc_blkid_bin" -p -o value -s TYPE "$vc_dev" 2>&1) || vc_result=$?
     case "$vc_result" in
         0) case "$vc_fs" in *[!a-zA-Z0-9_.+-]*) exit 1;; esac;;
-        2)
-            # libblkid's CLI also returns 2 for some read failures. Run the
-            # signature and topology chains together: a healthy blank block
-            # device supplies its sector size, while a probe error stays fatal.
-            [ -z "$vc_fs" ] && [ -b "$vc_dev" ] && [ -r "$vc_dev" ] || exit 1
-            vc_evidence=$(LC_ALL=C blkid -p -i -o export -s TYPE -s LOGICAL_SECTOR_SIZE "$vc_dev" 2>&1) || exit 1
-            vc_sector=
-            while IFS= read -r vc_line; do
-                case "$vc_line" in
-                    LOGICAL_SECTOR_SIZE=*) vc_sector=${vc_line#*=};;
-                    TYPE=*) vc_fs=${vc_line#*=};;
-                    DEVNAME=*|'') ;;
-                    *) exit 1;;
-                esac
-            done <<VC_EVIDENCE
-$vc_evidence
-VC_EVIDENCE
-            case "$vc_sector" in ''|0*|*[!0-9]*) exit 1;; esac
-            case "$vc_fs" in *[!a-zA-Z0-9_.+-]*) exit 1;; esac;;
+        2) [ -z "$vc_fs" ] || exit 1;;
         *) exit 1;;
     esac
+    if [ -z "$vc_fs" ]; then
+        # Empty output, including a partition table with no TYPE, is not
+        # sufficient. A combined low-level probe must identify the sector
+        # size even on a completely blank disk, and report no probe error.
+        [ -b "$vc_dev" ] && [ -r "$vc_dev" ] || exit 1
+        vc_evidence=$(LC_ALL=C "$vc_blkid_bin" -p -i -o export -s TYPE -s LOGICAL_SECTOR_SIZE "$vc_dev" 2>&1) || exit 1
+        vc_sector=
+        while IFS= read -r vc_line; do
+            case "$vc_line" in
+                LOGICAL_SECTOR_SIZE=*) vc_sector=${vc_line#*=};;
+                TYPE=*) vc_fs=${vc_line#*=};;
+                DEVNAME=*|'') ;;
+                *) exit 1;;
+            esac
+        done <<VC_EVIDENCE
+$vc_evidence
+VC_EVIDENCE
+        case "$vc_sector" in ''|0*|*[!0-9]*) exit 1;; esac
+        case "$vc_fs" in *[!a-zA-Z0-9_.+-]*) exit 1;; esac
+    fi
     if [ "$vc_fs" = btrfs ]; then
         # Btrfs can span disks without holders, including an offline member.
         # A mounted Btrfs need not expose the block devno in mountinfo.
@@ -77,6 +95,7 @@ VC_EVIDENCE
 
 vc_disk_signatures() (
     vc_disk=$1
+    vc_blkid_bin=$(vc_blkid_path) || exit 1
     vc_storage_signature "/dev/$vc_disk" || exit 1
     for vc_part in "/sys/block/$vc_disk"/"$vc_disk"*; do
         [ ! -f "$vc_part/partition" ] || vc_storage_signature "/dev/${vc_part##*/}" || exit 1

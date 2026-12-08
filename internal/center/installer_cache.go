@@ -596,16 +596,16 @@ func (s *Server) installerCache(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := fmt.Sprintf("%x.data", sha256.Sum256([]byte(upstream)))
-	immutable := strings.HasPrefix(name, "pool/") || digest.newHash != nil
+	immutable := strings.HasPrefix(name, "pool/") || strings.Contains(name, "/by-hash/")
+	if stream := s.verifiedCache(key, immutable, false, digest); stream != nil {
+		s.sendCache(w, r, name, stream)
+		return
+	}
 	wait := time.NewTimer(5 * time.Minute)
 	defer wait.Stop()
 	poll := time.NewTicker(100 * time.Millisecond)
 	defer poll.Stop()
 	for {
-		if stream := s.verifiedCache(key, immutable, false, digest); stream != nil {
-			s.sendCache(w, r, name, stream)
-			return
-		}
 		s.cacheMu.Lock()
 		flight := s.cacheFlights[key]
 		if flight == nil && len(s.cacheFlights) < s.cacheConcurrency() {
@@ -623,8 +623,10 @@ func (s *Server) installerCache(w http.ResponseWriter, r *http.Request) {
 				result = s.fetchInstallerObject(r, upstream, key, immutable, digest, flight)
 				downloaded = result.code == 0
 				result.stale = result.stale && !immutable && r.Context().Err() == nil
-				if result.code == 0 || result.stale {
-					stream = s.verifiedCache(key, immutable, result.stale, digest)
+				if downloaded || result.stale {
+					// A new by-hash object was verified before publication.
+					// Fallback only applies to mutable metadata.
+					stream = s.openCache(key, immutable, result.stale)
 				}
 				if result.code == 0 && stream == nil {
 					result = cacheResult{500, "缓存读取失败", false}
@@ -679,6 +681,10 @@ func (s *Server) installerCache(w http.ResponseWriter, r *http.Request) {
 			// A successful object may have been evicted before this waiter
 			// opened it. Rejoin the cache lookup in that case.
 		case <-tick:
+		}
+		if stream := s.verifiedCache(key, immutable, false, digest); stream != nil {
+			s.sendCache(w, r, name, stream)
+			return
 		}
 	}
 }

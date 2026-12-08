@@ -14,8 +14,8 @@ def check_raid_guard(source, single=False):
     cases = ('blank','single-pv','unrelated-vg','both-pvs','third-pv','missing-pv','hidden-pv','vg-collision',
              'same-name-vgs','same-name-destination','cloned-vg','missing-vg-uuid','orphan-pv','pvs-failed',
              'mounted','swap','mounted-lv','swap-lv','holder-third','readonly','external','duplicate',
-             'fc-path','fc-udev','multipath','btrfs-single','btrfs-multi','btrfs-missing','btrfs-mounted','btrfs-corrupt',
-             'blank-probe','probe-error','probe-ambiguous','probe-unreadable','probe-silent-error',
+             'fc-path','fc-host','fc-udev','multipath','btrfs-single','btrfs-multi','btrfs-missing','btrfs-mounted','btrfs-corrupt',
+             'blank-probe','busybox-blkid','busybox-fallback','probe-empty-zero','probe-error','probe-ambiguous','probe-unreadable','probe-silent-error',
              'md-third','md-both','md-no-uuid','md-scan-failed','md-missing','md-duplicate-slot','md-state','md-count','md-stale','md-spare','md-active-degraded','md-legacy',
              'prepare-allowed','claim-denied','storage-changed','rename-failed','rename-collision',
              'swap-prepare','swap-and-rename','swap-claim-denied','swap-failed','swap-still-active','swap-new-mount','swap-new-member','swap-device-changed')
@@ -30,6 +30,9 @@ def check_raid_guard(source, single=False):
                 device=root/'sys/devices'/('usb1' if case=='external' and name==affected else 'pci0000:00')/name
                 if case=='fc-path' and name==affected:
                     device=device/'host2/rport-2:0-1/target2:0:1'/name
+                if case=='fc-host' and name==affected:
+                    device=device/'host2/target2:0:1'/name
+                    (root/'sys/class/fc_host/host2').mkdir(parents=True)
                 device.mkdir(parents=True)
                 (root/'sys/block'/name).symlink_to(device)
                 (root/'sys/class/block'/name).symlink_to(device)
@@ -110,12 +113,19 @@ case "$*" in
 *vg_uuid*) cat "$ROOT/pv-list";;
 *) cut -d '|' -f 1,2 "$ROOT/pv-list";;
 esac''',
-                'blkid':'''case "$1" in
+                'blkid':'''[ "$CASE" != busybox-blkid ] || exit 0
+case "$CASE:$0" in busybox-fallback:*/bin/blkid) exit 0;; esac
+[ "$1" != -V ] || { echo 'blkid from util-linux 2.39'; exit 0; }
+if [ "$2" = -i ]; then
+    case "$CASE" in probe-silent-error) exit 2;; probe-empty-zero) exit 0;; esac
+    echo LOGICAL_SECTOR_SIZE=512; exit 0
+fi
+case "$1" in
 -c) [ "$CASE" != md-scan-failed ] || exit 2; printf '%s\\n' "$ROOT/dev/sda1"; test "$CASE" = md-missing || printf '%s\\n' "$ROOT/dev/sdb1"; test "$CASE" != md-third || printf '%s\\n' "$ROOT/dev/sdc1"; test "$CASE" != md-spare || printf '%s\\n' "$ROOT/dev/sda2"; exit 0;;
 esac
 for arg; do last=$arg; done
 case "$CASE:$last" in
-blank-probe:*|probe-silent-error:*) [ "$2" = -i ] && [ "$CASE" = blank-probe ] || exit 2; echo LOGICAL_SECTOR_SIZE=512;;
+blank-probe:*|probe-silent-error:*) exit 2;;
 probe-error:*/sda1) exit 4;; probe-ambiguous:*/sda1) exit 8;; probe-unreadable:*/sda1) echo 'read error' >&2; exit 2;;
 btrfs-*:*/sda1) echo btrfs;;
 hidden-pv:*/sda1|single-pv:*/sda1|unrelated-vg:*/sda1|both-pvs:*/sda1|third-pv:*/sda1|missing-pv:*/sda1|same-name-*:*/sda1|cloned-vg:*/sda1|missing-vg-uuid:*/sda1|orphan-pv:*/sda1) echo LVM2_member;;
@@ -167,6 +177,12 @@ printf 'rename\\n' >> "$ROOT/events"
             }
             for name,body in tools.items():
                 path=root/'bin'/name;path.write_text('#!/bin/sh\n'+body+'\n');path.chmod(0o700)
+            verified_probe=root/'bin/blkid'
+            if case=='busybox-fallback':
+                verified_probe=root/'sbin/blkid'
+                verified_probe.parent.mkdir()
+                verified_probe.write_bytes((root/'bin/blkid').read_bytes())
+                verified_probe.chmod(0o700)
             # Substitute regular fixture files for device predicates only in this
             # sandbox. No real block device, partitioner, mount or network is used.
             script=source
@@ -176,6 +192,7 @@ printf 'rename\\n' >> "$ROOT/events"
                 end=full_source.index('\nvc_storage_prepare\n',claim)+len('\nvc_storage_prepare\n')
                 script+=full_source[claim:end]
             script=script.replace('/sys/',str(root/'sys')+'/').replace('/proc/',str(root/'proc')+'/').replace('/dev/',str(root/'dev')+'/')
+            script=script.replace('/usr/sbin/blkid','/sbin/blkid').replace('/sbin/blkid',str(verified_probe))
             script=script.replace('/tmp/ventoy-storage.XXXXXX',str(root/'work'/'guard.XXXXXX'))
             script=script.replace('/tmp/ventoy-center-ca.crt',str(root/'work'/'ca.crt'))
             script=script.replace('[ -b ', '[ -f ')
@@ -183,7 +200,7 @@ printf 'rename\\n' >> "$ROOT/events"
                 env=dict(os.environ,ROOT=str(root),CASE=case,PATH=str(root/'bin')+':/usr/bin:/bin'),timeout=10)
             allowed=('blank','single-pv','unrelated-vg','vg-collision','same-name-vgs','same-name-destination','orphan-pv','prepare-allowed') if single else ('blank','single-pv','unrelated-vg','both-pvs','md-both','same-name-vgs','orphan-pv','prepare-allowed')
             allowed+=('swap','swap-lv','swap-prepare','swap-and-rename')
-            allowed+=('btrfs-single','blank-probe')
+            allowed+=('btrfs-single','blank-probe','busybox-fallback')
             if not single: allowed+=('md-legacy','md-spare')
             assert (result.returncode==0)==(case in allowed), (single,case,result.stdout,result.stderr)
             reasons = {
@@ -203,6 +220,8 @@ printf 'rename\\n' >> "$ROOT/events"
                 'probe-ambiguous': 'Cannot verify storage signatures',
                 'probe-unreadable': 'Cannot verify storage signatures',
                 'probe-silent-error': 'Cannot verify storage signatures',
+                'probe-empty-zero': 'Cannot verify storage signatures',
+                'busybox-blkid': 'Installer lacks util-linux blkid',
                 'storage-changed': 'Storage changed after verification',
                 'rename-failed': 'Cannot disambiguate the selected old volume group',
                 'rename-collision': 'Temporary rebuild volume group name is already in use',

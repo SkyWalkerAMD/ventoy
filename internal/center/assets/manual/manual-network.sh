@@ -57,6 +57,10 @@ recover_profiles() {
             echo "DHCP_CONFIGURATION_PENDING nic=$nic reason=unfinished profile publication"
             pending=1; continue
         fi
+        if [[ ! -d /sys/class/net/$nic ]]; then
+            echo "DHCP_CONFIGURATION_PENDING nic=$nic reason=interface missing"
+            pending=1; continue
+        fi
         [[ $backend == "$SI_BACKEND" && $(cat "/sys/class/net/$nic/address" 2>/dev/null) == "$mac" ]] ||
             die "Interface or backend changed during DHCP setup for $nic; review the saved transaction."
         present=0
@@ -66,6 +70,7 @@ recover_profiles() {
                 profile_mac=$(_si_nm_value 802-3-ethernet.mac-address connection show uuid "$expected") || die "Cannot inspect $nic DHCP profile."
                 [[ $(_si_nm_value connection.id connection show uuid "$expected") == "safe-dhcp-$nic" &&
                    $(_si_nm_value connection.interface-name connection show uuid "$expected") == "$nic" &&
+                   $(_si_nm_value ipv4.method connection show uuid "$expected") == auto &&
                    ${profile_mac,,} == ${mac,,} ]] || die "The pending DHCP profile for $nic has changed."
                 present=1
             fi
