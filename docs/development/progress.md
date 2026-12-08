@@ -1,5 +1,31 @@
 # Ventoy Center 当前进度
 
+## 当班实机验收（2026-12-08）
+
+现场确认 ASMB10 固件版本为 `1.03.13`，KVM 控制台可用。开测时 Z790 HERO 运行原有的 Ubuntu 系统，中心也收到了实际业务节点的心跳。通过 KVM 运行 `lsblk`，仅见一块可用实盘，为 `480103981056` 字节的 Intel SATA SSD。另有一个 0 字节虚拟 USB 盘和一个虚拟光驱。双盘 RAID1 及该布局的两次硬盘启动均需第二块合格实盘。
+
+- **RHEL 9.9**　实机通过 I226-V 发起一次性 UEFI IPv4 网启，生产中心观察到 Proxy DHCP ACK、TFTP/iPXE 和 RHEL 自动安装脚本请求（`auto=1`）。两次手动选择 `Install` 均在 GRUB 2.06 失败。KVM 截图记录了 `grub-core/kern/efi/mm.c:562` 和 `28889 pages still required after iterating EFI memory map`。机器随后返回原有 Ubuntu。
+
+  生产 PXE 尝试未创建本机安装任务。中心先前的一条 `installed` 回报属于另一台机器。
+
+  备用路径使用原厂 DVD 和只允许本机 SSD 的 Kickstart。专盘中的内核、initrd 和 7,844 个仓库文件逐字节与原盘相符，33 个预置文件的摘要通过核对。旧 Ubuntu 从虚拟光驱读到正确卷标和 16,254,435,328 字节容量。固件通过一次性 UEFI 光驱项进入专用 RHEL 9.9 菜单。首次自动加载返回菜单。重新连接光驱后，复测录到 GRUB 读取 `cd0` 第 0 扇区失败。
+
+  将原厂 EFI 文件暂存到本盘后，指定一次性启动仍返回旧 Ubuntu，该临时入口已清理。随后旧 Ubuntu 的 `kexec_file_load` 接受了从专盘逐字节校验的原厂内核和 initrd。交接后 I226-V 回应了中心的网络探测，带外 VGA 显示 `No Signal`。此时尚未观察到本机进入 Kickstart 的中心硬件发现阶段，安装后的两次硬盘启动仍待取证。
+
+- **Debian 13.7**　安装入口已启用。经 IPv6 访问中心 HTTPS 健康检查成功，安装依赖缓存也经 IPv6 返回了缓存标记。现场保存的 IPv6 模式值为 `3`，管理界面仅列出 `0 Internal` 和 `2 ExternalNet`。检查时中心未监听 UDP 547。两次通过 `BootNext` 指定物理 I226-V 的 IPv6 启动项，KVM 均录到 `Start PXE over IPv6`，随后均回到原有 Ubuntu。
+
+  同一轮在中心按目标网卡过滤，以非混杂模式观察 210 秒，抓包统计的内核丢包为 0。中心未见该目标的 DHCPv6、TFTP 或 Option 59。该观察仅覆盖中心所在交换端口可见的流量，外部 DHCPv6 是否回复及下发启动文件 URL 仍待确认，纯 IPv6 PXE 安装及硬盘启动仍待验收。
+
+- **Windows WinPE**　已检查现役 Windows 11 和 Windows Server 2022 两个 ISO 的 `boot.wim` 索引 1 和 2。在核对的五项可选组件中，四个索引都包含 `WinPE-WMI` 和 `WinPE-Scripting`，均缺 `WinPE-NetFX`、`WinPE-PowerShell` 和 `WinPE-StorageWMI`。Windows 11 索引 2 的版本为 `10.0.26100.9457`，Windows Server 2022 索引 2 为 `10.0.20348.230`。
+
+  Windows 11 实机从普通启动入口进入 Windows Setup。按 `Shift+F10` 打开 `X:\sources` 命令提示符，实测版本为 `10.0.26100.9457`，注册表 `PEFirmwareType=0x2`（UEFI）。PE 枚举到两个已启动的 Intel I350 端口，其中一个向中心发起 `ping`，两次均收到回复。固件用于 PXE 的 I226-V 未出现在 PE 的已启动网卡清单中。
+
+  DiskPart 显示磁盘 0 为 `Online`、447 GB、GPT，PnP 读取的型号为 `INTEL SSDSC2KB480G8`。磁盘 1 是 0 B 虚拟设备。`dir /s /b X:\Windows\powershell.exe` 返回 `File Not Found`，`X:\ventoy-center\` 目录也不存在。本次普通 PE 启动没有 Windows 安装任务。
+
+  在 `X:\sources>` 手动执行现役 `windows.xml` 的 `RunSynchronous` 保护命令，任务名使用未注册的占位值。注入目录缺失时，KVM 记录到 `The system cannot find the path specified`、`Installation guard failed.` 和 `wpeutil shutdown`。Redfish 随后确认物理电源为 `Off`。再次开机进入原 Ubuntu，根分区仍为 `/dev/sda6`，SSD 的 GPT 标识和七个分区均与关机前的 DiskPart 记录相符。正常授权的 Windows 写盘安装和 Windows Server 2022 实机启动仍待验证。[WinPE 安装保护模板](../../internal/center/templates/windows.xml)
+
+- **Intel E610**　实测 r4 驱动包为 46,040,119 字节，SHA-256 与发布时固定的摘要一致。目标机 `lspci` 列出的网卡为两个 I350 端口（`8086:1521`）和一个 I226-V 端口（`8086:125c`），未见 E610 实卡。E610 的驱动绑定和网络收发仍待在配有该网卡的机器上验证。
+
 ## alpha.73 已上线（2026-12-08）
 
 装机中心已部署正式提交 `2613e56`。发布后回读 iVentoy 的原生配置，54 个已启用的 Linux 共享入口全部选中了预期的脚本和注入文件。各入口文件校验通过，预置的 `ventoy-linux-setup.run` 与中心实际分发的文件摘要一致。`ventoy-center` 和 `iventoy` 服务均为 `active`，iVentoy 网络为 `running`。IPv4、IPv6 控制端和 IPv6 安装缓存通过健康检查，回退到 alpha.72 的备份已通过只读预检。[上线源码](https://github.com/SkyWalkerAMD/ventoy/commit/2613e5697ccf17dbd79fe9a0f182608de5b4a2f9)
