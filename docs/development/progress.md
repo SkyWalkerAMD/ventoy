@@ -12,9 +12,17 @@
 
   将原厂 EFI 文件暂存到本盘后，指定一次性启动仍返回旧 Ubuntu，该临时入口已清理。随后旧 Ubuntu 的 `kexec_file_load` 接受了从专盘逐字节校验的原厂内核和 initrd。交接后 I226-V 回应了中心的网络探测，带外 VGA 显示 `No Signal`。此时尚未观察到本机进入 Kickstart 的中心硬件发现阶段，安装后的两次硬盘启动仍待取证。
 
+  通过原有 Ubuntu GRUB 的单次启动项再试两次。第一次从专盘读取 Kickstart，第二次将同一份已校验的 Kickstart 作为独立归档随原厂 initrd 加载，并使用文本显示。东京时间 22:01 和 22:18，中心均收到了测试机对原厂 `.treeinfo` 和 `images/install.img` 的请求，返回 `200`，随后对可选的 `updates.img`、`product.img` 返回 `404`。这两次的 HTTP 日志只记录响应状态，无法核实客户端读完了 1,307,111,424 字节的 stage2。第二次已通过正式接口为该 SSD 建立单盘 XFS 任务。到 22:30 任务仍为 `ready`，未见本机领取或写盘，已通过原接口撤销该轮授权。
+
+  22:44 的单次诊断引导补齐了传输证据。目标网卡从 dracut 发出了 `DRACUT_ONLINE`，TCP 随后确认收齐原厂 `images/install.img` 的 1,307,111,424 字节正文。中心观测到 175 字节响应头、双方正常关闭连接，未见复位或抓包丢包。原盘 `.treeinfo` 中的 SHA-256 与从原盘读出的全文件摘要一致。22:45 收到 `DRACUT_PRE_MOUNT`，证明安装器进入挂载根文件系统前的阶段。
+
+  截至 22:50，中心仍未收到 `/sysroot` 挂载、切换到 stage2、Anaconda 启动或本机领取任务的证据，已撤销这次尚为 `ready` 的授权。这两个挂载后标记共用同一个 dracut 钩子，现有记录不能区分挂载失败、后续钩子停滞和标记回传失败。单盘连续硬盘启动的验收数仍为 **0/2**。
+
 - **Debian 13.7**　安装入口已启用。经 IPv6 访问中心 HTTPS 健康检查成功，安装依赖缓存也经 IPv6 返回了缓存标记。现场保存的 IPv6 模式值为 `3`，管理界面仅列出 `0 Internal` 和 `2 ExternalNet`。检查时中心未监听 UDP 547。两次通过 `BootNext` 指定物理 I226-V 的 IPv6 启动项，KVM 均录到 `Start PXE over IPv6`，随后均回到原有 Ubuntu。
 
   同一轮在中心按目标网卡过滤，以非混杂模式观察 210 秒，抓包统计的内核丢包为 0。中心未见该目标的 DHCPv6、TFTP 或 Option 59。该观察仅覆盖中心所在交换端口可见的流量，外部 DHCPv6 是否回复及下发启动文件 URL 仍待确认，纯 IPv6 PXE 安装及硬盘启动仍待验收。
+
+  中心本机另经 IPv6 抓取 iVentoy 的 UEFI 引导文件，返回 `200` 并核实为 x86-64 EFI 应用。经 IPv6 范围读取 Debian DVD 返回 `206`，ISO9660 签名正确。目标 I226-V 的已登记固件项只有 IPv4 PXE 和 IPv6 PXE，已采集的启动表没有逐机 HTTP URI 项。
 
 - **Windows WinPE**　已检查现役 Windows 11 和 Windows Server 2022 两个 ISO 的 `boot.wim` 索引 1 和 2。在核对的五项可选组件中，四个索引都包含 `WinPE-WMI` 和 `WinPE-Scripting`，均缺 `WinPE-NetFX`、`WinPE-PowerShell` 和 `WinPE-StorageWMI`。Windows 11 索引 2 的版本为 `10.0.26100.9457`，Windows Server 2022 索引 2 为 `10.0.20348.230`。
 
