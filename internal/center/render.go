@@ -104,7 +104,7 @@ func render(name string, data renderData) (string, error) {
 			return p + strings.ReplaceAll(strings.TrimRight(s, "\n"), "\n", "\n"+p)
 		},
 	}
-	t, err := template.New(name).Funcs(functions).ParseFS(templates, "templates/"+name)
+	t, err := template.New(name).Funcs(functions).ParseFS(templates, "templates/"+name, "templates/storage-probe.sh")
 	if err != nil {
 		return "", err
 	}
@@ -118,8 +118,39 @@ func (s *Server) renderFiles(j PrivateJob) (map[string]string, error) {
 }
 
 func (s *Server) renderFilesAt(j PrivateJob, origin string, ipv6 bool) (map[string]string, error) {
+	return s.renderJobFiles(j, origin, ipv6, true)
+}
+
+// The boot entry has already staged drivers and injection archives. A per-node
+// request needs only its bound answer file, guard and early failure callback.
+func (s *Server) renderPXEInstall(j PrivateJob, origin string, ipv6 bool) (map[string]string, error) {
+	p, err := pxeProfile(j.Profile)
+	if err != nil {
+		return nil, err
+	}
+	files, err := s.renderJobFiles(j, origin, ipv6, false)
+	if err != nil {
+		return nil, err
+	}
+	name := "kickstart.cfg"
+	if p.Installer == "autoinstall" {
+		name = "user-data"
+	} else if p.Installer == "preseed" || p.Installer == "ubiquity" {
+		name = "preseed.cfg"
+	}
+	payload := map[string]string{"job_id": j.ID, "installer": p.Installer, "config": files[name], "preinstall": files["preinstall.sh"]}
+	if p.Installer == "autoinstall" {
+		payload["install_failure"] = files["ubuntu-install-failed.py"]
+	}
+	return payload, nil
+}
+
+func (s *Server) renderJobFiles(j PrivateJob, origin string, ipv6, includeMedia bool) (map[string]string, error) {
 	p, err := resolveProfile(j.Profile, j.OS)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.checkInstallerTrust(p); err != nil {
 		return nil, err
 	}
 	d := renderData{PrivateJob: j, Target: p, Base: origin + "/bootstrap/" + j.ID, CA: string(s.ca), Partition: 3, OfflineMedia: debianDVD(p, j.ISO), PXEIPv6: ipv6}
@@ -297,6 +328,9 @@ func (s *Server) renderFilesAt(j PrivateJob, origin string, ipv6 bool) (map[stri
 			if p.Installer == "kickstart" {
 				files["preinstall.sh"] += "\n" + d.StorageRecipe
 			}
+		}
+		if !includeMedia {
+			return files, nil
 		}
 		if d.InjectionName != "" {
 			if p.OS == "debian" {

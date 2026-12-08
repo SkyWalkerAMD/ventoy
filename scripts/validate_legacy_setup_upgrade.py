@@ -62,7 +62,24 @@ class LegacyUpgrade(unittest.TestCase):
                 return io.BytesIO(json.dumps(self.release).encode())
             self.before_download()
             return io.BytesIO(self.new)
+        self.transport = self.mod.transport
         self.mod.transport = lambda files, ca: get
+
+    def test_old_diagnostic_ipv6_address_upgrades_without_ipv4(self):
+        primary, alternate = 'https://192.0.2.2:26080', 'https://[2001:db8::2]:26080'
+        files = {'software-client.json': json.dumps(dict(enabled=True, url=primary, token='a'*64)).encode(),
+                 'support-url6': (alternate+'/diagnostics/v1/report\n').encode()}
+        seen = []
+        def open_request(req, timeout):
+            seen.append((req.full_url, req.get_header('Authorization')))
+            if req.full_url == primary+'/healthz':
+                raise IOError('unreachable')
+            return io.BytesIO(b'{"status":"ok"}')
+        with mock.patch.object(self.mod, 'build_opener') as build:
+            build.return_value.open.side_effect = open_request
+            self.transport(files, str(self.root/'unused'))('setup-release').close()
+        self.assertEqual(seen, [(primary+'/healthz', None), (alternate+'/healthz', None),
+                                (alternate+'/software/v1/setup-release', 'Bearer '+'a'*64)])
 
     def test_alpha47_nonexecutable_runner_upgrade_backup_checksum_and_repeat(self):
         self.mod.update(str(self.target))

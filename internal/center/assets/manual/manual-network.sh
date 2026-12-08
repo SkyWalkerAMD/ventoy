@@ -8,12 +8,91 @@ source "$here/safe-server-init.sh"
 mode=${1:---check}
 state=/var/lib/ventoy-center/manual-init/network
 die() { echo "DHCP: $*" >&2; exit 1; }
+global_addresses() {
+    ip -o addr show "$@" scope global | awk '!/ (tentative|dadfailed|deprecated)( |$)/'
+}
 [[ $mode == --apply || $mode == --check ]] || exit 2
 mkdir -p "$state"
+exec 8>"$state/lock"
+flock -n 8 || die 'Another DHCP setup/check is running.'
 _si_init
 _si_python_select
 _si_backend
 _si_ssh_devices
+profile_identity() {
+    local inode digest
+    inode=$(stat -c %i -- "$1") && digest=$(sha256sum < "$1") || return 1
+    printf '%s:%s\n' "$inode" "${digest%% *}"
+}
+publish_record() {
+    "$SI_PYTHON" - "$1" "$2" <<'PY'
+import os, sys
+staged, target = sys.argv[1:]
+with open(staged, 'rb') as stream:
+    os.fsync(stream.fileno())
+os.rename(staged, target)
+directory = os.open(os.path.dirname(target), os.O_RDONLY)
+try:
+    os.fsync(directory)
+finally:
+    os.close(directory)
+PY
+}
+_si_profile_intent() {
+    local nic=$1 mac=$2 identity=$3 tmp
+    # File backends hard-link this staged inode into place. NM publishes the
+    # supplied UUID. Either identity survives an interruption after publication.
+    if [[ $SI_BACKEND != nm ]]; then identity=$(profile_identity "$3") || return 1; fi
+    tmp=$(mktemp "$state/.intent.XXXXXXXX") || return 1
+    if ! printf '%s\t%s\t%s\t%s\n' "$nic" "$mac" "$SI_BACKEND" "$identity" > "$tmp" ||
+       ! publish_record "$tmp" "$state/pending-$nic"; then rm -f -- "$tmp"; return 1; fi
+}
+recover_profiles() {
+    local phase=$1 row nic mac backend expected target present tmp uuids profile_mac
+    for row in "$state"/pending-*; do
+        [[ -e $row ]] || continue
+        IFS=$'\t' read -r nic mac backend expected < "$row" || die 'Unreadable DHCP transaction.'
+        _si_nic_valid "$nic" && [[ $row == "$state/pending-$nic" && -n $expected ]] || die 'Invalid DHCP transaction.'
+        if [[ $phase == check ]]; then
+            echo "DHCP_CONFIGURATION_PENDING nic=$nic reason=unfinished profile publication"
+            pending=1; continue
+        fi
+        [[ $backend == "$SI_BACKEND" && $(cat "/sys/class/net/$nic/address" 2>/dev/null) == "$mac" ]] ||
+            die "Interface or backend changed during DHCP setup for $nic; review the saved transaction."
+        present=0
+        if [[ $backend == nm ]]; then
+            uuids=$(nmcli -t -e no -f UUID connection show) || die 'Cannot inspect NetworkManager profiles.'
+            if grep -Fxq -- "$expected" <<< "$uuids"; then
+                profile_mac=$(_si_nm_value 802-3-ethernet.mac-address connection show uuid "$expected") || die "Cannot inspect $nic DHCP profile."
+                [[ $(_si_nm_value connection.id connection show uuid "$expected") == "safe-dhcp-$nic" &&
+                   $(_si_nm_value connection.interface-name connection show uuid "$expected") == "$nic" &&
+                   ${profile_mac,,} == ${mac,,} ]] || die "The pending DHCP profile for $nic has changed."
+                present=1
+            fi
+        else
+            target=$(_si_target "$nic") || die "Unknown DHCP backend for $nic."
+            if [[ -e $target || -L $target ]]; then
+                [[ -f $target && ! -L $target && $(profile_identity "$target") == "$expected" ]] ||
+                    die "The pending DHCP profile for $nic was replaced; review $target."
+                present=1
+            fi
+        fi
+        if ((present == 0)); then
+            if [[ $phase == finish ]]; then echo "DHCP_CONFIGURATION_PENDING nic=$nic reason=profile not published"; pending=1; fi
+            continue
+        fi
+        tmp=$(mktemp "$state/.managed.XXXXXXXX") || die 'Cannot stage DHCP inventory.'
+        if [[ -f "$state/managed.tsv" ]]; then cat "$state/managed.tsv" > "$tmp" || die 'Cannot read DHCP inventory.'; fi
+        printf '%s\t%s\t%s\n' "$nic" "$mac" "$backend" >> "$tmp" || die 'Cannot record DHCP profile.'
+        sort -u "$tmp" -o "$tmp" && publish_record "$tmp" "$state/managed.tsv" || die 'Cannot publish DHCP inventory.'
+        rm -f -- "$row" || die 'Cannot finish DHCP transaction.'
+    done
+}
+apply_network_plan() {
+    local rc=0
+    set-network "$@" || rc=$?
+    case "$rc" in 0) ;; 3) pending=1;; *) plan_error=$rc;; esac
+}
 activate() {
     local nic=$1 target temp filename uuid loaded
     case "$SI_BACKEND" in
@@ -65,7 +144,9 @@ activate() {
     esac
 }
 pending=0
+plan_error=0
 if [[ $mode == --check ]]; then
+    recover_profiles check
     for item in /sys/class/net/*; do
         nic=${item##*/}; rc=0
         _si_eligible "$nic" || rc=$?
@@ -76,6 +157,7 @@ if [[ $mode == --check ]]; then
     done
 fi
 if [[ $mode == --apply ]]; then
+    recover_profiles start
     # Plan the whole operation before writes using the original eligibility
     # rules. Existing configurations (including inactive ones) are preserved.
     candidates=()
@@ -119,7 +201,7 @@ HOOK
                 for nic in "${candidates[@]}"; do
                     [[ $nic == "$primary" ]] || printf '%s\n' "$nic" >> "$state/secondary"
                 done
-                set-network --allow-legacy-secondary
+                apply_network_plan --allow-legacy-secondary
             elif [[ $SI_BACKEND == ifupdown ]] && command -v dhcpcd >/dev/null; then
                 cfg=/etc/dhcpcd.conf
                 [[ -f $cfg && ! -L $cfg ]] || die 'dhcpcd.conf must be a regular file.'
@@ -135,10 +217,9 @@ HOOK
                     done
                 elif ((has_network != 0)); then die 'Could not inspect existing network.'; fi
                 for nic in "${candidates[@]}"; do
-                    # Do not merge into a pre-existing per-device dhcpcd policy.
-                    if grep -Eq "^[[:space:]]*interface[[:space:]]+$nic([[:space:]]|$)" "$cfg"; then
-                        die "Existing dhcpcd policy for $nic; retained."
-                    fi
+                    # Unmanaged blocks were rejected above. Reuse our block if a
+                    # previous attempt stopped before publishing this profile.
+                    if grep -Fxq "interface $nic" "$cfg"; then continue; fi
                     {
                         printf '\n# BEGIN VENTOY DHCP INTERFACE\ninterface %s\nnoipv6\n' "$nic"
                         if [[ $nic != "$primary" ]]; then
@@ -147,30 +228,27 @@ HOOK
                         printf '# END VENTOY DHCP INTERFACE\n'
                     } >> "$cfg"
                 done
-                set-network --allow-legacy-secondary
+                apply_network_plan --allow-legacy-secondary
             elif ((has_network == 1)); then
                 primary=${candidates[0]}
                 for nic in "${candidates[@]}"; do [[ $(cat "/sys/class/net/$nic/carrier" 2>/dev/null || true) != 1 ]] || { primary=$nic; break; }; done
                 candidates=("$primary")
-                set-network --iface "$primary"
+                apply_network_plan --iface "$primary"
             else
                 echo 'DHCP_REVIEW_REQUIRED: legacy secondary interfaces retained to protect existing routes/DNS.'
                 pending=1; candidates=()
             fi
         else
-            set-network
+            apply_network_plan
         fi
-        for nic in "${candidates[@]}"; do
-            printf '%s\t%s\t%s\n' "$nic" "$(cat "/sys/class/net/$nic/address")" "$SI_BACKEND" >> "$state/managed.tsv"
-        done
     fi
+    recover_profiles finish
     if [[ -f "$state/managed.tsv" ]]; then
-        sort -u "$state/managed.tsv" -o "$state/managed.tsv"
         while IFS=$'\t' read -r nic mac backend; do
             [[ -d /sys/class/net/$nic && $(cat "/sys/class/net/$nic/address") == "$mac" ]] || { pending=1; continue; }
             [[ $backend == "$SI_BACKEND" ]] || die 'Network backend changed; review existing managed profiles.'
             # Existing, now working connections must not be bounced on reruns.
-            [[ -z $(ip -4 -o addr show dev "$nic" scope global) ]] || continue
+            [[ -z $(global_addresses dev "$nic") ]] || continue
             # A newly discovered NIC can be administratively DOWN, in which
             # case carrier cannot be read until it is brought up. Only touch
             # interfaces whose newly created profile is recorded above.
@@ -187,7 +265,7 @@ HOOK
     fi
 fi
 # Verify persistent managed DHCP plus actual addresses separately. A saved file
-# does not prove a lease; connected managed interfaces must obtain IPv4.
+# does not prove that a connected interface has a usable address.
 if [[ -f "$state/managed.tsv" ]]; then
     while IFS=$'\t' read -r nic mac backend; do
         [[ -d /sys/class/net/$nic && $(cat "/sys/class/net/$nic/address") == "$mac" ]] || { pending=1; continue; }
@@ -199,11 +277,11 @@ if [[ -f "$state/managed.tsv" ]]; then
             el-ifcfg) grep -qx 'BOOTPROTO=dhcp' "$(_si_target "$nic")" || die "$nic persistent DHCP changed.";;
         esac
         carrier=$(cat "/sys/class/net/$nic/carrier" 2>/dev/null || true)
-        address=$(ip -4 -o addr show dev "$nic" scope global)
+        address=$(global_addresses dev "$nic")
         if [[ $mode == --apply && $carrier == 1 && -z $address ]]; then
             for ((i=0;i<15;i++)); do
                 sleep 2
-                address=$(ip -4 -o addr show dev "$nic" scope global)
+                address=$(global_addresses dev "$nic")
                 [[ -z $address ]] || break
             done
         fi
@@ -212,7 +290,9 @@ if [[ -f "$state/managed.tsv" ]]; then
         else echo "DHCP_SAVED_NO_CARRIER nic=$nic"; fi
     done < "$state/managed.tsv"
 fi
-ip -4 -o addr show scope global
-[[ -n $(ip -4 -o addr show scope global) ]] || { echo 'NETWORK_PENDING: no usable IPv4 address.'; pending=1; }
+addresses=$(global_addresses)
+if [[ -n $addresses ]]; then printf '%s\n' "$addresses"
+else echo 'NETWORK_PENDING: no usable global IPv4 or IPv6 address.'; pending=1; fi
+((plan_error == 0)) || exit "$plan_error"
 ((pending == 0)) || exit 3
 echo 'NETWORK_VERIFIED: existing configured interfaces retained; new managed DHCP profiles checked.'

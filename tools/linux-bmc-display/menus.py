@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Enable installer-only KMS fallback without changing installation choices."""
 import hashlib
+import posixpath
 import re
 from pathlib import PurePosixPath
 
@@ -95,6 +96,7 @@ def compatibility_choices(original, kind):
             kernels = [m for m in kernels if m and KERNEL.search(m[2])]
             if (len(kernels) != 1 or not any(re.match(r'^\s*initrd(?:efi|16)?\s', line) for line in commands)
                     or not all(re.match(r'^\s*(?:set |echo |linux(?:efi|16)?\s|initrd(?:efi|16)?\s)', line)
+                               or re.fullmatch(r'\s*insmod[ \t]+[A-Za-z0-9_.+-]+[ \t]*', line)
                                for line in commands)):
                 continue
             args = kernels[0][3].split()
@@ -134,14 +136,94 @@ def compatibility_choices(original, kind):
 
 def menu_kind(path):
     path = PurePosixPath(path)
-    if path.suffix != '.cfg':
+    if path.suffix.lower() != '.cfg':
         return None
-    text = path.as_posix()
-    if text.startswith(('/boot/grub/', '/boot/grub2/', '/EFI/')):
+    text = path.as_posix().lower()
+    if text.startswith(('/boot/grub/', '/boot/grub2/', '/efi/')):
         return 'grub'
-    if text.startswith(('/isolinux/', '/syslinux/')):
+    if (text.startswith(('/isolinux/', '/syslinux/', '/boot/isolinux/', '/boot/syslinux/'))
+            or text in ('/isolinux.cfg', '/syslinux.cfg')):
         return 'syslinux'
     return None
+
+
+def included_menus(name, data):
+    """Resolve plain Syslinux includes and the GRUB forwarding stubs on installer media."""
+    volume = '::' if name.startswith('::') else ''
+    directory = posixpath.dirname(name.removeprefix(volume))
+    kind = menu_kind(name.removeprefix(volume))
+    prefix = directory
+    depth = 0
+    for line in data.decode('utf-8').splitlines():
+        line = line.strip()
+        if kind == 'syslinux':
+            include = re.fullmatch(r'(?:menu\s+)?include\s+(\S+)(?:\s+#.*)?', line, re.I)
+        else:
+            if re.match(r'^(?:menuentry|submenu|function|if|for|while)\b', line):
+                if not re.search(r'(?:[;}]\s*(?:fi|done)|})\s*$', line):
+                    depth += 1
+                continue
+            if line in ('}', 'fi', 'done'):
+                depth = max(0, depth - 1)
+                continue
+            if depth:
+                continue
+            # EFI shims commonly select the ISO filesystem before forwarding
+            # to its GRUB prefix. Without that search, paths stay on the FAT.
+            if (line.startswith(('search ', 'search.fs_label ', 'search.fs_uuid ', 'search.file '))
+                    and re.search(r'(?:--set(?:=|\s+)root|(?:^|\s)root)(?:\s|$)', line)):
+                volume = ''
+            match = re.fullmatch(r'set\s+prefix=(\S+)', line)
+            if match:
+                prefix = match[1].replace('"', '').replace("'", '').removeprefix('($root)')
+            include = re.fullmatch(r'(?:source|configfile)\s+(\S+)(?:\s+#.*)?', line)
+        if include:
+            target = include[1].replace('"', '').replace("'", '').removeprefix('($root)')
+            target = re.sub(r'^[$](?:prefix|[{]prefix[}])(?=/)', lambda _: prefix, target)
+            if re.fullmatch(r'[/A-Za-z0-9_.+-]+', target):
+                yield volume + posixpath.normpath(posixpath.join(directory, target))
+
+
+def verify_boot_menus(record, configs, stats):
+    """Require both choices on every detected BIOS and EFI menu path."""
+    def key(name):
+        return name.lower() if name.startswith('::') else name
+
+    names = {key(name): name for name in configs}
+    shared = [name for name in ('/boot/grub/grub.cfg', '/boot/grub2/grub.cfg') if name in names]
+    efi = [name for name in configs if re.fullmatch(r'(?:::)?/efi/[^/]+/grub\.cfg', name, re.I)]
+    efi.extend(names[path] for path in ('::/boot/grub/grub.cfg', '::/boot/grub2/grub.cfg') if path in names)
+    bios_paths = dict(record['paths'])
+    coverage = {}
+    for image, firmware, *_ in record['images']:
+        if firmware == 'UEFI':
+            roots = efi or shared
+        elif 'isolinux' in bios_paths.get(image, '').lower() or image not in bios_paths:
+            directory = posixpath.dirname(bios_paths.get(image, ''))
+            directories = [directory] if directory else ['/isolinux', '/syslinux', '/boot/isolinux', '/boot/syslinux', '/']
+            roots = [path for folder in directories for cfg in ('isolinux.cfg', 'syslinux.cfg')
+                     if (path := posixpath.join(folder, cfg)) in names]
+        elif bios_paths[image] in ('/boot/grub/i386-pc/eltorito.img', '/images/eltorito.img'):
+            roots = shared
+        else:
+            roots = []
+        if not roots:
+            raise ValueError(f'cannot identify the {firmware} installer menu for boot image {image}')
+        for root in roots:
+            seen, found, pending = set(), set(), [root]
+            while pending:
+                name = names.get(key(pending.pop()))
+                if not name or name in seen:
+                    continue
+                seen.add(name)
+                if stats[name]['entries_added'] == len(CHOICES):
+                    found.add(name)
+                else:
+                    pending.extend(included_menus(name, configs[name]))
+            if not found:
+                raise ValueError(f'{firmware} installer menu lacks both AST/BMC choices: {root}')
+            coverage.setdefault(firmware, set()).update(found)
+    return {firmware: sorted(paths) for firmware, paths in coverage.items()}
 
 
 def patch_checksums(original, changes, algorithm):

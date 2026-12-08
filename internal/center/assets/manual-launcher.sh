@@ -119,7 +119,7 @@ with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as archive:
         target=os.path.join(root,name); parent=os.path.dirname(target)
         if not os.path.isdir(parent): os.makedirs(parent)
         with open(target,'wb') as out: shutil.copyfileobj(archive.extractfile(member),out)
-        os.chmod(target,0o755 if name.endswith(('.sh','.run')) else 0o644)
+        os.chmod(target,member.mode & 0o755)
 PY
 setup_rc=0
 echo 'Ventoy setup @SETUP_VERSION@'

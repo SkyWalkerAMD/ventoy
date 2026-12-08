@@ -203,13 +203,13 @@ esac''',
             if name == 'linux-update-policy.sh':
                 text += '[ "${FAIL_POLICY:-}" != "$1" ] || exit 89\n'
             (self.here / name).write_text(text)
-        for name in ('ventoy-setup-completion.sh', 'ventoy-setup-completion.bash'):
+        for name in ('ventoy-setup-completion.sh', 'ventoy-setup-completion.bash', 'safe-server-init-file.sh'):
             (self.here / name).write_bytes((ASSETS / 'manual' / name).read_bytes())
         (self.here / 'root-password.sh').write_text('''#!/bin/bash
 set -eu
 case "$1" in
-    --prompt) echo FIXTURE_PASSWORD_PROMPT >&2; echo fixture-secret;;
-    --apply) IFS= read -r password; [[ $password == fixture-secret ]]; echo FIXTURE_PASSWORD_APPLIED;;
+    --prompt) echo FIXTURE_PASSWORD_PROMPT >&2; [[ ${FIXTURE_ROOT_CHOICE:-change} != keep ]] || exit 0; echo fixture-secret;;
+    --apply) IFS= read -r password; [[ $password == fixture-secret ]]; [[ -z ${FAIL_PASSWORD:-} ]]; echo FIXTURE_PASSWORD_APPLIED;;
     *) exit 99;;
 esac
 ''')
@@ -244,7 +244,7 @@ esac
             self.assertTrue((self.root / 'profile.d/ventoy-setup-completion.sh').is_file())
             self.assertTrue((self.root / 'share/ventoy-setup/ventoy-setup-completion.bash').is_file())
 
-    def test_full_apply_collects_password_before_configuration(self):
+    def interactive_apply(self, expected=0):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
         with subprocess.Popen(['bash', str(self.here / 'install.sh'), '--apply', '--offline'],
@@ -262,11 +262,41 @@ esac
                     if error.errno != errno.EIO:
                         raise
                     break
-            self.assertEqual(process.wait(timeout=10), 0, output)
+            self.assertEqual(process.wait(timeout=10), expected, output)
+        return output
+
+    def test_full_apply_collects_password_before_configuration(self):
+        output = self.interactive_apply()
         self.assertLess(output.index(b'New hostname'), output.index(b'FIXTURE_PASSWORD_PROMPT'), output)
         self.assertLess(output.index(b'FIXTURE_PASSWORD_PROMPT'), output.index(b'SETUP_STAGE:'), output)
-        self.assertLess(output.index(b'VERIFIED:'), output.index(b'FIXTURE_PASSWORD_APPLIED'), output)
+        self.assertLess(output.index(b'FIXTURE_PASSWORD_APPLIED'), output.index(b'VERIFIED:'), output)
         self.assertNotIn(b'fixture-secret', output)
+        self.assertFalse((self.state / 'root-password-pending').exists())
+
+    def test_failed_explicit_password_requires_interactive_retry(self):
+        self.env['FAIL_PASSWORD'] = '1'
+        output = self.interactive_apply(expected=1)
+        self.assertNotIn(b'VERIFIED:', output)
+        self.assertIn('SSH and accounts', (self.state / 'status').read_text())
+        self.assertTrue((self.state / 'root-password-pending').is_file())
+        for mode in ('--resume', '--check', '--apply'):
+            result = self.resume(mode)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn('Root password verification is pending', result.stdout)
+        del self.env['FAIL_PASSWORD']
+        self.interactive_apply()
+        self.assertFalse((self.state / 'root-password-pending').exists())
+
+    def test_first_interactive_keep_is_independent_of_new_user_defaults(self):
+        (self.state / 'accounts-set').unlink()
+        self.env['FIXTURE_ROOT_CHOICE'] = 'keep'
+        # This fixture checks the two independent inputs received by manual-ssh.
+        helper = self.here / 'manual-ssh.sh'
+        helper.write_text('#!/bin/sh\n[ "$2" = 0 ] && [ -f "$MIGRATION_FIXTURE/state/root-password-custom" ]\n')
+        self.release('first')
+        output = self.interactive_apply()
+        self.assertNotIn(b'FIXTURE_PASSWORD_APPLIED', output)
+        self.assertEqual((self.state / 'keep-passwords').read_text(), '0\n')
 
     def test_legacy_configured_node_migrates_once_and_next_version_migrates(self):
         result = self.resume()
@@ -283,6 +313,80 @@ esac
         self.assertEqual(self.resume().returncode, 0)
         self.assertIn('manual-ssh.sh --apply 1', (self.root / 'actions').read_text())
         self.assertEqual((self.state / 'applied-version').read_text(), 'next\n')
+
+    def test_failed_software_survives_independent_system_check_and_resumes(self):
+        client = self.here / 'software.py'
+        client.write_text('import os, sys\nsys.exit(int(os.environ.get("FAIL_SOFTWARE", "0")))\n')
+        self.release('new')
+        self.env['FAIL_SOFTWARE'] = '1'
+        (self.state / 'software-request').write_text('1\n')
+        result = self.resume()
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        failed = (self.state / 'status').read_text()
+        self.assertIn('failed stage=software', failed)
+        self.assertTrue((self.state / 'system-check-status').read_text().startswith('verified '))
+        result = self.resume('--check')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('SYSTEM_CHECK_VERIFIED:', result.stdout)
+        self.assertEqual((self.state / 'status').read_text(), failed)
+        # Repair a false-positive receipt produced by an old standalone check.
+        (self.state / 'status').write_text('verified boot=legacy\n')
+        self.assertEqual(self.resume('--check').returncode, 0)
+        self.assertTrue((self.state / 'status').read_text().startswith('pending software'))
+        self.assertEqual((self.state / 'software-request').read_text(), '1\n')
+        self.env.pop('FAIL_SOFTWARE')
+        self.assertEqual(self.resume().returncode, 0)
+        self.assertTrue((self.state / 'status').read_text().startswith('verified '))
+        self.assertEqual((self.state / 'software-request').read_text(), '0\n')
+
+    def remove_helper(self):
+        result = subprocess.run(['bash', str(self.here / 'safe-server-init-file.sh'), '--remove', str(self.state),
+                                 str(self.here / 'safe-server-init.sh'), str(self.root / 'sbin/safe-server-init')],
+                                env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_preexisting_commands_are_never_claimed(self):
+        path = self.root / 'sbin/safe-server-init'
+        external = self.root / 'operator-command'
+        original = (self.here / 'safe-server-init.sh').read_bytes()
+        external.write_bytes(b'#!/bin/sh\nexit 42\n')
+        external.chmod(0o755)
+        for kind in ('identical', 'custom', 'link'):
+            with self.subTest(kind=kind):
+                if kind == 'link':
+                    path.symlink_to(external)
+                else:
+                    path.write_bytes(original if kind == 'identical' else external.read_bytes())
+                    path.chmod(0o755)
+                before = path.read_bytes()
+                result = self.resume()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('PRESERVED_FILE:', result.stdout)
+                self.assertFalse((self.state / 'safe-server-init.ownership').exists())
+                self.remove_helper()
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(path.is_symlink(), kind == 'link')
+                path.unlink()
+
+    def test_managed_command_upgrade_removal_and_same_version_reinstall(self):
+        path = self.root / 'sbin/safe-server-init'
+        source = self.here / 'safe-server-init.sh'
+        self.assertEqual(self.resume().returncode, 0)
+        source.write_bytes(source.read_bytes() + b'# new release\n')
+        self.release('next')
+        self.assertEqual(self.resume().returncode, 0)
+        self.assertEqual(path.read_bytes(), source.read_bytes())
+        self.remove_helper()
+        self.assertFalse(path.exists())
+        self.assertNotEqual(self.resume('--check').returncode, 0)
+        self.assertFalse((self.state / 'status').read_text().startswith('verified '))
+        self.assertEqual(self.resume().returncode, 0)
+        self.assertEqual(path.read_bytes(), source.read_bytes())
+        self.assertTrue(os.access(path, os.X_OK))
+        path.write_bytes(b'#!/bin/sh\n# operator modification\n')
+        self.assertEqual(self.resume().returncode, 0)
+        self.remove_helper()
+        self.assertEqual(path.read_bytes(), b'#!/bin/sh\n# operator modification\n')
 
     def test_failed_apply_and_failed_verification_retry_migration(self):
         for stage in ('--apply', '--check'):

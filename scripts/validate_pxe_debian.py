@@ -22,7 +22,7 @@ def check_debian_client(wrapper):
     source = debian_client_source(wrapper)
     if os.name == "nt":
         return
-    for scenario in ("single", "xfs", "bad-fs", "cancel-fs", "usb", "multiple", "second-blocked", "unknown", "no-disk", "late-disk", "unsupported-storage", "mounted", "swap", "swap-mounted", "swap-readonly", "swap-cancel", "readonly", "raid", "preset", "changed", "mismatch", "select-second", "bad-choice", "cancel", "blank", "blocked-choice", "local-changed", "local-mismatch", "legacy-multiple", "no-stty", "raid-pair", "raid-duplicate", "raid-cancel", "raid-small", "raid-readonly", "single-rebuild", "rebuild-cancel", "rebuild-changed", "rebuild-usb", "slow-choice", "auth-changed", "install-unreachable"):
+    for scenario in ("single", "xfs", "bad-fs", "cancel-fs", "usb", "multiple", "second-blocked", "unknown", "fc-path", "fc-udev", "multipath", "probe-error", "probe-ambiguous", "btrfs-single", "btrfs-multi", "no-disk", "late-disk", "unsupported-storage", "mounted", "swap", "swap-mounted", "swap-readonly", "swap-cancel", "readonly", "raid", "preset", "changed", "mismatch", "select-second", "bad-choice", "cancel", "blank", "blocked-choice", "local-changed", "local-mismatch", "legacy-multiple", "no-stty", "raid-pair", "raid-duplicate", "raid-cancel", "raid-small", "raid-readonly", "single-rebuild", "rebuild-cancel", "rebuild-changed", "rebuild-usb", "slow-choice", "auth-changed", "install-unreachable"):
         with tempfile.TemporaryDirectory(prefix="vc-debian-") as directory:
             root = Path(directory)
             devices = root / "devices/pci0000:00"
@@ -39,6 +39,8 @@ def check_debian_client(wrapper):
             (net / "address").write_text("02:00:00:00:01:01\n")
             def disk(name, serial, external=False):
                 p = devices / ("usb1/1-1" if external else name) / name
+                if scenario == 'fc-path':
+                    p = devices / 'host2/rport-2:0-3/target2:0:3/block' / name
                 p.mkdir(parents=True)
                 for field, value in {"size":"268435456", "dev":"8:0" if name == "sda" else "8:16", "removable":"1" if external else "0", "ro":"0", "serial":serial}.items():
                     (p / field).write_text(value+"\n")
@@ -66,8 +68,13 @@ def check_debian_client(wrapper):
             bindir = root / "bin";bindir.mkdir()
             commands = {
                 "anna-install":"exit 0",
-                "udevadm":'case "$1" in settle) exit 0;; esac\nprintf \'ID_MODEL=Model "quoted"\\nID_BUS=ata\\n\'',
-                "blkid":'''case "$SCENARIO" in unsupported-storage) echo isw_raid_member;; raid) echo linux_raid_member;; single-rebuild|rebuild-*) for arg; do last=$arg; done; case "$last" in */sda) echo LVM2_member;; esac;; esac''',
+                "udevadm":'''case "$1" in settle) exit 0;; esac
+echo 'ID_MODEL=Model "quoted"'
+case "$SCENARIO" in fc-udev) echo ID_BUS=scsi; echo ID_PATH=pci-0000:01:00.0-fc-0x50-lun-0;; multipath) echo DM_MULTIPATH_DEVICE_PATH=1;; *) echo ID_BUS=ata;; esac''',
+                "blkid":'''case "$SCENARIO" in probe-error) exit 4;; probe-ambiguous) exit 8;; btrfs-*) echo btrfs;; unsupported-storage) echo isw_raid_member;; raid) echo linux_raid_member;; single-rebuild|rebuild-*) for arg; do last=$arg; done; case "$last" in */sda) echo LVM2_member;; esac;; esac''',
+                "btrfs":'''if [ "$1" = filesystem ]; then printf 'Total devices 1 FS bytes used 0\\n  devid 1 size 512 used 0 path %s\\n' "$4"; exit 0; fi
+echo 'flags 0x1'; echo 'csum 0x123 [match]'
+if [ "$SCENARIO" = btrfs-single ]; then echo 'num_devices 1'; else echo 'num_devices 2'; fi''',
                 "sleep":'''if [ "$SCENARIO" = late-disk ]; then ln -s "$ROOT/devices/pci0000:00/sda/sda" "$ROOT/sys/block/sda"; fi''',
                 # cdebconf sends protocol commands on inherited fd 3 and keeps
                 # original stdio on 4-6. The local chooser must preserve these.
@@ -138,19 +145,23 @@ fi''',
             (root/'original-input').write_text('preserved-input\n')
             runner='exec 3>"$ROOT/protocol" 4<"$ROOT/original-input" 5>"$ROOT/original-output" 6>"$ROOT/original-error"; exec /bin/sh "$ROOT/client.sh"'
             result=subprocess.run(['/bin/sh','-c',runner],text=True,capture_output=True,env=env,timeout=15)
-            if scenario in ('no-disk', 'unknown'):
+            if scenario in ('no-disk', 'unknown', 'fc-path', 'fc-udev', 'multipath'):
                 assert result.returncode != 0 and 'controller driver' in result.stderr, result
                 assert not (root/'discover.json').exists() and not (root/'guard-passed').exists()
                 continue
             inv=json.loads((root/'discover.json').read_text())
             assert inv['disks'][0]['serial']=='FIRST' and inv['disks'][0]['model']=='Model "quoted"', inv
-            success=scenario in ('single','late-disk','xfs','usb','preset','multiple','second-blocked','select-second','bad-choice','no-stty','raid-pair','single-rebuild','rebuild-usb','swap','slow-choice')
+            success=scenario in ('single','btrfs-single','late-disk','xfs','usb','preset','multiple','second-blocked','select-second','bad-choice','no-stty','raid-pair','single-rebuild','rebuild-usb','swap','slow-choice')
             if scenario == 'auth-changed':
                 assert 'authorization changed' in result.stderr and not (root/'install.json').exists(), result
             if scenario == 'install-unreachable':
                 assert 'installation authorization failed' in result.stderr, result
             if scenario == 'unsupported-storage':
                 assert 'Unsupported storage metadata: isw_raid_member' in result.stderr
+            if scenario in ('probe-error', 'probe-ambiguous'):
+                assert inv['disks'][0]['blocked'] == 'Cannot verify storage signatures'
+            if scenario == 'btrfs-multi':
+                assert inv['disks'][0]['blocked'] == 'Unsupported storage metadata: btrfs'
             assert (result.returncode==0)==success, (scenario,result.stdout,result.stderr)
             assert (root/'guard-passed').exists()==success, scenario
             if success:

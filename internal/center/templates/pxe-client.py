@@ -26,7 +26,8 @@ CONSOLE_HINT = 'Ventoy Center: answer the installation prompts on tty%s (Ctrl+Al
 # Leave three minutes of the controller's 15-minute ticket for final requests.
 TICKET_REFRESH_AFTER = 12 * 60
 failure_stage = 'pxe-initialize'
-UNSUPPORTED_STORAGE = frozenset(('isw_raid_member', 'ddf_raid_member', 'zfs_member', 'bcache'))
+UNSUPPORTED_STORAGE = frozenset(('isw_raid_member', 'ddf_raid_member', 'zfs_member', 'bcache', 'btrfs', 'mpath_member'))
+STORAGE_PROBE = r'''{{template "storage-probe.sh" .}}'''
 
 def reserve_console():
     # logind starts autovt@ when changing VTs; masking only getty@ does not
@@ -55,14 +56,19 @@ def read(path):
     with io.open(path, encoding='utf-8') as f:
         return f.read().strip()
 
-def disk_location(row):
+def disk_location(row, properties=''):
     device = os.path.realpath('/sys/class/block/' + row['NAME'])
     transport = row['TRAN'].lower()
-    if row['RM'] != '0' or transport == 'usb' or re.search(r'/usb[0-9]+/', device):
+    props = dict(line.split('=', 1) for line in properties.splitlines() if '=' in line)
+    bus = props.get('ID_BUS', '')
+    if row['RM'] != '0' or 'usb' in (transport, bus) or re.search(r'/usb[0-9]+/', device):
         return 'external'
     # Network and virtual block devices must not become implicit install targets.
-    if (re.search(r'/session[0-9]+/', device) or '/virtual/' in device or
-            transport in ('iscsi', 'fc', 'fcoe', 'tcp', 'rdma')):
+    remote = ('iscsi', 'fc', 'fcoe', 'tcp', 'rdma', 'fibre_channel')
+    if (re.search(r'/(?:rport-[^/]+|fc_remote_ports|session[0-9]+|virtual)/', device) or
+            re.search(r'-(?:fc|iscsi|fcoe)-', props.get('ID_PATH', '')) or
+            transport in remote or bus in remote or props.get('DM_MULTIPATH_DEVICE_PATH') == '1' or
+            props.get('ID_FS_TYPE') == 'mpath_member'):
         return 'unknown'
     if transport in ('ata', 'sata', 'sas', 'spi', 'nvme', 'virtio'):
         return 'internal'
@@ -161,17 +167,22 @@ def inventory(mac):
                 os.path.realpath('/sys/class/block/' + name) ==
                 '/sys/devices/virtual/block/' + name):
             continue
-        location = disk_location(row)
+        try:
+            properties = output(['udevadm', 'info', '--query=property', '--name=/dev/' + name])
+            location = disk_location(row, properties)
+            if location == 'internal':
+                for uuid in glob.glob('/sys/block/' + name + '/holders/*/dm/uuid'):
+                    if read(uuid).startswith('mpath-'):
+                        location = 'unknown'
+        except (IOError, OSError, subprocess.CalledProcessError):
+            properties = ''
+            location = 'unknown'
         serial = row['SERIAL'].strip()
         for relative in ('device/serial', 'serial'):
             fallback = '/sys/block/' + name + '/' + relative
             if not serial and os.path.isfile(fallback):
                 serial = read(fallback)
         if not serial and row['RO'] == '0' and location == 'internal':
-            try:
-                properties = output(['udevadm', 'info', '--query=property', '--name=/dev/' + name])
-            except subprocess.CalledProcessError:
-                properties = ''
             serial = next((line.split('=', 1)[1].strip() for line in properties.splitlines()
                            if line.startswith('ID_SERIAL_SHORT=')), '')
         blocked = ''
@@ -183,14 +194,17 @@ def inventory(mac):
             blocked = 'Missing or unsupported serial'
         else:
             mounts = output(['lsblk', '-nr', '-o', 'MOUNTPOINT', '/dev/' + name]).split()
-            if any(mount != '[SWAP]' for mount in mounts):
-                blocked = 'Mounted disk'
-            elif mounts:
-                blocked = 'Active swap'
+            try:
+                signatures = set(output(['sh', '-c', STORAGE_PROBE + '\nvc_disk_signatures "$1"', 'storage-probe', name]).split())
+            except (OSError, subprocess.CalledProcessError):
+                blocked = 'Cannot verify storage signatures'
             else:
-                signatures = set(output(['lsblk', '-nr', '-o', 'FSTYPE', '/dev/' + name]).split())
                 if signatures & UNSUPPORTED_STORAGE:
                     blocked = 'Unsupported storage metadata: ' + ', '.join(sorted(signatures & UNSUPPORTED_STORAGE))
+                elif any(mount != '[SWAP]' for mount in mounts):
+                    blocked = 'Mounted disk'
+                elif mounts:
+                    blocked = 'Active swap'
                 elif signatures & {'LVM2_member', 'linux_raid_member'}:
                     blocked = 'Existing LVM/RAID: prepare storage separately'
         disks.append(dict(name=name,serial=serial,model=row['MODEL'],size=int(row['SIZE']),blocked=blocked,location=location))
@@ -458,7 +472,7 @@ def current_ticket(work, inv, info, issued_at):
     if uptime_seconds() - issued_at < TICKET_REFRESH_AFTER:
         return info['ticket']
     refreshed = api(work, 'discover', inv)
-    for field in ('disk_policy', 'preset_disk', 'automatic_disk', 'filesystem', 'preset_filesystem'):
+    for field in ('disk_policy', 'preset_job', 'preset_disk', 'automatic_disk', 'filesystem', 'preset_filesystem'):
         if refreshed.get(field) != info.get(field):
             raise RuntimeError('PXE authorization changed while waiting at the console; boot the entry again')
     return refreshed['ticket']

@@ -95,13 +95,21 @@ fi
 [ -s "$src/support-url" ] || exit 0
 url=$(cat "$src/support-url")
 case "$url" in https://*/diagnostics/v1/report) ;; *) exit 0;; esac
+support_curl() {
+    [ ! -s "$src/support-ca.crt" ] || set -- --cacert "$src/support-ca.crt" "$@"
+    curl "$@"
+}
+support_wget() {
+    [ ! -s "$src/support-ca.crt" ] || set -- --ca-certificate="$src/support-ca.crt" "$@"
+    wget "$@"
+}
 if [ -s "$src/support-url6" ]; then
     probe() {
         health="${1%/diagnostics/v1/report}/healthz"
         if command -v curl >/dev/null 2>&1; then
-            curl --cacert "$src/support-ca.crt" --proto '=https' --silent --fail --connect-timeout 3 --max-time 5 "$health" >/dev/null 2>&1
+            support_curl --proto '=https' --silent --fail --connect-timeout 3 --max-time 5 "$health" >/dev/null 2>&1
         elif command -v wget >/dev/null 2>&1; then
-            wget --ca-certificate="$src/support-ca.crt" --tries=1 --timeout=4 --spider "$health" >/dev/null 2>&1
+            support_wget --tries=1 --timeout=4 --spider "$health" >/dev/null 2>&1
         else
             return 1
         fi
@@ -113,11 +121,11 @@ if [ -s "$src/support-url6" ]; then
     fi
 fi
 if command -v curl >/dev/null 2>&1; then
-    curl --config "$src/support-curl.conf" --cacert "$src/support-ca.crt" --proto '=https' \
+    support_curl --config "$src/support-curl.conf" --proto '=https' \
         --silent --show-error --fail --connect-timeout 5 --max-time 15 \
         -H 'Content-Type: text/plain' -H "X-Ventoy-Report-Kind: $kind" --data-binary "@$tmp/report" "$url" > "$tmp/receipt" 2>/dev/null
 elif command -v wget >/dev/null 2>&1; then
-    WGETRC="$src/support-wget.conf" wget --ca-certificate="$src/support-ca.crt" --tries=1 --timeout=15 \
+    WGETRC="$src/support-wget.conf" support_wget --tries=1 --timeout=15 \
         --header='Content-Type: text/plain' --header="X-Ventoy-Report-Kind: $kind" --post-file="$tmp/report" -O "$tmp/receipt" "$url" 2>/dev/null
 else exit 1
 fi

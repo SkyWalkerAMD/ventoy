@@ -55,6 +55,10 @@ class Boundaries(unittest.TestCase):
                 fy.configure(tmp, 'K'*32)
             run.assert_called_once()
             self.assertEqual(len(list(root.iterdir())), 3)
+            with patch.object(fy, 'backend', return_value='tain'), patch.object(fy, 'call', side_effect=install) as run:
+                fy.configure(tmp, 'K'*32, apply_release=True)
+                fy.configure(tmp, 'K'*32, apply_release=False)
+                run.assert_called_once()
 
     @unittest.skipUnless((source.parent / 'fyhoct_install.py').is_file(), 'requires FYHOCT setup source')
     def test_fyhoct_does_not_report_blocked_components_as_usable(self):
@@ -105,7 +109,10 @@ class Boundaries(unittest.TestCase):
                 client.save_json({'tool.sh': item}, 'archive-state.json')
                 (root/'tool.sh').write_bytes(payload)
                 with patch.object(client, 'ARCHIVES', os.path.realpath(tmp)):
-                    self.assertEqual(uninstall.managed_archives(), [item])
+                    self.assertEqual(uninstall.managed_archives(), [])
+                    owned = dict(item, managed=True, file_id=client.archive_identity(str(root/'tool.sh')))
+                    client.save_json({'tool.sh': owned}, 'archive-state.json')
+                    self.assertEqual(uninstall.managed_archives(), [owned])
                     (root/'tool.sh').write_bytes(b'edited')
                     self.assertEqual(uninstall.managed_archives(), [])
         self.assertEqual(uninstall.removal_commands('deb', [('owned', 'amd64')])[1],
@@ -119,8 +126,10 @@ class Boundaries(unittest.TestCase):
             root = Path(tmp)
             (root/'software-client.json').write_text('{"enabled":true,"fyhoct_install":true}')
             names = ['sckoct-fyh-1.2.6-1.el9.x86_64.rpm', 'other-1.x86_64.rpm', *fyhoct_install.COMPONENTS]
-            payload = b'fixture'
-            entries = [dict(path=n, size=len(payload), sha256=hashlib.sha256(payload).hexdigest()) for n in names]
+            payloads = dict((name, b'fixture') for name in names)
+            def entry(name):
+                return dict(path=name, size=len(payloads[name]), sha256=hashlib.sha256(payloads[name]).hexdigest())
+            entries = [entry(name) for name in names]
             group = dict(id='flat', **wanted, files=entries[:2])
             manifest = dict(schema=1, target=wanted, group=group, copy_files=entries[2:])
             events = []
@@ -128,7 +137,7 @@ class Boundaries(unittest.TestCase):
             class FakeClient:
                 def __init__(self, config): pass
                 def manifest(self, target): return manifest
-                def download(self, item, dest): Path(dest).write_bytes(payload)
+                def download(self, item, dest): Path(dest).write_bytes(payloads[item['path']])
                 def get(self, endpoint, params):
                     self_test.assertEqual(endpoint, 'fyhoct-install')
                     events.append('key')
@@ -144,22 +153,39 @@ class Boundaries(unittest.TestCase):
                 events.append([p['name'] for p in packages])
                 return len(packages)
 
-            def configure(directory, key):
+            def configure(directory, key, apply_release):
                 self.assertEqual(key, 'K'*32)
                 for name in fyhoct_install.COMPONENTS:
-                    self.assertEqual((Path(directory)/name).read_bytes(), payload)
-                events.append('components')
+                    self.assertEqual((Path(directory)/name).read_bytes(), payloads[name])
+                events.append(('components', apply_release))
 
             with patch.object(client, 'HERE', str(root)), patch.object(client, 'STATE', str(root/'state')), \
                  patch.object(client, 'ARCHIVES', str(root/'files')), patch.object(client, 'Client', FakeClient), \
                  patch.object(client, 'target', return_value=wanted), patch.object(client, 'metadata', side_effect=metadata), \
                  patch.object(client, 'transaction', side_effect=transaction), \
                  patch.object(client, 'verify'), patch.object(client, 'installed', return_value={}), \
-                 patch.object(fyhoct_install, 'configure', side_effect=configure):
+                 patch.object(fyhoct_install, 'configure', side_effect=configure) as components:
                 client.execute('--list-software')
                 self.assertEqual(events, [])
                 client.execute('--install-fyhoct')
-                self.assertEqual(events, ['key', ['sckoct-fyh'], 'components'])
+                self.assertEqual(events, ['key', ['sckoct-fyh'], ('components', True)])
+                receipt = root/'state/fyhoct-components.json'
+                self.assertEqual(json.loads(receipt.read_text())['components'],
+                                 dict((name, entry(name)['sha256']) for name in fyhoct_install.COMPONENTS))
+                client.execute('--install-fyhoct')
+                self.assertEqual(events[-1], ('components', False))
+                for i, name in enumerate(fyhoct_install.COMPONENTS):
+                    payloads[name] = b'new-'+name.encode()
+                    manifest['copy_files'][i] = entry(name)
+                    client.execute('--install-fyhoct')
+                    self.assertEqual(events[-1], ('components', True))
+                components.side_effect = RuntimeError('component check failed')
+                with self.assertRaisesRegex(RuntimeError, 'component check failed'):
+                    client.execute('--install-fyhoct')
+                self.assertIsNone(json.loads(receipt.read_text()))
+                components.side_effect = configure
+                client.execute('--install-fyhoct')
+                self.assertEqual(events[-1], ('components', True))
                 self.assertFalse((root/'files'/names[1]).exists())
                 self.assertFalse((root/'state/last-result.json').exists())
                 events.clear()
@@ -463,6 +489,88 @@ class Boundaries(unittest.TestCase):
                 dest.unlink(); (root/'files').rmdir(); (root/'files').symlink_to(root, target_is_directory=True)
                 with self.assertRaises(RuntimeError): client.sync_archives(api, [item(payload)])
 
+    @unittest.skipIf(sys.platform == 'win32', 'Linux filesystem ownership and atomic publication')
+    def test_reused_and_legacy_files_keep_their_ownership(self):
+        import uninstall
+        wanted = dict(os='ubuntu', version='24.04', arch='amd64')
+        name = 'app_1.0~rc1_amd64.deb'
+        data = b'package fixture'
+        def entry():
+            return dict(path=name, size=len(data), sha256=hashlib.sha256(data).hexdigest())
+        class Source:
+            def download(self, item, dest):
+                Path(dest).write_bytes(data)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root/'files'
+            dest = directory/name
+            directory.mkdir(mode=0o700)
+            dest.write_bytes(data)
+            group = dict(id='auto/ubuntu/24.04/amd64/default', **wanted, files=[entry()])
+            client.validate_manifest(dict(schema=1, target=wanted, group=group), wanted)
+            with patch.object(client, 'ARCHIVES', os.path.realpath(directory)), patch.object(client, 'STATE', str(root/'state')), \
+                 patch.object(uninstall, 'software', client):
+                for record in [{}, {name: entry()}]:
+                    client.save_json(record, 'archive-state.json')
+                    client.sync_archives(Source(), [entry()], packages=True)
+                    self.assertFalse(client.read_state('archive-state.json', {})[name]['managed'])
+                    self.assertEqual(uninstall.managed_archives(), [])
+                data = b'new package'
+                with self.assertRaisesRegex(RuntimeError, 'move the existing file aside'):
+                    client.sync_archives(Source(), [entry()], packages=True)
+                self.assertEqual(dest.read_bytes(), b'package fixture')
+                dest.rename(root/'operator-copy')
+
+                # Power loss between publishing the file and finalizing its receipt.
+                save = client.save_json
+                def interrupt(records, filename):
+                    if filename == 'archive-state.json' and records[name].get('managed') and 'pending' not in records[name]:
+                        raise RuntimeError('interrupted after publish')
+                    save(records, filename)
+                with patch.object(client, 'save_json', side_effect=interrupt):
+                    with self.assertRaisesRegex(RuntimeError, 'interrupted after publish'):
+                        client.sync_archives(Source(), [entry()], packages=True)
+                self.assertEqual([x['path'] for x in uninstall.managed_archives()], [name])
+                with patch.object(Source, 'download', side_effect=AssertionError('unexpected repeat download')):
+                    client.sync_archives(Source(), [entry()], packages=True)
+                self.assertEqual([x['path'] for x in uninstall.managed_archives()], [name])
+                replacement = root/'operator-replacement'
+                replacement.write_bytes(data)
+                replacement.replace(dest)
+                self.assertEqual(uninstall.managed_archives(), [])
+                client.sync_archives(Source(), [entry()], packages=True)
+                self.assertFalse(client.read_state('archive-state.json', {})[name]['managed'])
+
+    def test_empty_manifest_and_disabled_node_actions_are_skipped(self):
+        wanted = dict(os='ubuntu', version='24.04', arch='amd64')
+        manifest = dict(schema=1, target=wanted, group=None, archives=[], copy_files=[])
+        class Source:
+            def __init__(self, config): pass
+            def manifest(self, target): return manifest
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'software-client.json').write_text('{"enabled":true,"node_join":true}')
+            with patch.object(client, 'HERE', tmp), patch.object(client, 'STATE', str(root/'state')), \
+                 patch.object(client, 'Client', Source), patch.object(client, 'target', return_value=wanted), \
+                 patch.object(client, 'installed', return_value={}), patch.object(client, 'configure_nodes', return_value=[]) as join, \
+                 patch('sys.stdout', new_callable=io.StringIO) as output:
+                client.execute('--list-software')
+                join.assert_not_called()
+                # A legacy empty success must also be skipped by the offline check.
+                client.save_report(dict(status='verified', target=wanted, manifest=manifest, packages=[],
+                                        copy_only_policy=list(client.COPY_ONLY_PACKAGES)))
+                client.execute('--check-software')
+                self.assertIn('SKIPPED:', output.getvalue())
+                client.execute('--software')
+                join.assert_called_once()
+                self.assertEqual(client.read_state('last-result.json', {})['status'], 'skipped')
+                client.execute('--check-software')
+                self.assertNotIn('VERIFIED:', output.getvalue())
+                (root/'software-client.json').write_text('{"enabled":false}')
+                client.execute('--software')
+                client.execute('--check-software')
+                self.assertNotIn('VERIFIED:', output.getvalue())
+
     @unittest.skipIf(sys.platform == 'win32', 'Linux filesystem delivery')
     def test_archive_only_execution_and_readonly_check(self):
         wanted = dict(os='ubuntu', version='24.04', arch='amd64')
@@ -516,6 +624,34 @@ class Boundaries(unittest.TestCase):
             with self.assertRaises(RuntimeError): client.validate_manifest(bad,target)
         bad = copy.deepcopy(manifest);bad['group']['files'] *= 2
         with self.assertRaises(RuntimeError): client.validate_manifest(bad,target)
+
+    def test_software_selects_reachable_trusted_endpoint_before_sending_credentials(self):
+        primary = 'https://192.0.2.2:26080'
+        alternate = 'https://[2001:db8::2]:26080'
+        config = dict(url=primary, url6=alternate, token='a'*64)
+        for reachable in (primary, alternate, None):
+            with self.subTest(reachable=reachable), patch.object(client, 'build_opener') as build:
+                requests = []
+                def open_request(req, timeout):
+                    requests.append((req.full_url, req.get_header('Authorization'), timeout))
+                    if req.full_url.endswith('/healthz'):
+                        if req.full_url != str(reachable)+'/healthz':
+                            raise IOError('fixture endpoint unreachable')
+                        return io.BytesIO(b'{"status":"ok"}')
+                    return io.BytesIO(b'fixture response')
+                build.return_value.open.side_effect = open_request
+                if not reachable:
+                    with self.assertRaisesRegex(RuntimeError, 'Cannot reach'):
+                        client.Client(config)
+                    self.assertTrue(all(token is None for _, token, _ in requests))
+                    continue
+                api = client.Client(config)
+                self.assertTrue(all(token is None and timeout == 5 for _, token, timeout in requests))
+                for endpoint, timeout in (('setup-release', 60), ('manifest', 1200), ('package', 1200)):
+                    api.get(endpoint, {}).close()
+                    self.assertEqual(requests[-1], (reachable+'/software/v1/'+endpoint+'?', 'Bearer '+'a'*64, timeout))
+        with self.assertRaises(RuntimeError):
+            client.Client(dict(config, url6='http://[2001:db8::2]:26080'))
 
     def test_transport_integrity_and_no_redirect(self):
         class Handler(BaseHTTPRequestHandler):

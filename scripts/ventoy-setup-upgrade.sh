@@ -49,7 +49,8 @@ def payload(raw):
     digest = hashlib.sha256(data).hexdigest().encode('ascii')
     if not re.search(b"['\"]" + digest + b"['\"]", header):
         raise ValueError('Legacy setup payload checksum mismatch')
-    wanted = {'VERSION': 256, 'software-client.json': 16384, 'software-ca.crt': 65536}
+    wanted = {'VERSION': 256, 'software-client.json': 16384, 'software-ca.crt': 65536,
+              'support-url6': 2048}
     found, total = {}, 0
     with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as archive:
         for index, member in enumerate(archive):
@@ -80,9 +81,19 @@ def transport(files, ca_path):
     if not config.get('enabled'):
         raise ValueError('Legacy package has no enabled center distribution')
     origin = config['url'].rstrip('/')
-    url = urlsplit(origin)
-    if url.scheme != 'https' or not url.hostname or url.username or url.password or url.path or url.query or url.fragment:
-        raise ValueError('Center must be an HTTPS origin without credentials')
+    alternate = config.get('url6', '').rstrip('/')
+    # Some older runners recorded the IPv6 controller only for diagnostics.
+    if not alternate and 'support-url6' in files:
+        diagnostic = files['support-url6'].decode('utf-8').strip()
+        suffix = '/diagnostics/v1/report'
+        if not diagnostic.endswith(suffix):
+            raise ValueError('Invalid legacy IPv6 diagnostic endpoint')
+        alternate = diagnostic[:-len(suffix)]
+    for candidate in ([origin, alternate] if alternate else [origin]):
+        url = urlsplit(candidate)
+        if (url.scheme != 'https' or not url.hostname or url.username is not None or
+                url.password is not None or url.path or '?' in candidate or '#' in candidate):
+            raise ValueError('Center must be an HTTPS origin without credentials')
     token = config.get('token', '')
     if not re.match(r'^[a-f0-9]{64}\Z', token):
         raise ValueError('Invalid center download credential')
@@ -96,6 +107,21 @@ def transport(files, ca_path):
             f.write(files['software-ca.crt'])
     context = ssl.create_default_context(cafile=ca_path if ca else None)
     opener = build_opener(NoRedirect(), HTTPSHandler(context=context))
+    if alternate:
+        for candidate in (origin, alternate):
+            try:
+                response = opener.open(Request(candidate + '/healthz'), timeout=5)
+                try:
+                    status = json.loads(response.read(1025).decode('utf-8'))
+                finally:
+                    response.close()
+                if isinstance(status, dict) and status.get('status') == 'ok':
+                    origin = candidate
+                    break
+            except (IOError, ValueError):
+                continue
+        else:
+            raise ValueError('Cannot reach the center over IPv4 or IPv6')
     def get(endpoint):
         request = Request(origin + '/software/v1/' + endpoint,
                           headers={'Authorization': 'Bearer ' + token})

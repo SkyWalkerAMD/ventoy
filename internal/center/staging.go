@@ -49,22 +49,22 @@ type PreparationPlan struct {
 	Reason             string `json:"reason,omitempty"`
 }
 
-func managedPaths(j PrivateJob) (isoDir, scriptDir, script string, err error) {
+func managedPaths(j PrivateJob) (isoDir, scriptDir, script, injection string, err error) {
 	if !jobIDRE.MatchString(j.ID) {
-		return "", "", "", errors.New("任务编号无效")
+		return "", "", "", "", errors.New("任务编号无效")
 	}
 	p, err := resolveProfile(j.Profile, j.OS)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", "", err
 	}
 	if p.OS == "windows" {
-		return "", "", "", errors.New("当前自动准备仅支持 Linux；Windows 请使用安装包")
+		return "", "", "", "", errors.New("当前自动准备仅支持 Linux；Windows 请使用安装包")
 	}
 	script = map[string]string{"kickstart": "kickstart.cfg", "autoinstall": "user-data", "preseed": "preseed.cfg", "ubiquity": "preseed.cfg"}[p.Installer]
 	if script == "" {
-		return "", "", "", errors.New("未知安装模板")
+		return "", "", "", "", errors.New("未知安装模板")
 	}
-	return path.Join(managedISO, j.ID), path.Join(managedScripts, j.ID), script, nil
+	return path.Join(managedISO, j.ID), path.Join(managedScripts, j.ID), script, bootInjectionName(p.ID), nil
 }
 
 // Use only a configured local installation; never infer a server from a URL.
@@ -117,7 +117,7 @@ func ensureManagedDir(r *os.Root, name string) error {
 
 func (s *Server) plan(j PrivateJob) PreparationPlan {
 	p := PreparationPlan{JobID: j.ID, MAC: j.Machine.MAC, ManualBinding: true, Prepared: j.Preparation != nil && !j.Preparation.PreparedAt.IsZero()}
-	i, d, script, err := managedPaths(j)
+	i, d, script, injectionName, err := managedPaths(j)
 	if err != nil {
 		p.Reason = err.Error()
 		return p
@@ -126,7 +126,6 @@ func (s *Server) plan(j PrivateJob) PreparationPlan {
 	p.ScriptPath = path.Join(d, script)
 	p.ImageSelection = strings.TrimPrefix(p.ISOPath, "iso/")
 	p.ScriptSelection = filepath.Join(s.config.IVentoyRoot, filepath.FromSlash(p.ScriptPath))
-	injectionName := bootInjectionName(j.Profile)
 	if injectionName != "" {
 		p.InjectionSelection = filepath.Join(s.config.IVentoyRoot, filepath.FromSlash(d), injectionName)
 	}
@@ -216,7 +215,7 @@ func (s *Server) prepareJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) prepareFiles(root *os.Root, j PrivateJob, write bool) (*Preparation, error) {
-	isoDir, scriptDir, script, err := managedPaths(j)
+	isoDir, scriptDir, script, _, err := managedPaths(j)
 	if err != nil {
 		return nil, err
 	}
@@ -430,7 +429,7 @@ func (s *Server) cleanupJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func cleanupFiles(root *os.Root, j PrivateJob) error {
-	isoDir, scriptDir, _, err := managedPaths(j)
+	isoDir, scriptDir, _, _, err := managedPaths(j)
 	if err != nil {
 		return err
 	}

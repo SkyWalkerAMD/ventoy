@@ -4,6 +4,7 @@ set -eu
 umask 077
 export LC_ALL=C
 {{.StoragePreview}}
+{{template "storage-probe.sh" .}}
 report_failure() {
     echo "Ventoy Center stopped: $1" >&2
     if [ "${console_open:-}" = yes ]; then printf '\nVentoy Center stopped: %s\nNo installation will start. Boot PXE again after correcting this condition.\n' "$1" >&9; fi
@@ -71,14 +72,7 @@ inventory() {
                 disk_serial=$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//' "$fallback")
             fi
         done
-        connection=$(readlink -f "$block")
-        bus=$(printf '%s\n' "$properties" | sed -n 's/^ID_BUS=//p')
-        location=unknown
-        case "$connection:$bus" in
-            */usb[0-9]*/*|*:usb) location=external;;
-            */session[0-9]*/*|*/virtual/*|*:iscsi|*:fc|*:fcoe|*:tcp|*:rdma) ;;
-            */pci[0-9a-f:]*/*) location=internal;;
-        esac
+        location=$(vc_disk_location "$block" "$properties" '')
         [ "$(cat "$block/removable")" = 0 ] || location=external
         blocked=
         storage_blocked=
@@ -87,7 +81,8 @@ inventory() {
         case "$disk_serial" in ''|*[!A-Za-z0-9_.:/-]*) blocked='Missing or unsupported disk_serial';; esac
         [ "${#disk_serial}" -le 120 ] || blocked='Unsupported disk_serial length'
         for node in "$block" "$block"/"$name"*; do
-            [ -r "$node/dev" ] || continue
+            [ "$node" = "$block" ] || [ -f "$node/partition" ] || continue
+            if [ ! -r "$node/dev" ]; then blocked='Cannot verify storage device'; continue; fi
             minor=$(cat "$node/dev")
             # Debian 10's installer omits awk. Read the mount device field
             # with shell builtins so missing utilities cannot hide a mount.
@@ -101,9 +96,9 @@ inventory() {
             done < "$work/swaps"
             if [ -f "$work/active-swap" ]; then storage_blocked='Active swap'; rm -f "$work/active-swap"; fi
             for holder in "$node"/holders/*; do [ ! -e "$holder" ] || storage_blocked='Active RAID or LVM'; done
-            fs=$(blkid -o value -s TYPE "$dev" || true)
+            if ! fs=$(vc_storage_signature "$dev"); then blocked='Cannot verify storage signatures'; continue; fi
             case "$fs" in
-                isw_raid_member|ddf_raid_member|zfs_member|bcache)
+                isw_raid_member|ddf_raid_member|zfs_member|bcache|btrfs|mpath_member)
                     [ -n "$blocked" ] || blocked="Unsupported storage metadata: $fs";;
                 LVM2_member|linux_raid_member) storage_blocked='Existing LVM or RAID';;
             esac

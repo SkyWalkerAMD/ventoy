@@ -10,13 +10,14 @@ case "${1:-}" in
     --apply|--resume|--check|--software|--list-software|--check-software|--install-fyhoct|--uninstall|--restore-user-login|--check-login|--help|-h)
         mode=$1; shift;;
 esac
-name=; offline=0; keep_passwords=0; login_user=; legacy=0
+name=; offline=0; keep_passwords=0; login_user=; legacy=0; password_fd=0
 die() { echo "Manual setup: $*" >&2; exit 1; }
 while (($#)); do
     case "$1" in
         --hostname) (($# >= 2)) || exit 2; name=$2; shift;;
         --offline) offline=1;;
         --keep-passwords) keep_passwords=1;;
+        --root-password-fd) password_fd=1;;
         --include-legacy-packages) legacy=1;;
         --login-user) (($# >= 2)) && [[ -n $2 && $2 != -* ]] || exit 2; login_user=$2; shift;;
         *) die "Unknown argument: $1";;
@@ -74,6 +75,15 @@ HELP
         exit 0;;
     *) exit 2;;
 esac
+[[ $password_fd == 0 || $mode == --resume ]] || die 'Password handoff requires resume.'
+set +ax
+unset new_root_password
+new_root_password=
+if ((password_fd)); then
+    ulimit -c 0
+    IFS= read -r new_root_password <&9 && [[ -n $new_root_password ]] || die 'Root password handoff was interrupted.'
+    exec 9<&-
+fi
 if [[ -n $login_user && $mode != --restore-user-login && $mode != --uninstall ]]; then
     die '--login-user requires --restore-user-login or --uninstall.'
 fi
@@ -172,17 +182,55 @@ choose_hostname() {
     name=${name,,}
     _si_hostname_valid "$name" || { echo 'Invalid --hostname; setup has not been applied.' >&2; exit 2; }
 }
+write_setup_status() {
+    local path=$1
+    printf '%s\n' "$2" > "$path.new" && mv -f -- "$path.new" "$path"
+}
+current_stage=initialization
+setup_stage() { current_stage=$1; printf '\nSETUP_STAGE: %s\n' "$current_stage"; }
+support_report_ready=0
+status_file=$state/status
+[[ $mode != --check ]] || status_file=$state/system-check-status
+finish_setup() {
+    local rc=$? result
+    if ((rc == 3)) && [[ ! -f $status_file || $(<"$status_file") != 'pending '* ]]; then rc=1; fi
+    if ((rc != 0 && rc != 3)); then
+        result="failed stage=$current_stage exit=$rc time=$(date -Is)"
+        write_setup_status "$status_file" "$result"
+        if [[ $mode == --resume && $current_stage == 'system verification' ]]; then
+            write_setup_status "$state/system-check-status" "$result"
+        fi
+        echo "SETUP_FAILED_STAGE: $current_stage (exit $rc)" >&2
+    fi
+    # A check may invalidate a previous success. Only a full resume can
+    # complete a transaction, including software and account requests.
+    if [[ $mode == --check && -f $state/status && $(<"$state/status") == 'verified '* ]]; then
+        if [[ -f $state/root-password-pending ]]; then
+            write_setup_status "$state/status" "pending root password request time=$(date -Is)"
+        elif [[ -f $state/software-request && $(<"$state/software-request") == 1 ]]; then
+            write_setup_status "$state/status" "pending software request time=$(date -Is)"
+        elif ((rc != 0)) && { [[ "$here" -ef /opt/ventoy-manual/current ]] ||
+                [[ -f $state/configuration-release && ${configuration_release:-} == "$(<"$state/configuration-release")" ]]; }; then
+            write_setup_status "$state/status" "$(<"$status_file")"
+        fi
+    fi
+    flock -u 7
+    if ((support_report_ready)) && [[ -f "$here/support-report.sh" ]]; then /bin/sh "$here/support-report.sh" || true; fi
+    exit "$rc"
+}
 if [[ $mode == --apply ]]; then
     (cd "$here" && sha256sum --status -c SHA256SUMS) || die 'Package integrity check failed.'
     # Resolve interactive inputs before installing drivers, changing accounts or downloading software.
     source "$here/safe-server-init.sh"
     choose_hostname
-    set +ax
-    unset new_root_password
-    new_root_password=
-    if [[ $keep_passwords == 0 && -t 0 && -t 1 && -t 2 ]]; then
+    root_intent=default
+    if [[ $keep_passwords == 1 ]]; then
+        root_intent=keep
+    elif [[ -t 0 && -t 1 && -t 2 ]]; then
         ulimit -c 0
         new_root_password=$(bash "$here/root-password.sh" --prompt) || exit $?
+        root_intent=keep
+        [[ -z $new_root_password ]] || root_intent=change
     fi
     # An existing setup owns account policy, not the administrator's current
     # passwords. Upgrades/retries must not reset them or try stale defaults.
@@ -190,6 +238,9 @@ if [[ $mode == --apply ]]; then
         keep_passwords=1
     fi
     # Keep a complete offline copy for automatic post-reboot continuation.
+    current_stage='setup payload installation'
+    trap finish_setup EXIT
+    write_setup_status "$status_file" "running $(date -Is)"
     release=$(sha256sum "$here/SHA256SUMS" | cut -c1-16)
     dest=/opt/ventoy-manual/$release
     [[ ! -L /opt/ventoy-manual && ! -L "$dest" ]] || die 'Unexpected package directory symlink.'
@@ -206,6 +257,14 @@ if [[ $mode == --apply ]]; then
     ln -sfn "$dest" /opt/ventoy-manual/current.new
     mv -Tf /opt/ventoy-manual/current.new /opt/ventoy-manual/current
     args=(--resume)
+    case "$root_intent" in
+        change)
+            printf 'Operator password verification required\n' > "$state/root-password-pending"
+            args+=(--root-password-fd);;
+        keep)
+            printf 'Retain the existing root password\n' > "$state/root-password-custom"
+            rm -f -- "$state/root-password-pending";;
+    esac
     # This is a one-time request, not a permanent hostname policy. Older
     # releases left hostname-request behind forever; never replay that file.
     if [[ -n "$name" ]]; then
@@ -234,41 +293,58 @@ if [[ $mode == --apply ]]; then
     systemctl daemon-reload
     systemctl enable ventoy-manual-init.service
     systemctl reset-failed ventoy-manual-init.service || true
+    trap - EXIT
     flock -u 7
-    if [[ -z $new_root_password ]]; then
-        exec bash "$dest/install.sh" "${args[@]}"
+    if [[ $root_intent == change ]]; then
+        exec bash "$dest/install.sh" "${args[@]}" 9< <(printf '%s\n' "$new_root_password")
     fi
-    setup_rc=0
-    bash "$dest/install.sh" "${args[@]}" || setup_rc=$?
-    case "$setup_rc" in
-        0|3|4)
-            password_rc=0
-            printf '%s\n' "$new_root_password" | bash "$dest/root-password.sh" --apply || password_rc=$?
-            if ((password_rc && setup_rc != 4)); then setup_rc=$password_rc; fi;;
-    esac
-    unset new_root_password
-    exit "$setup_rc"
+    exec bash "$dest/install.sh" "${args[@]}"
 fi
+trap finish_setup EXIT
+write_setup_status "$status_file" "running $(date -Is)"
 [[ -f "$state/offline" && -f "$state/keep-passwords" ]] || die 'Run setup without arguments (or with --apply) first.'
 offline=$(cat "$state/offline"); keep_passwords=$(cat "$state/keep-passwords")
 # Old runners can have a configured marker but no versioned migration state.
 # The content digest also handles rebuilds with changed embedded policy/config.
-(cd "$here" && sha256sum --status -c SHA256SUMS) || die 'Stored package integrity check failed.'
 configuration_release=$(sha256sum "$here/SHA256SUMS" | cut -d' ' -f1)
+(cd "$here" && sha256sum --status -c SHA256SUMS) || die 'Stored package integrity check failed.'
+support_report_ready=1
 if [[ -f "$state/accounts-set" && $(cat "$state/accounts-set") == user ]]; then keep_passwords=1; fi
 export VC_MANUAL_OFFLINE=$offline
 exec > >(tee -a /var/log/ventoy-manual-init.log) 2>&1
 printf '\n[%s] mode=%s os=%s/%s kernel=%s\n' "$(date -Is)" "$mode" "$ID" "$VERSION_ID" "$(uname -r)"
-current_stage=initialization
-setup_stage() { current_stage=$1; printf '\nSETUP_STAGE: %s\n' "$current_stage"; }
-trap 'rc=$?; flock -u 7; if ((rc != 0 && rc != 3)); then printf "failed stage=%s exit=%s time=%s\n" "$current_stage" "$rc" "$(date -Is)" > "$state/status"; echo "SETUP_FAILED_STAGE: $current_stage (exit $rc)" >&2; fi; if [[ -f "$here/support-report.sh" ]]; then /bin/sh "$here/support-report.sh" || true; fi' EXIT
 if [[ $mode == --resume ]]; then
     /bin/sh "$here/support-install.sh" /
     systemctl daemon-reload
     systemctl start ventoy-install-report.timer
 fi
-printf 'running %s\n' "$(date -Is)" > "$state/status"
 pending=0
+if [[ $mode == --resume ]]; then
+    # Older interrupted releases could leave these two private plaintext files
+    # on disk. The setup lock excludes an ongoing account verification.
+    for folder in "$state"/password-check.* "$state"/login-check.*; do
+        [[ -d $folder && ! -L $folder && $(stat -c '%a:%u' "$folder") == 700:0 ]] || continue
+        case "${folder##*/}" in password-check.*) secret_file=$folder/root-password;; *) secret_file=$folder/password;; esac
+        if [[ -f $secret_file && ! -L $secret_file && $(stat -c '%a:%u' "$secret_file") == 600:0 ]]; then
+            rm -f -- "$secret_file" || die 'Cannot remove an old password verification file.'
+        fi
+    done
+fi
+if [[ -e "$state/root-password-pending" || -n $new_root_password ]]; then
+    setup_stage 'SSH and accounts'
+    [[ -n $new_root_password && -f "$state/root-password-pending" ]] ||
+        die 'Root password verification is pending. Run interactive setup to enter the password again or explicitly retain the current one.'
+fi
+setup_accounts() {
+    if [[ -n $new_root_password ]]; then
+        printf '%s\n' "$new_root_password" | bash "$here/root-password.sh" --apply "$1" "$keep_passwords" || return 1
+        unset new_root_password
+        new_root_password=
+        rm -f -- "$state/root-password-pending"
+    else
+        bash "$here/manual-ssh.sh" "$1" "$keep_passwords"
+    fi
+}
 if [[ $mode == --resume ]]; then
     # A console/SSH login can become available before Ubuntu's first-boot
     # cloud-config job finishes writing SSH and hostname settings. Join that
@@ -327,7 +403,7 @@ if [[ $mode == --resume ]]; then
         rc=0; bash "$here/manual-network.sh" --apply 7>&- || rc=$?
         case "$rc" in 0) ;; 3) pending=1;; *) die "Network setup failed (exit $rc).";; esac
         setup_stage 'SSH and accounts'
-        rc=0; bash "$here/manual-ssh.sh" --apply "$keep_passwords" || rc=$?
+        rc=0; setup_accounts --apply || rc=$?
         if ((rc != 0)); then
             # Persist the requested update policy even if a missing SSH package
             # must wait until the E610 driver is active after reboot.
@@ -337,17 +413,22 @@ if [[ $mode == --resume ]]; then
         setup_stage 'kernel lock and automatic-update policy'
         sh "$here/linux-update-policy.sh" --apply
         systemctl set-default multi-user.target
-        install -m 0755 "$here/safe-server-init.sh" /usr/local/sbin/safe-server-init
-        if command -v restorecon >/dev/null; then restorecon /usr/local/sbin/safe-server-init; fi
         touch "$state/configured"
     else
+        if [[ -n $new_root_password ]]; then
+            setup_stage 'SSH and accounts'
+            setup_accounts --check || die 'Root password verification failed. Keep this session open and rerun interactive setup.'
+        fi
         # A newly available E610 interface after reboot needs DHCP once.
         setup_stage 'DHCP configuration'
         rc=0; bash "$here/manual-network.sh" --apply 7>&- || rc=$?
         case "$rc" in 0) ;; 3) pending=1;; *) die "Network setup failed (exit $rc).";; esac
     fi
+    setup_stage 'safe-server-init installation'
+    bash "$here/safe-server-init-file.sh" --apply "$state" "$here/safe-server-init.sh" /usr/local/sbin/safe-server-init
 fi
 setup_stage 'system verification'
+write_setup_status "$state/system-check-status" "running $(date -Is)"
 [[ -f "$state/configured" ]] || die 'Initial configuration has not completed.'
 [[ -s /etc/hostname && $(hostname) == "$(cat /etc/hostname)" ]] || die 'Hostname verification failed.'
 sh "$here/linux-update-policy.sh" --check
@@ -356,6 +437,7 @@ rc=0; bash "$here/manual-network.sh" --check || rc=$?
 case "$rc" in 0) ;; 3) pending=1;; *) die "Network verification failed (exit $rc).";; esac
 rc=0; bash "$here/e610-driver.sh" --check "$here/e610" || rc=$?
 case "$rc" in 0) ;; 3) pending=1;; *) die "E610 verification failed (exit $rc).";; esac
+bash "$here/safe-server-init-file.sh" --check "$state" "$here/safe-server-init.sh" /usr/local/sbin/safe-server-init
 [[ $(systemctl get-default) == multi-user.target ]] || die 'CLI boot target verification failed.'
 if [[ $mode == --resume ]]; then
     # Record only after the new policy passed its checks. A failed migration
@@ -367,6 +449,9 @@ if [[ $mode == --resume ]]; then
 elif [[ ! -f "$state/configuration-release" || $(cat "$state/configuration-release") != "$configuration_release" ]]; then
     die 'This setup version has not been applied. Run full setup or --upgrade first.'
 fi
+system_result="verified boot=$(cat /proc/sys/kernel/random/boot_id) time=$(date -Is)"
+if ((pending)); then system_result="pending $(date -Is)"; fi
+write_setup_status "$state/system-check-status" "$system_result"
 if [[ $mode == --resume && $offline == 0 && -f "$state/software-request" && $(cat "$state/software-request") == 1 ]]; then
     # Only a user invocation of full setup creates this request. Normal subsequent
     # boots never fetch newly published software or upgrade existing packages.
@@ -389,11 +474,20 @@ if [[ $mode == --resume && $offline == 0 && -f "$state/software-request" && $(ca
     fi
     printf '0\n' > "$state/software-request"
 fi
+if [[ $mode == --resume && $offline == 1 && -f $state/software-request && $(<"$state/software-request") == 1 ]]; then
+    write_setup_status "$state/status" "pending software request (offline) time=$(date -Is)"
+    echo 'PENDING: software installation was requested and still needs online setup.'
+    exit 3
+fi
 if ((pending)); then
     echo 'PENDING: settings saved; driver reboot, firmware enrollment, or DHCP lease is still required.'
     echo 'Review the DHCP/E610 messages above. Requested software results are reported separately.'
-    printf 'pending %s\n' "$(date -Is)" > "$state/status"
+    if [[ $mode == --resume ]]; then write_setup_status "$state/status" "$system_result"; fi
     exit 3
 fi
-printf 'verified boot=%s time=%s\n' "$(cat /proc/sys/kernel/random/boot_id)" "$(date -Is)" > "$state/status"
-echo 'VERIFIED: SSH, hostname, networking, kernel lock, automatic-update disablement, and E610 status.'
+if [[ $mode == --check ]]; then
+    echo 'SYSTEM_CHECK_VERIFIED: SSH, hostname, networking, kernel lock, automatic-update disablement, and E610 status.'
+else
+    write_setup_status "$state/status" "$system_result"
+    echo 'VERIFIED: system configuration and all requested setup steps completed.'
+fi

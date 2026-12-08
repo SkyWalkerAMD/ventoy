@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-const version = "1.0.3"
+const version = "1.0.4"
 
 func notifyReady() error {
 	address := os.Getenv("NOTIFY_SOCKET")
@@ -47,10 +47,15 @@ func command(name string, args ...string) (string, error) {
 	return strings.TrimSpace(string(b)), nil
 }
 
-func serviceGroup(product string) (string, error) {
-	raw, err := command("systemctl", "show", product+"-node.service", "--property=LoadState", "--property=ControlGroup")
+type nodeService struct {
+	group string
+	pid   int
+}
+
+func readService(product string) (nodeService, error) {
+	raw, err := command("systemctl", "show", product+"-node.service", "--property=LoadState", "--property=ControlGroup", "--property=MainPID")
 	if err != nil {
-		return "", err
+		return nodeService{}, err
 	}
 	fields := map[string]string{}
 	for _, line := range strings.Split(raw, "\n") {
@@ -60,13 +65,17 @@ func serviceGroup(product string) (string, error) {
 		}
 	}
 	if fields["LoadState"] != "loaded" {
-		return "", fmt.Errorf("%s-node.service is not installed; run this helper on the test NODE", product)
+		return nodeService{}, fmt.Errorf("%s-node.service is not installed; run this helper on the test NODE", product)
 	}
 	g := fields["ControlGroup"]
 	if g != "" && (g == "/" || !strings.HasPrefix(g, "/") || filepath.Clean(g) != g || !strings.HasSuffix(g, "/"+product+"-node.service")) {
-		return "", errors.New("unexpected node service cgroup")
+		return nodeService{}, errors.New("unexpected node service cgroup")
 	}
-	return g, nil
+	pid, err := strconv.Atoi(fields["MainPID"])
+	if err != nil || pid < 0 {
+		return nodeService{}, errors.New("cannot read node MainPID")
+	}
+	return nodeService{group: g, pid: pid}, nil
 }
 
 func preflight(product string) error {
@@ -86,7 +95,7 @@ func preflight(product string) error {
 			return fmt.Errorf("required packaged executable missing: %s (checked %v)", tool, toolPaths(product, tool))
 		}
 	}
-	_, err := serviceGroup(product)
+	_, err := readService(product)
 	return err
 }
 
@@ -147,7 +156,7 @@ func loadState(path, product, boot string) (*journal, error) {
 		return state, nil
 	}
 	for key, s := range old.Threads {
-		if key != s.key() || s.PID <= 0 || s.TID <= 0 || s.ProcessStart == 0 || s.ThreadStart == 0 || s.Original != 19 {
+		if key != s.key() || s.PID <= 0 || s.TID <= 0 || s.ProcessStart == 0 || s.ThreadStart == 0 || s.Original != 19 || (s.Image != nil && s.Image.Inode == 0) {
 			return nil, errors.New("invalid saved thread identity")
 		}
 	}
@@ -157,7 +166,11 @@ func loadState(path, product, boot string) (*journal, error) {
 func jsonPrint(value any) { b, _ := json.MarshalIndent(value, "", "  "); fmt.Println(string(b)) }
 
 func runController(product, action string) error {
-	if err := preflight(product); err != nil {
+	if action == "restore" {
+		if err := rootOnly(); err != nil {
+			return err
+		}
+	} else if err := preflight(product); err != nil {
 		return err
 	}
 	dir := "/run/p95-priority-" + product
@@ -181,11 +194,11 @@ func runController(product, action string) error {
 	c := controller{Proc: newProc(product), State: state, Set: setNice}
 	c.Save = func() error { return atomicState(statePath, state) }
 	if action == "restore" {
-		group, err := serviceGroup(product)
+		node, err := readService(product)
 		if err != nil {
 			return err
 		}
-		n, err := c.restore(group)
+		n, err := c.restore(node.group)
 		jsonPrint(map[string]any{"restored_threads": n})
 		return err
 	}
@@ -195,22 +208,15 @@ func runController(product, action string) error {
 	fmt.Println("Scope: node service cgroup + packaged mprime + torture arguments + node working directory.")
 	var loopErr error
 	ready := false
-	checkedGroup := ""
 	for ctx.Err() == nil {
-		group, err := serviceGroup(product)
-		if err == nil && group != "" {
-			if group != checkedGroup {
-				_, err = checkScheduling(product)
-				if err == nil {
-					checkedGroup = group
-				}
-			}
-		} else if group == "" {
-			checkedGroup = ""
+		node, err := readService(product)
+		var scheduling schedulingState
+		if err == nil {
+			scheduling, err = node.scheduling(os.ReadFile, true)
 		}
-		if err == nil && group != "" {
+		if err == nil && scheduling.CPUActive {
 			var n int
-			n, err = c.adjust(group)
+			n, err = c.adjust(node.group)
 			if n > 0 {
 				fmt.Printf("%s adjusted_threads=%d nice=0\n", time.Now().Format(time.RFC3339), n)
 			}
@@ -232,10 +238,10 @@ func runController(product, action string) error {
 		case <-time.After(time.Second):
 		}
 	}
-	group, err := serviceGroup(product)
+	node, err := readService(product)
 	if err == nil {
 		var n int
-		n, err = c.restore(group)
+		n, err = c.restore(node.group)
 		fmt.Printf("Stopped: restored_threads=%d retained_undo_records=%d\n", n, len(state.Threads))
 	}
 	if err != nil {
@@ -326,7 +332,7 @@ func observe(product string, seconds int) error {
 	if err := preflight(product); err != nil {
 		return err
 	}
-	group, err := serviceGroup(product)
+	node, err := readService(product)
 	if err != nil {
 		return err
 	}
@@ -339,33 +345,33 @@ func observe(product string, seconds int) error {
 	if err != nil || hz <= 0 {
 		return errors.New("cannot read CLK_TCK")
 	}
-	before, err := p.discover(group)
+	before, err := p.discover(node.group)
 	if err != nil {
 		return err
 	}
 	start := time.Now()
 	fmt.Fprintf(os.Stderr, "Read-only sampling for %d seconds; no workload will be started.\n", seconds)
 	time.Sleep(time.Duration(seconds) * time.Second)
-	afterGroup, err := serviceGroup(product)
+	afterNode, err := readService(product)
 	if err != nil {
 		return err
 	}
-	if afterGroup != group {
+	if afterNode != node {
 		return errors.New("node service changed during sampling; sample again")
 	}
-	after, err := p.discover(group)
+	after, err := p.discover(afterNode.group)
 	if err != nil {
 		return err
 	}
 	elapsed := time.Since(start).Seconds()
 	active, _ := command("systemctl", "is-active", "p95-priority-"+product+".service")
 	steps := summarize(before, after, elapsed, hz)
-	scheduling, schedulingErr := checkScheduling(product)
+	scheduling, schedulingErr := afterNode.scheduling(os.ReadFile, true)
 	ag, _ := os.ReadFile("/proc/sys/kernel/sched_autogroup_enabled")
 	if steps == nil {
 		steps = []stepSummary{}
 	}
-	jsonPrint(map[string]any{"version": version, "product": product, "helper_service_active": active == "active", "node_cgroup": group, "sched_autogroup_enabled": strings.TrimSpace(string(ag)), "cpu_scheduling": scheduling,
+	jsonPrint(map[string]any{"version": version, "product": product, "helper_service_active": active == "active", "node_cgroup": node.group, "sched_autogroup_enabled": strings.TrimSpace(string(ag)), "cpu_scheduling": scheduling,
 		"sample_seconds": elapsed, "steps": steps, "note": "CPU cores is summed CPU seconds / wall seconds. Progress is not a computation-correctness verdict. Empty steps means no recognized active workload; do not treat it as success."})
 	return schedulingErr
 }
@@ -382,10 +388,11 @@ func run() error {
 	f := flag.NewFlagSet(action, flag.ContinueOnError)
 	product := f.String("product", "fyhocsys", "node service/product")
 	seconds := f.Int("seconds", 10, "read-only status sample, 1 to 60 seconds")
+	allowInactive := f.Bool("allow-inactive", false, "allow an installed node to start later when checking scheduling")
 	if err := f.Parse(os.Args[2:]); err != nil {
 		return err
 	}
-	if f.NArg() != 0 || (*product != "fyhocsys" && *product != "sckocstp") || *seconds < 1 || *seconds > 60 {
+	if f.NArg() != 0 || (*product != "fyhocsys" && *product != "sckocstp") || *seconds < 1 || *seconds > 60 || (*allowInactive && action != "check-scheduling") {
 		return errors.New("invalid arguments")
 	}
 	switch action {
@@ -398,7 +405,11 @@ func run() error {
 	case "selfcheck":
 		return selfcheck()
 	case "check-scheduling":
-		state, err := checkScheduling(*product)
+		node, err := readService(*product)
+		if err != nil {
+			return err
+		}
+		state, err := node.scheduling(os.ReadFile, *allowInactive)
 		jsonPrint(state)
 		return err
 	case "watch", "restore":

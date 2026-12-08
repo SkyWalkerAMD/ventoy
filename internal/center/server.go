@@ -1,13 +1,16 @@
 package center
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"crypto/x509"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -39,13 +42,17 @@ type Server struct {
 	manualBundle   []byte
 	reportMu       sync.Mutex
 	lastReport     time.Time
+	reportRefs     map[string]bool // Protected by reportMu, initialized at first rotation.
 	cacheMu        sync.Mutex
 	cacheClient    *http.Client
 	cacheFlights   map[string]*cacheFlight
+	cacheReaders   map[string]*cacheReadPin
+	cacheHeld      int64 // replaced objects still open in downstream responses
 	cacheReserved  int64
 	cacheHits      uint64
 	cacheDownloads uint64
 	cacheFailures  uint64
+	softwareHashes softwareDigestCache
 }
 type Media struct {
 	Path             string `json:"path"`
@@ -54,13 +61,9 @@ type Media struct {
 }
 
 func NewServer(c Config) (*Server, error) {
-	b, err := os.ReadFile(c.AdminTokenFile)
+	token, err := readAdminToken(c.AdminTokenFile)
 	if err != nil {
 		return nil, err
-	}
-	token := strings.TrimSpace(string(b))
-	if len(token) < 32 {
-		return nil, errors.New("admin token must contain at least 32 characters")
 	}
 	s, err := openStore(c.DataDir)
 	if err != nil {
@@ -68,15 +71,46 @@ func NewServer(c Config) (*Server, error) {
 	}
 	server := &Server{config: c, store: s, admin: token}
 	if c.BootstrapCA != "" {
-		server.ca, err = os.ReadFile(c.BootstrapCA)
+		data, err := os.ReadFile(c.BootstrapCA)
 		if err != nil {
 			return nil, err
 		}
-		if !strings.Contains(string(server.ca), "-----BEGIN CERTIFICATE-----") {
-			return nil, errors.New("bootstrap CA must be a PEM certificate")
+		server.ca, err = bootstrapCertificates(data)
+		if err != nil {
+			return nil, err
 		}
 	}
 	return server, nil
+}
+
+// Only parsed public certificates may be embedded in client artifacts.
+func bootstrapCertificates(data []byte) ([]byte, error) {
+	const header = "-----BEGIN CERTIFICATE-----"
+	invalid := errors.New("bootstrap CA must contain only PEM-encoded X.509 certificates")
+	var chain bytes.Buffer
+	for data = bytes.TrimSpace(data); len(data) > 0; {
+		if !bytes.HasPrefix(data, []byte(header+"\n")) && !bytes.HasPrefix(data, []byte(header+"\r\n")) {
+			return nil, invalid
+		}
+		block, rest := pem.Decode(data)
+		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
+			return nil, invalid
+		}
+		// pem.Decode can skip a malformed block before a valid one.
+		if bytes.Contains(data[len(header):len(data)-len(rest)], []byte("-----BEGIN ")) {
+			return nil, invalid
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, invalid
+		}
+		pem.Encode(&chain, &pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
+		data = bytes.TrimSpace(rest)
+	}
+	if chain.Len() == 0 {
+		return nil, invalid
+	}
+	return chain.Bytes(), nil
 }
 
 func Serve(path string) error {
@@ -115,8 +149,39 @@ func serve(path string, staging bool) error {
 		return err
 	}
 	h := &http.Server{Addr: c.Listen, Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
+	primary, err := listenPrimary(c.Listen, c.PXEIPv6URL != "" && !staging)
+	if err != nil {
+		return err
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	return s.serveOn(ctx, h, primary, staging)
+}
+
+func listenPrimary(address string, separateIPv6 bool) (net.Listener, error) {
+	if !separateIPv6 {
+		return net.Listen("tcp", address)
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+		address = net.JoinHostPort("0.0.0.0", port)
+	}
+	return net.Listen("tcp4", address)
+}
+
+func (s *Server) serveOn(parent context.Context, h *http.Server, primary net.Listener, staging bool) error {
+	defer primary.Close()
+	ctx, stop := context.WithCancel(parent)
+	defer stop()
+	c := s.config
+	if !staging && c.InstallerCacheDir != "" {
+		if _, _, err := cacheInventory(c.InstallerCacheDir, nil, true); err != nil {
+			log.Printf("Installer cache recovery: %v", err)
+		}
+	}
 	auxiliary := func(server *http.Server, tlsConfig *tls.Config) {
 		go func() {
 			for ctx.Err() == nil {
@@ -152,13 +217,17 @@ func serve(path string, staging bool) error {
 		defer pxe6.Close()
 	}
 	var cacheServer *http.Server
+	cacheFailure := make(chan error, 1)
 	if c.InstallerCacheListen != "" {
 		// Only public, originally signed repository objects use this listener.
 		// Controller APIs, credentials and reports remain on the HTTPS listener.
 		mux := http.NewServeMux()
+		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprintln(w, "ventoy-installer-cache")
+		})
 		mux.HandleFunc("GET /installer-cache/{origin}/{path...}", s.installerCache)
 		cacheServer = &http.Server{Addr: c.InstallerCacheListen, Handler: mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 8 << 10}
-		listener, listenErr := net.Listen("tcp", c.InstallerCacheListen)
+		listener, listenErr := listenPrimary(c.InstallerCacheListen, pxe6 != nil)
 		if listenErr != nil {
 			return fmt.Errorf("installer cache: %w", listenErr)
 		}
@@ -166,6 +235,7 @@ func serve(path string, staging bool) error {
 		go func() {
 			if e := cacheServer.Serve(listener); e != nil && !errors.Is(e, http.ErrServerClosed) {
 				log.Printf("Installer cache stopped: %v", e)
+				cacheFailure <- e
 				stop()
 			}
 		}()
@@ -177,31 +247,44 @@ func serve(path string, staging bool) error {
 			defer cache6.Close()
 		}
 	}
+	drained := make(chan error, 1)
 	go func() {
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		h.Shutdown(shutdown)
-		if cacheServer != nil {
-			cacheServer.Shutdown(shutdown)
+		var wg sync.WaitGroup
+		var failures [4]error
+		for i, server := range []*http.Server{h, cacheServer, pxe6, cache6} {
+			if server != nil {
+				wg.Go(func() {
+					if err := server.Shutdown(shutdown); err != nil {
+						failures[i] = err
+						server.Close()
+					}
+				})
+			}
 		}
-		if pxe6 != nil {
-			pxe6.Shutdown(shutdown)
-		}
-		if cache6 != nil {
-			cache6.Shutdown(shutdown)
-		}
+		wg.Wait()
+		drained <- errors.Join(failures[:]...)
 	}()
 	log.Printf("Ventoy Center %s listening on %s", Version, c.Listen)
+	var err error
 	if c.TLSCert != "" {
-		err = h.ListenAndServeTLS(c.TLSCert, c.TLSKey)
+		err = h.ServeTLS(primary, c.TLSCert, c.TLSKey)
 	} else {
-		err = h.ListenAndServe()
+		err = h.Serve(primary)
 	}
+	stop()
 	if errors.Is(err, http.ErrServerClosed) {
-		return nil
+		err = nil
 	}
-	return err
+	drainErr := <-drained
+	select {
+	case cacheErr := <-cacheFailure:
+		err = errors.Join(err, cacheErr)
+	default:
+	}
+	return errors.Join(err, drainErr)
 }
 
 func pxeIPv6Handler(next http.Handler) http.Handler {
@@ -218,7 +301,7 @@ func pxeIPv6Handler(next http.Handler) http.Handler {
 
 func (s *Server) pxeRequestOrigin(r *http.Request) (string, bool) {
 	if r.TLS != nil && s.config.PXEIPv6URL != "" {
-		if local, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && "https://" + local.String() == s.config.PXEIPv6URL {
+		if local, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && "https://"+local.String() == s.config.PXEIPv6URL {
 			return s.config.PXEIPv6URL, true
 		}
 	}
@@ -246,6 +329,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("GET /api/installation-reports/{id}", s.auth(s.installationReports))
 	m.HandleFunc("GET /installer-cache/{origin}/{path...}", s.installerCache)
 	m.HandleFunc("GET /api/installer-cache", s.auth(s.installerCacheStatus))
+	m.HandleFunc("POST /api/installer-cache/verify", s.auth(s.verifyInstallerCacheObject))
 	m.HandleFunc("GET /software/v1/manifest", s.softwareAuth(s.softwareManifest))
 	m.HandleFunc("GET /software/v1/package", s.softwareAuth(s.softwarePackage))
 	m.HandleFunc("GET /software/v1/fyhoc-unlock", s.softwareAuth(s.softwareFYHOCUnlock))
@@ -262,7 +346,9 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("GET /api/jobs/{id}/preparation", s.auth(s.preparationPlan))
 	m.HandleFunc("POST /api/jobs/{id}/prepare", s.auth(s.prepareJob))
 	m.HandleFunc("POST /api/jobs/{id}/cleanup", s.auth(s.cleanupJob))
-	m.HandleFunc("POST /api/pxe/entries", s.auth(s.createPXEEntry))
+	m.HandleFunc("POST /api/pxe/entries", s.auth(s.savePXEEntry))
+	m.HandleFunc("PATCH /api/pxe/entries/{id}", s.auth(s.savePXEEntry))
+	m.HandleFunc("DELETE /api/pxe/entries/{id}", s.auth(s.deletePXEEntry))
 	m.HandleFunc("POST /api/pxe/entries/{id}/prepare", s.auth(s.preparePXEEntry))
 	m.HandleFunc("POST /api/pxe/entries/{id}/enabled", s.auth(s.enablePXEEntry))
 	m.HandleFunc("POST /pxe/{id}/discover", s.pxeDiscover)
@@ -389,6 +475,10 @@ func safeOpen(dir, name string, extensions ...string) (*os.File, error) {
 }
 
 func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.persistExpiredReady(); err != nil {
+		fail(w, 500, "无法保存已过期的任务授权")
+		return
+	}
 	state := s.store.snapshot()
 	jobs := make([]Job, 0, len(state.Jobs))
 	for i := len(state.Jobs) - 1; i >= 0; i-- {
@@ -403,7 +493,7 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	if pe != nil {
 		warnings = append(warnings, "节点包目录无法读取，请检查服务配置和权限")
 	}
-	respond(w, 200, map[string]any{"version": Version, "machines": state.Machines, "jobs": jobs, "images": isos, "packages": packages, "warnings": warnings, "profiles": profiles, "iventoy_url": s.config.IVentoyURL, "fyhocsys_url": s.config.FYHOCSYSURL, "public_url": s.config.PublicURL, "pxe_entries": publicPXEEntries(state), "linux_initial_password_configured": s.config.LinuxInitialPasswordHash != "", "linux_admin_username": s.config.LinuxAdminUsername})
+	respond(w, 200, map[string]any{"version": Version, "machines": state.Machines, "jobs": jobs, "images": isos, "packages": packages, "warnings": warnings, "profiles": profiles, "iventoy_url": s.config.IVentoyURL, "fyhocsys_url": s.config.FYHOCSYSURL, "public_url": s.config.PublicURL, "pxe_entries": publicPXEEntries(state), "retired_pxe_entries": state.RetiredPXEEntries, "linux_initial_password_configured": s.config.LinuxInitialPasswordHash != "", "linux_admin_username": s.config.LinuxAdminUsername})
 }
 
 func (s *Server) createMachine(w http.ResponseWriter, r *http.Request) {
@@ -456,8 +546,8 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error())
 		return
 	}
-	if p.OS == "debian" && len(s.ca) == 0 {
-		fail(w, 400, "Debian 安装环境需要显式 CA；请先配置 bootstrap_ca_file 后重启服务")
+	if err := s.checkInstallerTrust(p); err != nil {
+		fail(w, 400, err.Error())
 		return
 	}
 	// RAID authorizations must include the live inventory and both selected
@@ -666,6 +756,25 @@ func (s *Server) bootstrapJob(w http.ResponseWriter, r *http.Request) *PrivateJo
 	}
 	return j
 }
+
+const completionRetryWindow = 7 * 24 * time.Hour
+
+func bootEventDeadline(j *PrivateJob, next string) time.Time {
+	// A claimed task can report only its expected successful outcome after the
+	// authorization expires. Package, connection and claim routes keep their TTL.
+	if (next == "installed" && !j.Enroll && j.State == "installing") ||
+		(next == "enrolled" && j.Enroll && j.State == "enrolling") {
+		return j.Expires.Add(completionRetryWindow)
+	}
+	if (next == "installed" || next == "enrolled") && next == j.State && len(j.Events) > 0 {
+		last := j.Events[len(j.Events)-1]
+		if last.State == next {
+			return last.Time.Add(completionRetryWindow)
+		}
+	}
+	return j.Expires
+}
+
 func (s *Server) bootEvent(w http.ResponseWriter, r *http.Request) {
 	var e struct {
 		State string `json:"state"`
@@ -678,13 +787,17 @@ func (s *Server) bootEvent(w http.ResponseWriter, r *http.Request) {
 	completion := e.State == "installed" || e.State == "enrolled"
 	// Terminal credentials are erased. A digest can acknowledge only the
 	// identical completion event and cannot open the other bootstrap routes.
+	receipt := hex.EncodeToString(digest[:])
 	replayed := func(j *PrivateJob) bool {
-		return j != nil && token != "" && completion && j.State == e.State &&
-			time.Now().Before(j.Expires) && sameToken(j.CompletionDigest, hex.EncodeToString(digest[:]))
+		return j != nil && token != "" && completion && j.State == e.State && sameToken(j.CompletionDigest, receipt)
 	}
 	state := s.store.snapshot()
 	initial := findJob(&state, r.PathValue("id"))
 	if replayed(initial) {
+		if !time.Now().Before(bootEventDeadline(initial, e.State)) {
+			fail(w, 410, "任务完成回执重试期限已过")
+			return
+		}
 		respond(w, 200, map[string]bool{"ok": true})
 		return
 	}
@@ -692,16 +805,19 @@ func (s *Server) bootEvent(w http.ResponseWriter, r *http.Request) {
 		fail(w, 401, "任务凭据无效")
 		return
 	}
-	if time.Now().After(initial.Expires) || terminal(initial.State) || initial.State == "draft" {
+	if !time.Now().Before(bootEventDeadline(initial, e.State)) || terminal(initial.State) || initial.State == "draft" {
 		fail(w, 410, "任务已结束或已过期")
 		return
 	}
 	err := s.store.update(func(state *State) error {
 		j := findJob(state, r.PathValue("id"))
+		if j == nil || !time.Now().Before(bootEventDeadline(j, e.State)) {
+			return errors.New("任务已失效")
+		}
 		if replayed(j) {
 			return nil
 		}
-		if j == nil || !sameToken(j.Token, token) || time.Now().After(j.Expires) {
+		if j.Token == "" || !sameToken(j.Token, token) {
 			return errors.New("任务已失效")
 		}
 		if e.State == "installing" && j.PXEEntryID != "" {
@@ -714,7 +830,7 @@ func (s *Server) bootEvent(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		if completion {
-			j.CompletionDigest = hex.EncodeToString(digest[:])
+			j.CompletionDigest = receipt
 		}
 		return nil
 	})

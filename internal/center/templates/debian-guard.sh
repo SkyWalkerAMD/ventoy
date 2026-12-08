@@ -16,7 +16,8 @@ udevadm settle
 command -v blkid >/dev/null
 {{if .StorageGuard}}anna-install lvm2-udeb mdadm-udeb
 {{.StorageGuard}}
-{{else}}disk=
+{{else}}{{template "storage-probe.sh" .}}
+disk=
 count=0
 for block in /sys/block/*; do
     name=${block##*/}
@@ -34,9 +35,8 @@ for block in /sys/block/*; do
     fi
 done
 [ "$count" -eq 1 ] && [ -b "/dev/$disk" ] || { echo 'Target disk not uniquely identified' >&2; exit 1; }
-case "$(readlink -f "/sys/block/$disk")" in
-    */usb*/*|*/session*/*|*/virtual/*) echo 'External or virtual target rejected' >&2; exit 1;;
-esac
+properties=$(udevadm info --query=property --path="/sys/block/$disk")
+[ "$(vc_disk_location "/sys/block/$disk" "$properties" '')" = internal ] || { echo 'External or unverified target rejected' >&2; exit 1; }
 [ "$(cat "/sys/block/$disk/ro")" = 0 ] && [ "$(cat "/sys/block/$disk/removable")" = 0 ] || { echo 'Read-only or removable target rejected' >&2; exit 1; }
 for node in "/sys/block/$disk" /sys/block/"$disk"/"$disk"*; do
     [ -r "$node/dev" ] || continue
@@ -54,11 +54,10 @@ done
 for holder in /sys/block/"$disk"/holders/* /sys/block/"$disk"/"$disk"*/holders/*; do
     [ ! -e "$holder" ] || { echo 'Active RAID/LVM rejected' >&2; exit 1; }
 done
-for device in "/dev/$disk" /dev/"$disk"[0-9]* /dev/"$disk"p[0-9]*; do
-    [ -b "$device" ] || continue
-    fs_type=$(blkid -o value -s TYPE "$device" || true)
+signatures=$(vc_disk_signatures "$disk") || { echo 'Cannot verify storage signatures' >&2; exit 1; }
+for fs_type in $signatures; do
     case "$fs_type" in
-        isw_raid_member|ddf_raid_member|zfs_member|bcache) echo "Unsupported storage metadata: $fs_type" >&2; exit 1;;
+        isw_raid_member|ddf_raid_member|zfs_member|bcache|btrfs|mpath_member) echo "Unsupported storage metadata: $fs_type" >&2; exit 1;;
         LVM2_member|linux_raid_member) echo 'Existing LVM/RAID requires manual preparation' >&2; exit 1;;
     esac
 done

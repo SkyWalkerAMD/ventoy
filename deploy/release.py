@@ -18,7 +18,9 @@ import socket
 import ssl
 import subprocess
 import tarfile
+import tempfile
 import time
+import uuid
 from urllib.parse import urlsplit
 
 
@@ -32,6 +34,38 @@ def digest(p):
 
 def read(p):
     return json.loads(Path(p).read_text())
+
+
+def has_active_jobs(jobs):
+    for job in jobs:
+        state = job.get('state')
+        if state in ('installed', 'failed', 'canceled', 'enrolled', 'expired'):
+            continue
+        if state != 'ready':
+            return True
+        # Older snapshots retain ready after its deadline until the next controller write.
+        try:
+            deadline = rfc3339_ns(job.get('expires'))
+        except (TypeError, ValueError, OverflowError):
+            return True
+        # Round down on Python 3.6 where the nanosecond clock is unavailable.
+        now = time.time_ns() if hasattr(time, 'time_ns') else int(time.time()) * 10**9
+        if deadline > now:
+            return True
+    return False
+
+
+def read_config(path):
+    config = read(path)
+    # Keep the same base as the controller even when a copy is written to staging.
+    base = Path(path).absolute().parent
+    for field in ('data_dir', 'iso_dir', 'package_dir', 'software_dir', 'installer_cache_dir',
+                  'fyhoc_unlock_password_file', 'fyhoct_install_key_file', 'node_join_config_file',
+                  'admin_token_file', 'tls_cert_file', 'tls_key_file', 'bootstrap_ca_file', 'iventoy_root'):
+        value = config.get(field)
+        if value and not os.path.isabs(value):
+            config[field] = os.path.normpath(str(base / value))
+    return config
 
 
 def real(p):
@@ -51,21 +85,43 @@ def child(root, name):
 def replace(p, data, mode=0o600):
     p = real(p)
     st = p.stat() if p.exists() else None
-    tmp = p.with_name(p.name + '.release-next')
-    with tmp.open('xb') as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(tmp, (st.st_mode & 0o777) if st else mode)
-    if st:
-        os.chown(tmp, st.st_uid, st.st_gid)
-    os.replace(str(tmp), str(p))
+    fd, tmp = tempfile.mkstemp(prefix='.' + p.name + '.release-', dir=str(p.parent))
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+            f.flush()
+            if st:
+                os.fchown(f.fileno(), st.st_uid, st.st_gid)
+            os.fchmod(f.fileno(), (st.st_mode & 0o777) if st else mode)
+            os.fsync(f.fileno())
+        os.replace(tmp, str(p))
+        directory = os.open(str(p.parent), os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
     if shutil.which('restorecon'):
         subprocess.run(['restorecon', str(p)], check=True)
 
 
 def save(p, data):
     replace(p, (json.dumps(data, indent=2, ensure_ascii=False)+'\n').encode())
+
+
+def rfc3339_ns(timestamp):
+    # Go serializes filesystem times as RFC3339Nano. Keep the fractional
+    # nanoseconds that Python 3.6 datetime would otherwise discard.
+    match = re.fullmatch(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)', timestamp or '')
+    if not match:
+        raise ValueError('Missing or invalid RFC3339 timestamp')
+    zone = match.group(3).replace('Z', '+0000').replace(':', '')
+    stamp = datetime.datetime.strptime(match.group(1) + zone, '%Y-%m-%dT%H:%M:%S%z')
+    return int(stamp.timestamp()) * 10**9 + int((match.group(2) or '').ljust(9, '0'))
 
 
 def require_resources(allocations, memory_bytes):
@@ -93,7 +149,7 @@ class Release:
     def __init__(self, args):
         self.args = args
         self.cfgpath = real(args.config)
-        self.cfg = read(self.cfgpath)
+        self.cfg = read_config(self.cfgpath)
         self.root = real(self.cfg['iventoy_root'])
         self.data = real(self.cfg['data_dir'])
         self.state = self.data / 'state.json'
@@ -129,22 +185,47 @@ class Release:
             conn.close()
 
     def idle(self):
-        jobs = [j['id'] for j in read(self.state)['jobs']
-                if j['state'] not in ('installed', 'failed', 'canceled', 'enrolled')]
+        active = has_active_jobs(read(self.state)['jobs'])
         connections = subprocess.check_output(['ss', '-Htn', 'state', 'established',
             '( sport = :3260 or sport = :10809 or sport = :12049 or sport = :10445 or sport = :16000 )'], universal_newlines=True)
-        if jobs or connections.strip():
+        if active or connections.strip():
             raise RuntimeError('Active tasks or network media clients: publication deferred')
 
-    def healthy(self, version):
+    def healthy(self, version, services=('iventoy.service', 'ventoy-center.service')):
         for _ in range(60):
             try:
-                if json.loads(self.api('/healthz'))['version'] == version:
-                    subprocess.run(['systemctl', 'is-active', '--quiet', 'iventoy.service', 'ventoy-center.service'], check=True)
+                if self.running_version() == version:
+                    for service in services:
+                        subprocess.run(['systemctl', 'is-active', '--quiet', service], check=True)
                     return
             except Exception:
-                time.sleep(.5)
+                pass
+            time.sleep(.5)
         raise RuntimeError('Service health check failed')
+
+    def running_version(self):
+        return json.loads(self.api('/healthz'))['version']
+
+    def public_status(self):
+        path = self.data/'release-status.json'
+        return read(path) if path.exists() else {}
+
+    def baseline(self):
+        public = self.public_status()
+        version = self.running_version()
+        checksum = digest(self.binary)
+        if public.get('version', version) != version or public.get('binary_sha256', checksum) != checksum:
+            raise ValueError('Published status differs from the running release or binary')
+        return dict(version=version, binary_sha256=checksum, name=public.get('name'),
+                    published=public.get('published'), transaction_id=public.get('transaction_id'))
+
+    def check_pending(self):
+        for folder in self.base.iterdir():
+            if folder.is_symlink() or not (folder/'.release-owned').is_file():
+                continue
+            path = folder/'transaction.json'
+            if path.is_file() and read(path).get('state') in ('activating', 'rolling-back'):
+                raise ValueError('Recover the unfinished release before activating another: ' + folder.name)
 
     def audit_published(self, count):
         audit = json.loads(self.api('/api/operations/audit', {}))
@@ -257,7 +338,11 @@ class Release:
     def verified_native_backup(self):
         record = read(self.dir/'backup/native.json')
         saved = real(self.dir/'backup/native-config.dat')
-        if digest(saved) != record['sha256']:
+        view = record.get('view')
+        if (not isinstance(view, dict) or 'config' not in view or
+                ('images' in view and not isinstance(view['images'], dict)) or
+                not (0 <= record['mode'] <= 0o777 and record['uid'] >= 0 and record['gid'] >= 0) or
+                digest(saved) != record['sha256']):
             raise ValueError('Native configuration backup integrity check failed')
         return record, saved
 
@@ -277,9 +362,10 @@ class Release:
             raise RuntimeError('Native settings or image bindings changed after restart')
 
     def stage(self):
+        baseline = self.baseline()
         original = read(self.state)
         previous_size = 0
-        for entry in original['pxe_entries']:
+        for entry in original.get('pxe_entries') or []:
             prep = entry.get('preparation')
             if not prep:
                 raise ValueError('Prepare and bind new entries before staging a common release')
@@ -300,7 +386,7 @@ class Release:
                    iso_dir=str(stage/'iventoy/iso'), iventoy_root=str(stage/'iventoy'))
         # The installed server's URL/CA/client capability remain unchanged.
         state = dict(original, jobs=[], machines=[], pxe_tickets=[])
-        state['pxe_entries'] = json.loads(json.dumps(original['pxe_entries']))
+        state['pxe_entries'] = json.loads(json.dumps(original.get('pxe_entries') or []))
         for e in state['pxe_entries']:
             e.pop('preparation', None)
             e['enabled'] = False
@@ -336,7 +422,7 @@ class Release:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
-        entries = read(stage/'data/state.json')['pxe_entries']
+        entries = read(stage/'data/state.json').get('pxe_entries') or []
         files = {'ventoy-center': digest(self.dir/'ventoy-center'), 'ventoy-linux-setup.run': digest(self.dir/'ventoy-linux-setup.run')}
         for e in entries:
             prep = e['preparation']
@@ -358,25 +444,36 @@ class Release:
                             raise ValueError('Preloaded setup differs from release')
         manifest = dict(schema=1, name=self.args.name, version=version, created=datetime.datetime.utcnow().isoformat()+'Z',
                         source_commit=self.args.commit, files=files, entries=entries, config_sha256=digest(self.cfgpath),
-                        previous_version=json.loads(self.api('/healthz'))['version'], entry_count=len(entries))
+                         baseline=baseline, previous_version=baseline['version'], entry_count=len(entries))
+        if self.baseline() != baseline:
+            raise ValueError('Production release changed during staging; restage')
         save(self.dir/'manifest.json', manifest)
         self.verify()
         print('STAGED: '+str(self.dir), flush=True)
 
     def verify(self):
         m = read(self.dir/'manifest.json')
+        if m.get('name') != self.args.name or m.get('schema') != 1:
+            raise ValueError('Invalid release manifest')
         for name, value in m['files'].items():
             if digest(child(self.dir, name)) != value:
                 raise ValueError('Release file changed: '+name)
-        entries = read(self.state)['pxe_entries']
-        if {(e['id'], e['iso'], e['profile']) for e in entries} != {(e['id'], e['iso'], e['profile']) for e in m['entries']}:
+        self.verify_media(m)
+        return m
+
+    def verify_media(self, m):
+        entries = read(self.state).get('pxe_entries') or []
+        keys = {(e['id'], e['iso'], e['profile']) for e in entries}
+        if (len(keys) != len(entries) or len(keys) != len(m['entries']) or
+                keys != {(e['id'], e['iso'], e['profile']) for e in m['entries']}):
             raise ValueError('Production entry inventory changed; restage')
         for e in m['entries']:
             iso = child(self.root/'iso', e['iso']).stat()
             staged = child(self.dir/'stage/iventoy/iso', e['iso']).stat()
-            if (iso.st_dev, iso.st_ino, iso.st_size, iso.st_mtime_ns) != (staged.st_dev, staged.st_ino, staged.st_size, staged.st_mtime_ns):
+            prep = e['preparation']
+            if (not os.path.samestat(iso, staged) or iso.st_size != prep.get('source_size') or
+                    iso.st_mtime_ns != rfc3339_ns(prep.get('source_modified'))):
                 raise ValueError('ISO changed since staging')
-        return m
 
     def mappings(self, m):
         result = [(self.dir/'ventoy-center', self.binary), (self.dir/'ventoy-linux-setup.run', real(Path(self.cfg['software_dir'])/'ventoy-linux-setup.run'))]
@@ -387,10 +484,14 @@ class Release:
         return result
 
     def activate(self):
+        self.check_pending()
         m = self.verify()
         self.idle()
         if digest(self.cfgpath) != m['config_sha256']:
             raise ValueError('Production configuration changed; restage')
+        baseline = self.baseline()
+        if m['previous_version'] != baseline['version'] or m.get('baseline', baseline) != baseline:
+            raise ValueError('Production release differs from the staged predecessor; restage')
         targets = self.mappings(m)
         current = [dst.stat().st_size for _, dst in targets]
         native_size = (self.root/'data/config.dat').stat().st_size
@@ -405,33 +506,61 @@ class Release:
             print(json.dumps(dict(action='activate', version=m['version'], entries=m['entry_count'], idle=True, apply=False)))
             return
         backup = self.dir/'backup'
+        transaction_path = self.dir/'transaction.json'
+        previous_transaction = read(transaction_path) if transaction_path.exists() else {}
+        if previous_transaction.get('state') not in (None, 'rolled-back'):
+            raise ValueError('Release already has an activation transaction')
+        if backup.exists():
+            # A pre-stop failure can leave a partial backup. Never write into
+            # a previous attempt or discard its evidence.
+            retired = self.dir/('backup.previous-' + uuid.uuid4().hex)
+            backup.rename(retired)
+            if transaction_path.exists():
+                transaction_path.rename(retired/'transaction.json')
         backup.mkdir(mode=0o700)
         state_raw = self.state.read_bytes()
         state = json.loads(state_raw)
         records = []
         for i, (_, target) in enumerate(targets):
             real(target)
-            shutil.copy2(target, backup/str(i))
+            with target.open('rb') as source, (backup/str(i)).open('xb') as saved:
+                shutil.copyfileobj(source, saved)
+                saved.flush()
+                os.fsync(saved.fileno())
             st = target.stat()
-            records.append(dict(target=str(target), saved=str(i), sha256=digest(target), uid=st.st_uid, gid=st.st_gid, mode=st.st_mode & 0o777))
-        save(backup/'entries.json', state['pxe_entries'])
+            saved_hash = digest(backup/str(i))
+            if digest(target) != saved_hash:
+                raise ValueError('Managed file changed during backup')
+            records.append(dict(target=str(target), saved=str(i), sha256=saved_hash, uid=st.st_uid, gid=st.st_gid, mode=st.st_mode & 0o777))
+        save(backup/'entries.json', state.get('pxe_entries') or [])
         save(backup/'files.json', records)
         old_public = self.data/'release-status.json'
         save(backup/'release-status.json', read(old_public) if old_public.exists() else {})
         network = self.network_snapshot()
         save(backup/'network.json', network)
         self.backup_native(network)
+        transaction_id = uuid.uuid4().hex
+        save(backup/'predecessor.json', dict(transaction_id=transaction_id, baseline=baseline))
+        metadata = {name: digest(backup/name) for name in self.backup_metadata}
+        transaction = dict(state='activating', phase='stopping', version=m['version'],
+                           transaction_id=transaction_id, backup_sha256=metadata,
+                           manifest_sha256=digest(self.dir/'manifest.json'))
+        self.verified_backup(m, transaction)
         self.idle()
         require_resources(replacements, memory)
-        if self.state.read_bytes() != state_raw:
+        if self.state.read_bytes() != state_raw or self.baseline() != baseline:
             raise ValueError('State changed during backup; publication deferred')
         if digest(self.root/'data/config.dat') != read(backup/'native.json')['sha256']:
             raise ValueError('Native configuration changed before stop; publication deferred')
-        save(self.dir/'transaction.json', dict(state='activating', version=m['version']))
+        self.verify_media(m)
+        save(transaction_path, transaction)
         try:
             subprocess.run(['systemctl', 'stop', 'iventoy.service', 'ventoy-center.service'], check=True)
             if self.state.read_bytes() != state_raw:
                 raise ValueError('State changed during stop')
+            self.verify_media(m)
+            transaction['phase'] = 'replacing'
+            save(transaction_path, transaction)
             self.restore_native_file()
             for src, target in targets:
                 replace(target, src.read_bytes())
@@ -442,83 +571,177 @@ class Release:
             os.chown(setup, setup.stat().st_uid, self.state.stat().st_gid)
             os.chmod(setup, 0o740)
             staged = {e['id']: e for e in m['entries']}
-            for e in state['pxe_entries']:
+            for e in state.get('pxe_entries') or []:
                 e['preparation'] = staged[e['id']]['preparation']
                 e['preparation']['root'] = str(self.root)
             replace(self.state, (json.dumps(state, indent=2)+'\n').encode())
-            public = dict(name=m['name'], version=m['version'], previous_version=m['previous_version'],
+            public = dict(name=m['name'], version=m['version'], previous_version=baseline['version'],
+                          transaction_id=transaction_id,
                           source_commit=m['source_commit'], published=datetime.datetime.utcnow().isoformat()+'Z',
                           setup_sha256=m['files']['ventoy-linux-setup.run'], binary_sha256=m['files']['ventoy-center'],
                           entry_count=m['entry_count'], rollback_available=True, physical_acceptance='pending')
-            save(old_public, public)
-            st = self.state.stat()
-            os.chown(old_public, st.st_uid, st.st_gid)
-            subprocess.run(['systemctl', 'start', 'ventoy-center.service', 'iventoy.service'], check=True)
-            self.restore_network(network)
-            self.audit_native()
-            self.healthy(m['version'])
+            transaction['phase'] = 'validating'
+            save(transaction_path, transaction)
+            # Complete all controller and file checks before allowing new
+            # media clients. Native image bindings can be read only when PXE runs.
+            subprocess.run(['systemctl', 'start', 'ventoy-center.service'], check=True)
+            self.healthy(m['version'], ('ventoy-center.service',))
             for src, target in targets:
                 if digest(src) != digest(target):
                     raise ValueError('Published file mismatch')
             self.audit_published(m['entry_count'])
-            save(self.dir/'transaction.json', dict(state='published', **public))
+            subprocess.run(['systemctl', 'start', 'iventoy.service'], check=True)
+            self.restore_network(network)
+            self.audit_native()
+            self.healthy(m['version'])
+            save(old_public, public)
+            st = self.state.stat()
+            os.chown(old_public, st.st_uid, st.st_gid)
+            transaction.update(public, state='published', phase='complete')
+            save(transaction_path, transaction)
             print('PUBLISHED '+m['version'], flush=True)
         except Exception:
-            self.restore(m)
+            self.rollback_transaction(m, read(transaction_path), apply=True)
             raise
 
-    def restore(self, m):
-        # Preserve newly created jobs; only restore the same entry inventory.
-        records = read(self.dir/'backup/files.json')
+    backup_metadata = ('files.json', 'entries.json', 'release-status.json', 'network.json', 'native.json', 'predecessor.json')
+
+    def verified_backup(self, m, transaction):
+        backup = self.dir/'backup'
+        sums = transaction.get('backup_sha256')
+        if sums is not None:
+            if set(sums) != set(self.backup_metadata) or any(digest(child(backup, name)) != value for name, value in sums.items()):
+                raise ValueError('Backup metadata integrity check failed')
+        records = read(backup/'files.json')
         allowed = {str(dst) for _, dst in self.mappings(m)}
-        if {r['target'] for r in records} != allowed:
+        saved_hashes = {r['target']: r['sha256'] for r in records}
+        if len(records) != len(allowed) or set(saved_hashes) != allowed:
             raise ValueError('Backup destinations differ from managed release')
         for r in records:
-            if digest(child(self.dir/'backup', r['saved'])) != r['sha256']:
+            if digest(child(backup, r['saved'])) != r['sha256']:
                 raise ValueError('Backup integrity check failed')
+            if not (0 <= r['mode'] <= 0o777 and r['uid'] >= 0 and r['gid'] >= 0):
+                raise ValueError('Invalid backup file ownership or mode')
         self.verified_native_backup()
-        state = read(self.state)
-        previous = {e['id']: e for e in read(self.dir/'backup/entries.json')}
-        if set(previous) != {e['id'] for e in state['pxe_entries']}:
-            raise ValueError('Entry inventory changed; do not overwrite')
-        subprocess.run(['systemctl', 'stop', 'iventoy.service', 'ventoy-center.service'], check=True)
-        # A stop may flush state. Preserve these latest job updates too.
-        state = read(self.state)
-        if set(previous) != {e['id'] for e in state['pxe_entries']}:
+        entries = read(backup/'entries.json')
+        previous = {e['id']: e for e in entries}
+        if (len(entries) != len(previous) or
+                {(e['id'], e['iso'], e['profile']) for e in entries} !=
+                {(e['id'], e['iso'], e['profile']) for e in m['entries']}):
+            raise ValueError('Backup entry inventory differs from staged release')
+        for e in m['entries']:
+            prep = previous[e['id']].get('preparation') or {}
+            if (prep.get('script_path') != e['preparation']['script_path'] or
+                    set(prep.get('files', {})) != set(e['preparation']['files'])):
+                raise ValueError('Backup entry bindings differ from managed files')
+            folder = Path(prep['script_path']).parent
+            for name, checksum in prep['files'].items():
+                if saved_hashes[str(child(self.root, str(folder/name)))] != checksum:
+                    raise ValueError('Backup entry checksum differs from its saved file')
+        status = read(backup/'release-status.json')
+        binary = next(r['sha256'] for r in records if r['target'] == str(self.binary))
+        version = status.get('version', m['previous_version'])
+        if status.get('binary_sha256', binary) != binary:
+            raise ValueError('Predecessor binary differs from its backed-up release status')
+        if sums is not None:
+            pred = read(backup/'predecessor.json')
+            if (pred['transaction_id'] != transaction.get('transaction_id') or
+                    pred['baseline']['binary_sha256'] != binary or pred['baseline']['version'] != version):
+                raise ValueError('Backup belongs to a different predecessor or transaction')
+        network = read(backup/'network.json')
+        if network.get('status') not in ('running', 'ready') or (network['status'] == 'running' and not network.get('start')):
+            raise ValueError('Invalid backed-up network state')
+        return records, previous, status, binary, version, network
+
+    def start_previous(self, network, version):
+        subprocess.run(['systemctl', 'start', 'ventoy-center.service', 'iventoy.service'], check=True)
+        self.restore_network(network)
+        self.healthy(version)
+
+    def rollback_transaction(self, m, transaction, apply):
+        if ('manifest_sha256' in transaction and
+                transaction['manifest_sha256'] != digest(self.dir/'manifest.json')):
+            raise ValueError('Release manifest differs from the activation transaction')
+        current = self.public_status()
+        owned = (current.get('name') == m['name'] and current.get('version') == m['version'] and
+                 current.get('binary_sha256') == m['files']['ventoy-center'] and
+                 current.get('transaction_id') == transaction.get('transaction_id'))
+        interrupted = transaction.get('state') in ('activating', 'rolling-back')
+        if not interrupted and (transaction.get('state') != 'published' or not owned):
+            raise ValueError('Rollback only applies to the currently published release')
+        records, previous, status, binary, version, network = self.verified_backup(m, transaction)
+        current_binary = digest(self.binary)
+        if (not owned and current != status or current_binary != m['files']['ventoy-center']
+                and not (interrupted and current_binary == binary)):
+            raise ValueError('Rollback only applies to the currently published release or its interrupted transaction')
+        untouched = transaction.get('state') == 'activating' and transaction.get('phase') == 'stopping'
+        if untouched and (current != status or current_binary != binary):
+            raise ValueError('Live release differs from predecessor before replacement')
+        if not untouched:
+            self.check_restore_inventory(previous, read(self.state))
+            # During final native validation the network may already have
+            # accepted clients. Leave their services running for a later retry.
+            self.idle()
+        if not apply:
+            print('Rollback verified; add --apply to restore '+version)
+            return
+        transaction_path = self.dir/'transaction.json'
+        if untouched:
+            active = subprocess.check_output(['systemctl', 'show', '-p', 'ActiveState', 'iventoy.service'],
+                                             universal_newlines=True).strip()
+            if active in ('ActiveState=inactive', 'ActiveState=failed'):
+                # iVentoy may have been interrupted while flushing config.dat.
+                self.restore_native_file()
+            self.start_previous(network, version)
+            transaction.update(state='rolled-back', version=version)
+            save(transaction_path, transaction)
+            return
+        transaction.update(state='rolling-back')
+        save(transaction_path, transaction)
+        try:
+            subprocess.run(['systemctl', 'stop', 'iventoy.service', 'ventoy-center.service'], check=True)
+            state = read(self.state)
+            self.check_restore_inventory(previous, state)
+            self.idle()
+        except Exception:
             subprocess.run(['systemctl', 'start', 'ventoy-center.service', 'iventoy.service'], check=True)
-            raise ValueError('Entry inventory changed during stop; services restarted without rollback')
+            self.restore_network(network)
+            raise
         for r in records:
             target = Path(r['target'])
             replace(target, (self.dir/'backup'/r['saved']).read_bytes())
             os.chown(target, r['uid'], r['gid'])
             os.chmod(target, r['mode'])
-        for e in state['pxe_entries']:
+        for e in state.get('pxe_entries') or []:
             e['preparation'] = previous[e['id']]['preparation']
         save(self.state, state)
-        save(self.data/'release-status.json', read(self.dir/'backup/release-status.json'))
+        public = self.data/'release-status.json'
+        save(public, status)
         st = self.state.stat()
-        os.chown(self.data/'release-status.json', st.st_uid, st.st_gid)
+        os.chown(public, st.st_uid, st.st_gid)
         self.restore_native_file()
-        subprocess.run(['systemctl', 'start', 'ventoy-center.service', 'iventoy.service'], check=True)
-        self.restore_network(read(self.dir/'backup/network.json'))
+        self.start_previous(network, version)
         self.audit_native()
-        self.healthy(m['previous_version'])
-        save(self.dir/'transaction.json', dict(state='rolled-back', version=m['previous_version']))
-        print('ROLLED_BACK '+m['previous_version'])
+        transaction.update(state='rolled-back', version=version)
+        save(transaction_path, transaction)
+        print('ROLLED_BACK '+version, flush=True)
+
+    @staticmethod
+    def check_restore_inventory(previous, state):
+        entries = state.get('pxe_entries') or []
+        expected = {(e['id'], e['iso'], e['profile']) for e in previous.values()}
+        if len(entries) != len(expected) or {(e['id'], e['iso'], e['profile']) for e in entries} != expected:
+            raise ValueError('Entry inventory changed; do not overwrite')
 
     def rollback(self):
-        m = self.verify()
-        self.idle()
-        status = self.data/'release-status.json'
-        current = read(status) if status.exists() else {}
+        m = read(self.dir/'manifest.json')
+        if m.get('name') != self.args.name or m.get('schema') != 1:
+            raise ValueError('Invalid release manifest')
         transaction = read(self.dir/'transaction.json')
-        interrupted = transaction.get('state') == 'activating'
-        if not interrupted and (current.get('name') != m['name'] or transaction.get('state') != 'published'):
-            raise ValueError('Rollback only applies to the currently published release')
-        if self.args.apply:
-            self.restore(m)
-        else:
-            print('Rollback verified; add --apply to restore '+m['previous_version'])
+        if transaction.get('state') == 'published':
+            # The successor may have stopped before updating public status.
+            self.check_pending()
+        self.rollback_transaction(m, transaction, self.args.apply)
 
 
 def main():

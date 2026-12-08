@@ -1,5 +1,6 @@
 """Run report/cache hooks in disposable roots; compare previews to native sizing."""
 import importlib.util
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -10,6 +11,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / 'internal/center/assets/install-support'
+spec = importlib.util.spec_from_file_location('acceptance', ROOT/'scripts/validate_install_acceptance.py')
+acceptance = importlib.util.module_from_spec(spec); spec.loader.exec_module(acceptance)
 
 
 def run(script, *args, env=None, ok=True):
@@ -45,6 +48,22 @@ with tempfile.TemporaryDirectory() as directory:
     apt_config = (target/'etc/apt/apt.conf.d/90ventoy-installer-cache').read_text()
     assert 'Acquire::http::Timeout "1200"' in apt_config
     assert 'Acquire::AllowInsecureRepositories "false"' in apt_config
+    probes = base/'cache-probes'
+    probes.mkdir()
+    probe = probes/'curl'
+    probe.write_text('#!/bin/sh\nfor url do :; done\n[ "$url" = "$TEST_CACHE/healthz" ] || exit 7\necho ventoy-installer-cache\n')
+    probe.chmod(0o700)
+    primary = 'http://192.168.1.2:26081'
+    alternate = 'http://[2001:db8::2]:26081'
+    (src/'support-cache-url6').write_text(alternate+'/installer-cache\n')
+    for available in (alternate, primary, ''):
+        env = dict(os.environ, PATH=str(probes)+':'+os.environ['PATH'], TEST_CACHE=available)
+        selected = run(src/'support-cache.sh', '--url', env=env).stdout.strip()
+        assert selected == (available+'/installer-cache' if available else '')
+        run(src/'support-cache.sh', target, env=env)
+        assert sources.read_text() == wanted.replace(primary, available or primary)
+        assert sources.with_name(sources.name+'.before-ventoy-cache').read_text() == original
+        assert 'https://mirror.example/' in custom.read_text()
     installed = run(src/'support-install.sh', target)
     assert not installed.stdout
     assert (target/'etc/hostname').read_text() == 'keep-my-host\n'
@@ -109,7 +128,7 @@ with tempfile.TemporaryDirectory() as directory:
     for name, body in stubs.items():
         p = target/'fake-bin'/name; p.write_text('#!/bin/sh\n'+body+'\n'); p.chmod(0o755)
     source = (ASSETS/'support-report.sh').read_text()
-    source = re.sub(r'(?<![\w/])/(var|run|etc|proc|usr|dev)(?=/)', lambda m: str(target)+m[0], source)
+    source = re.sub(r'(?<![\w/])/(var|run|etc|proc|usr|dev|root)(?=/)', lambda m: str(target)+m[0], source)
     script = base/'report.sh'; script.write_text(source)
     env = dict(os.environ, PATH=str(target/'fake-bin')+':'+os.environ['PATH'])
     (target/'tmp').mkdir()
@@ -137,6 +156,19 @@ with tempfile.TemporaryDirectory() as directory:
     assert saved.read_text() == report
     assert run(real_diag, 'observed', 'Installer warning', env=env, ok=False).returncode == 7
     assert (target/'tmp/ventoy-install-observed.log').exists() and saved.read_text() == report
+    (diag_dir/'support-url6').write_text('https://[2001:db8::2]/diagnostics/v1/report\n')
+    (target/'fake-bin/curl').write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$*" >> "$TEST_CURL_LOG"\nfor url do :; done\n'
+        '[ "$url" != https://test.invalid/healthz ] || exit 7\n')
+    for ca in ('', 'fixture CA'):
+        (diag_dir/'support-ca.crt').write_text(ca)
+        log = target/'curl-probes'
+        log.write_text('')
+        run(real_diag, 'resend', 'failure', env=dict(env, TEST_CURL_LOG=str(log)))
+        calls = log.read_text().splitlines()
+        assert len(calls) == 3 and 'https://[2001:db8::2]/diagnostics/v1/report' in calls[-1]
+        assert all(('--cacert' in call) == bool(ca) for call in calls)
+        assert all('--config' not in call for call in calls[:-1]) and '--config' in calls[-1]
     (diag_dir/'support-url').unlink()
     saved.unlink()
     console = target/'dev/tty1'
@@ -168,7 +200,8 @@ with tempfile.TemporaryDirectory() as directory:
     upload_failure.touch()
     stops = commands.read_text().splitlines().count('stop ventoy-install-report.timer')
     run(script, env=env)
-    assert commands.read_text().splitlines().count('stop ventoy-install-report.timer') == stops
+    assert stops and commands.read_text().splitlines().count('stop ventoy-install-report.timer') == stops
+    assert commands.read_text().splitlines()[-1] == 'start --no-block ventoy-install-report.timer'
     upload_failure.unlink()
     run(script, env=env)
     assert not any('agetty' in line or 'getty@' in line for line in commands.read_text().splitlines())
@@ -181,16 +214,94 @@ with tempfile.TemporaryDirectory() as directory:
     # systemd units must not start any service or run the full setup.
     assert (target/'var/lib/ventoy-center/manual-init/status').read_text() == 'verified\n'
 
-spec = importlib.util.spec_from_file_location('acceptance', ROOT/'scripts/validate_install_acceptance.py')
-acceptance = importlib.util.module_from_spec(spec); spec.loader.exec_module(acceptance)
-first = dict(boot_id='a',hostname='node',kernel='fixed',rootfs='xfs',mode='automatic',release='test-release',system='test OS',node_id='node-a',attempt_id='install-a',setup_sha256='a'*64,disk_boot='yes',ssh_active='yes',permitrootlogin='yes',passwordauthentication='yes',dhcp_observed='yes',update_policy='verified',raid='healthy-or-syncing',setup='verified boot=a')
+    # The root LV uses md0. /boot uses md1. Both arrays are built from
+    # partitions on the same two physical disks, even when disk names change.
+    devices = target/'sys/devices'
+    blocks = target/'sys/class/block'
+    blocks.mkdir(parents=True)
+    for name in ('dm-0', 'md0', 'md1', 'sda', 'sdb'):
+        (devices/name/'slaves').mkdir(parents=True)
+        (blocks/name).symlink_to(devices/name)
+        (target/'dev'/name).touch()
+    (devices/'dm-0/slaves/md0').symlink_to(devices/'md0')
+    for index, array in enumerate(('md0', 'md1'), 1):
+        (devices/array/'md').mkdir()
+        for key, value in (('level','raid1'), ('raid_disks','2'), ('degraded','0')):
+            (devices/array/'md'/key).write_text(value+'\n')
+        for disk in ('sda', 'sdb'):
+            part = devices/disk/(disk+str(index))
+            part.mkdir()
+            (part/'partition').write_text(str(index)+'\n')
+            (devices/disk/'serial').write_text(disk.upper()+'-ID\n')
+            (devices/array/'slaves'/part.name).symlink_to(part)
+    for name, body in {
+        'id': 'echo 0', 'udevadm': 'exit 0', 'lsblk': 'exit 0',
+        'findmnt': 'case "$3:$4" in FSTYPE:/) echo xfs;; SOURCE:/) echo "'+str(target/'dev/dm-0')+'";; SOURCE:/boot) echo "'+str(target/'dev/md1')+'";; esac',
+    }.items():
+        p = target/'fake-bin'/name
+        p.write_text('#!/bin/sh\n'+body+'\n')
+        p.chmod(0o755)
+    (target/'root').mkdir(exist_ok=True)
+    runner = target/'root/ventoy-linux-setup.run'
+    runner.write_bytes(b'current runner')
+    checksum = hashlib.sha256(runner.read_bytes()).hexdigest()
+    runner.with_name(runner.name+'.sha256').write_text(checksum+'  '+runner.name+'\n')
+    source = (ASSETS/'acceptance.sh').read_text()
+    snapshot = base/'snapshot.sh'
+    snapshot.write_text(re.sub(r'(?<![\w/])/(var|run|proc|sys|etc|usr|dev|root)(?=/)',
+                               lambda m: str(target)+m[0], source))
+
+    def capture():
+        result = run(snapshot, env=env)
+        saved = next(line.split('Evidence saved: ', 1)[1] for line in result.stdout.splitlines()
+                     if line.startswith('Evidence saved: '))
+        return acceptance.parse(saved)
+
+    observed = capture()
+    assert observed['format'] == 'ventoy-acceptance-v2'
+    assert observed['disk_boot'] == 'yes'
+    for mount, md in (('root','md0'), ('boot','md1')):
+        assert observed[mount+'_md'] == md and observed[mount+'_members'] == 'SDA-ID,SDB-ID'
+        assert observed[mount+'_level'] == 'raid1' and observed[mount+'_degraded'] == '0'
+    assert observed['setup_sha256'] == observed['setup_expected_sha256'] == checksum
+    runner.write_bytes(b'changed runner')
+    assert capture()['setup_sha256'] != checksum
+    run(script, env=env)
+    report = (target/'run/ventoy-install-report.txt').read_text()
+    assert 'Preloaded setup SHA-256: '+hashlib.sha256(runner.read_bytes()).hexdigest() in report
+    assert 'Expected setup SHA-256: '+checksum in report
+    runner.unlink()
+    assert capture()['setup_sha256'] == ''
+    (devices/'dm-0/slaves/md0').unlink()
+    assert 'root_md' not in capture()
+    (target/'fake-bin/findmnt').write_text('#!/bin/sh\ncase "$3" in FSTYPE) echo nfs4;; SOURCE) echo server:/export;; esac\n')
+    assert capture()['disk_boot'] == 'no'
+
+first = dict(format='ventoy-acceptance-v2',boot_id='a',hostname='node',kernel='fixed',rootfs='xfs',mode='automatic',release='test-release',system='test OS',node_id='node-a',attempt_id='install-a',setup_sha256='a'*64,setup_expected_sha256='a'*64,disk_boot='yes',ssh_active='yes',permitrootlogin='yes',passwordauthentication='yes',dhcp_observed='yes',update_policy='verified',raid='healthy-or-syncing',setup='verified boot=a')
 second = dict(first,boot_id='b')
 assert not acceptance.check(first, second, True)
-for changes in ({'boot_id':'a'}, {'boot_id':''}, {'setup_sha256':'unknown'}, {'kernel':'new'}, {'update_policy':'failed'}, {'setup':'failed'}, {'raid':'degraded'}, {'permitrootlogin':'prohibit-password'}):
+for changes in ({'boot_id':'a'}, {'boot_id':''}, {'setup_sha256':'unknown'}, {'setup_expected_sha256':'b'*64}, {'format':'ventoy-acceptance-v1'}, {'kernel':'new'}, {'update_policy':'failed'}, {'setup':'failed'}, {'raid':'degraded'}, {'permitrootlogin':'prohibit-password'}):
     assert acceptance.check(first, dict(second, **changes), True), changes
 v6_first = dict(first, ipv4_global='no', ipv6_global='yes', dhcp_observed='no')
+assert acceptance.check(v6_first, dict(v6_first,boot_id='b'), True, True, True)
+for mount in ('root', 'boot'):
+    for key in ('source', 'md', 'level', 'raid_disks', 'degraded', 'members'):
+        v6_first[mount+'_'+key] = observed[mount+'_'+key]
+v6_first['raid1_target_members'] = 'SDA-ID,SDB-ID'
 v6_second = dict(v6_first, boot_id='b')
 assert not acceptance.check(v6_first, v6_second, True, True, True)
+for changes in ({'root_level':'raid0'}, {'boot_level':'raid5'}, {'root_degraded':'1'},
+                {'boot_members':'SDA-ID,OTHER'}, {'raid1_target_members':'OTHER,SDB-ID'},
+                {'root_members':'SDA-ID,SDA-ID'}, {'boot_md':'md0'}, {'root_source':''}, {'node_id':''}):
+    assert acceptance.check(v6_first, dict(v6_second, **changes), True, True, True), changes
+assert not acceptance.check(v6_first, dict(v6_second, root_md='md126', boot_md='md127'), True, True, True)
+manual = {k:v for k,v in v6_first.items() if k != 'raid1_target_members'}
+assert acceptance.check(manual, dict(manual, boot_id='b'), require_raid1=True, ipv6_only=True)
+assert not acceptance.check(manual, dict(manual, boot_id='b'), raid1_targets=('SDB-ID', 'SDA-ID'), ipv6_only=True)
+assert acceptance.check(manual, dict(manual, boot_id='b'), raid1_targets=('OTHER', 'SDB-ID'), ipv6_only=True)
+replaced = 'OTHER,SDB-ID'
+assert acceptance.check(v6_first, dict(v6_second, root_members=replaced, boot_members=replaced,
+                                       raid1_target_members=replaced), True, True, True)
 assert acceptance.check(v6_first, dict(v6_second, ipv4_global='yes'), True, True, True)
 assert acceptance.check(v6_first, dict(v6_second, attempt_id='other-install'), True, True, True)
 

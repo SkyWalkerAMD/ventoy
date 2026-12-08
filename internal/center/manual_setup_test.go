@@ -78,6 +78,57 @@ func TestManualSetupDefaultAction(t *testing.T) {
 	}
 }
 
+func TestManualSetupCredentialModes(t *testing.T) {
+	private := []string{"software-client.json", "support-curl.conf", "support-wget.conf"}
+	files := map[string][]byte{}
+	for _, name := range private {
+		files[name] = []byte("fixture")
+	}
+	bundle, err := packManualSetup(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	z, err := gzip.NewReader(bytes.NewReader(bundle))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer z.Close()
+	tr := tar.NewReader(z)
+	modes := map[string]int64{}
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		modes[h.Name] = h.Mode
+	}
+	for _, name := range private {
+		if mode := modes["ventoy-manual-setup/"+name]; mode != 0600 {
+			t.Fatalf("%s: archive mode %o, want 0600", name, mode)
+		}
+	}
+	if runtime.GOOS == "linux" {
+		dest := t.TempDir()
+		cmd := exec.Command("tar", "-xz", "-C", dest)
+		cmd.Stdin = bytes.NewReader(bundle)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("extract setup: %v: %s", err, output)
+		}
+		for _, name := range private {
+			st, err := os.Stat(filepath.Join(dest, "ventoy-manual-setup", name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Mode().Perm() != 0600 {
+				t.Errorf("%s: extracted mode %o, want 0600", name, st.Mode().Perm())
+			}
+		}
+	}
+}
+
 func TestManualSetupDownload(t *testing.T) {
 	s := fixture(t)
 	mustCode(t, request(s, "GET", "/api/linux-manual-setup", "", nil), http.StatusUnauthorized)
@@ -86,8 +137,8 @@ func TestManualSetupDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustCode(t, request(s, "GET", "/api/linux-manual-setup", s.admin, nil), http.StatusInternalServerError)
-	// Optional integration uses the real pinned offline release without checking
-	// binaries into Git. CI still tests authentication and all archive boundaries.
+	// Release packaging supplies the real pinned archive. Running locally without
+	// the archive still exercises the authentication, missing and corrupt cases.
 	if source := os.Getenv("VENTOY_E610_ARCHIVE"); source != "" {
 		b, err := os.ReadFile(source)
 		if err != nil {
@@ -128,7 +179,7 @@ func TestManualSetupDownload(t *testing.T) {
 			}
 			files[strings.TrimPrefix(h.Name, "ventoy-manual-setup/")] = content
 		}
-		for _, name := range []string{"install.sh", "manual-ssh.sh", "manual-network.sh", "e610-driver.sh", "e610-install-template.sh", "safe-server-init.sh", "linux-update-policy.sh", "ventoy-manual-init.service", "SHA256SUMS", "e610/install.sh", "e610/targets.tsv"} {
+		for _, name := range []string{"install.sh", "manual-ssh.sh", "manual-network.sh", "e610-driver.sh", "e610-install-template.sh", "safe-server-init.sh", "safe-server-init-file.sh", "linux-update-policy.sh", "ventoy-manual-init.service", "SHA256SUMS", "e610/install.sh", "e610/targets.tsv"} {
 			if len(files[name]) == 0 {
 				t.Fatal("missing component", name)
 			}

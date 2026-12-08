@@ -14,7 +14,9 @@ def check_raid_guard(source, single=False):
     cases = ('blank','single-pv','unrelated-vg','both-pvs','third-pv','missing-pv','hidden-pv','vg-collision',
              'same-name-vgs','same-name-destination','cloned-vg','missing-vg-uuid','orphan-pv','pvs-failed',
              'mounted','swap','mounted-lv','swap-lv','holder-third','readonly','external','duplicate',
-             'md-third','md-both','md-no-uuid','md-scan-failed',
+             'fc-path','fc-udev','multipath','btrfs-single','btrfs-multi','btrfs-missing','btrfs-mounted','btrfs-corrupt',
+             'blank-probe','probe-error','probe-ambiguous','probe-unreadable','probe-silent-error',
+             'md-third','md-both','md-no-uuid','md-scan-failed','md-missing','md-duplicate-slot','md-state','md-count','md-stale','md-spare','md-active-degraded','md-legacy',
              'prepare-allowed','claim-denied','storage-changed','rename-failed','rename-collision',
              'swap-prepare','swap-and-rename','swap-claim-denied','swap-failed','swap-still-active','swap-new-mount','swap-new-member','swap-device-changed')
     for case in cases:
@@ -26,6 +28,8 @@ def check_raid_guard(source, single=False):
             for index,name in enumerate(('sda','sdb','sdc')):
                 affected='sda' if single else 'sdb'
                 device=root/'sys/devices'/('usb1' if case=='external' and name==affected else 'pci0000:00')/name
+                if case=='fc-path' and name==affected:
+                    device=device/'host2/rport-2:0-1/target2:0:1'/name
                 device.mkdir(parents=True)
                 (root/'sys/block'/name).symlink_to(device)
                 (root/'sys/class/block'/name).symlink_to(device)
@@ -38,6 +42,18 @@ def check_raid_guard(source, single=False):
                 (root/'sys/class/block'/(name+'1')).symlink_to(part)
                 (part/'partition').write_text('1\n');(part/'dev').write_text('8:'+str(index*16+1)+'\n')
                 (root/'dev'/name).touch();(root/'dev'/(name+'1')).touch()
+            if case=='btrfs-mounted':
+                mounted_member=root/'sys/fs/btrfs/example/devices/sda1'
+                mounted_member.parent.mkdir(parents=True)
+                mounted_member.symlink_to(nodes['sda1'])
+            if case=='md-active-degraded':
+                (nodes['sda1']/'md').mkdir()
+                (nodes['sda1']/'md/degraded').write_text('1\n')
+            if case=='md-spare':
+                part=nodes['sda']/'sda2';part.mkdir()
+                (part/'partition').write_text('2\n');(part/'dev').write_text('8:2\n')
+                (root/'sys/class/block/sda2').symlink_to(part)
+                (root/'dev/sda2').touch()
             if case in ('mounted-lv','swap-lv','holder-third','swap-new-member'):
                 device=root/'sys/devices/virtual/block/dm-0'
                 (device/'slaves').mkdir(parents=True)
@@ -84,21 +100,54 @@ def check_raid_guard(source, single=False):
             if case=='orphan-pv':pvs=[str(root/'dev/sda1')+'||']
             (root/'pv-list').write_text('\n'.join(pvs)+'\n')
             tools={
-                'udevadm':'exit 0',
+                'lsblk':'exit 0',
+                'udevadm':'''case "$CASE" in
+fc-udev) echo ID_PATH=pci-0000:01:00.0-fc-0x50-lun-0;;
+multipath) echo DM_MULTIPATH_DEVICE_PATH=1;;
+esac''',
                 'pvs':'''[ "$CASE" != pvs-failed ] || exit 5
 case "$*" in
 *vg_uuid*) cat "$ROOT/pv-list";;
 *) cut -d '|' -f 1,2 "$ROOT/pv-list";;
 esac''',
                 'blkid':'''case "$1" in
--c) [ "$CASE" != md-scan-failed ] || exit 2; printf '%s\\n' "$ROOT/dev/sda1" "$ROOT/dev/sdb1"; test "$CASE" != md-third || printf '%s\\n' "$ROOT/dev/sdc1"; exit 0;;
+-c) [ "$CASE" != md-scan-failed ] || exit 2; printf '%s\\n' "$ROOT/dev/sda1"; test "$CASE" = md-missing || printf '%s\\n' "$ROOT/dev/sdb1"; test "$CASE" != md-third || printf '%s\\n' "$ROOT/dev/sdc1"; test "$CASE" != md-spare || printf '%s\\n' "$ROOT/dev/sda2"; exit 0;;
 esac
 for arg; do last=$arg; done
 case "$CASE:$last" in
+blank-probe:*|probe-silent-error:*) [ "$2" = -i ] && [ "$CASE" = blank-probe ] || exit 2; echo LOGICAL_SECTOR_SIZE=512;;
+probe-error:*/sda1) exit 4;; probe-ambiguous:*/sda1) exit 8;; probe-unreadable:*/sda1) echo 'read error' >&2; exit 2;;
+btrfs-*:*/sda1) echo btrfs;;
 hidden-pv:*/sda1|single-pv:*/sda1|unrelated-vg:*/sda1|both-pvs:*/sda1|third-pv:*/sda1|missing-pv:*/sda1|same-name-*:*/sda1|cloned-vg:*/sda1|missing-vg-uuid:*/sda1|orphan-pv:*/sda1) echo LVM2_member;;
-md-*:*/sda1|md-*:*/sdb1|md-third:*/sdc1) echo linux_raid_member;;
+md-missing:*/sdb1) :;; md-*:*/sda1|md-*:*/sdb1|md-third:*/sdc1|md-spare:*/sda2) echo linux_raid_member;;
 esac''',
-                'mdadm':'test "$CASE" = md-no-uuid || echo MD_UUID=fixture-array',
+                'btrfs':'''if [ "$1" = filesystem ]; then printf 'Total devices 1 FS bytes used 0\\n  devid 1 size 512 used 0 path %s\\n' "$4"; exit 0; fi
+case "$CASE" in btrfs-missing) exit 1;; btrfs-multi) count=2;; *) count=1;; esac
+echo "num_devices $count"; echo 'flags 0x1'
+if [ "$CASE" = btrfs-corrupt ]; then echo "csum 0x123 [BAD]"; else echo "csum 0x123 [match]"; fi''',
+                'mdadm':'''for arg; do last=$arg; done
+n=2; state=AA; slot=0; events=1
+case "$last" in */sdb1) slot=1;; */sdc1) slot=2;; esac
+case "$CASE" in
+md-third) n=3; state=AAA;;
+md-duplicate-slot) slot=0;;
+md-state) state=A.;;
+md-count) if [ "$slot" = 1 ]; then n=3; state=AAA; fi;;
+md-stale) if [ "$slot" = 1 ]; then events=3; fi;;
+esac
+if [ "$2" = --export ]; then
+    test "$CASE" = md-no-uuid || echo MD_UUID=fixture-array
+    echo MD_DEVICES=$n; echo MD_LEVEL=raid1; echo MD_EVENTS=$events
+else
+    echo '       Checksum : abc - correct'
+    if [ "$CASE" = md-legacy ]; then
+        echo " Active Devices : $n"
+        echo "this     $slot       8        1        $slot      active sync   $last"
+    else
+        case "$last" in */sda2) echo '   Device Role : spare';; *) echo "   Device Role : Active device $slot";; esac
+        echo "   Array State : $state ('A' == active, '.' == missing)"
+    fi
+fi''',
                 'curl':'''printf 'claim\\n' >> "$ROOT/events"
 case "$CASE" in claim-denied|swap-claim-denied) exit 22;; esac
 if [ "$CASE" = storage-changed ]; then printf '%s|newvg|uuid-new\\n' "$ROOT/dev/sdb1" >> "$ROOT/pv-list"; fi
@@ -134,6 +183,8 @@ printf 'rename\\n' >> "$ROOT/events"
                 env=dict(os.environ,ROOT=str(root),CASE=case,PATH=str(root/'bin')+':/usr/bin:/bin'),timeout=10)
             allowed=('blank','single-pv','unrelated-vg','vg-collision','same-name-vgs','same-name-destination','orphan-pv','prepare-allowed') if single else ('blank','single-pv','unrelated-vg','both-pvs','md-both','same-name-vgs','orphan-pv','prepare-allowed')
             allowed+=('swap','swap-lv','swap-prepare','swap-and-rename')
+            allowed+=('btrfs-single','blank-probe')
+            if not single: allowed+=('md-legacy','md-spare')
             assert (result.returncode==0)==(case in allowed), (single,case,result.stdout,result.stderr)
             reasons = {
                 'missing-vg-uuid': 'The old volume group identity is missing',
@@ -142,6 +193,16 @@ printf 'rename\\n' >> "$ROOT/events"
                 'holder-third': 'Existing storage spans an unselected disk',
                 'cloned-vg': 'Existing storage spans an unselected disk',
                 'md-scan-failed': 'Cannot enumerate RAID members',
+                'md-missing': 'RAID array has a missing member',
+                'md-duplicate-slot': 'Duplicate RAID member slot',
+                'md-count': 'RAID member geometry disagrees',
+                'md-stale': 'RAID member generations disagree',
+                'md-state': 'RAID array is degraded or changing',
+                'md-active-degraded': 'Active RAID array is degraded',
+                'probe-error': 'Cannot verify storage signatures',
+                'probe-ambiguous': 'Cannot verify storage signatures',
+                'probe-unreadable': 'Cannot verify storage signatures',
+                'probe-silent-error': 'Cannot verify storage signatures',
                 'storage-changed': 'Storage changed after verification',
                 'rename-failed': 'Cannot disambiguate the selected old volume group',
                 'rename-collision': 'Temporary rebuild volume group name is already in use',

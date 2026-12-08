@@ -63,6 +63,43 @@ if [ -f "$state/kernel-packages.tsv" ]; then
     cmp -s "$state/kernel-packages.tsv" "$work/kernel-packages.tsv" || fail 'Kernel packages differ from the saved lock; review the change before creating a new policy'
 fi
 
+rpm_exclusions() {
+    awk -v action="$1" '
+        function finish( count, parts, i, seen, value ) {
+            if (main && action == "apply") {
+                count=split(exclusions " kernel*", parts, /[ ,\t]+/)
+                for (i=1; i<=count; i++) if (parts[i]!="" && !seen[parts[i]]++) value=value " " parts[i]
+                sub(/^ /, "", value); print "exclude=" value
+            }
+            main=0; continuation=0; exclusions=""
+        }
+        function add(line, count, parts, i) {
+            sub(/(^|[[:space:]])[#;].*$/, "", line)
+            exclusions=exclusions " " line
+            count=split(line, parts, /[ ,\t]+/)
+            for (i=1; i<=count; i++) if (parts[i]=="kernel*") locked=1
+        }
+        /^[[:space:]]*\[/ {
+            finish(); main=($0 ~ /^[[:space:]]*\[main\][[:space:]]*$/)
+            if (main) sections++
+        }
+        main && /^[[:space:]]*(exclude|excludepkgs)[[:space:]]*=/ {
+            options++; line=$0; sub(/^[^=]*=[[:space:]]*/, "", line)
+            add(line); continuation=1; next
+        }
+        main && continuation && /^[[:space:]]+[^#;[:space:]]/ && !/^[[:space:]]*[^[:space:]=]+[[:space:]]*=/ {
+            add($0); next
+        }
+        { continuation=0; if (action=="apply") print }
+        END {
+            finish()
+            if (action=="check") exit !(sections==1 && options==1 && locked)
+            if (sections>1) exit 1
+            if (!sections) { print "[main]"; print "exclude=kernel*" }
+        }
+    ' "$2"
+}
+
 if [ "$mode" = --apply ]; then
     mkdir -p "$state"
     # Save originals once. Running this again must not overwrite recovery data.
@@ -96,23 +133,7 @@ VCAPT
             real=$(readlink -f "$config")
             backup="$state/$(printf '%s' "$real" | tr / _)"
             [ -e "$backup" ] || cp -p "$real" "$backup"
-            awk '
-                function finish( count, parts, i, seen, value ) {
-                    if (main) {
-                        count=split(exclusions " kernel*", parts, /[ ,\t]+/); value=""
-                        for (i=1; i<=count; i++) if (parts[i]!="" && !seen[parts[i]]++) value=value " " parts[i]
-                        sub(/^ /, "", value); print "exclude=" value
-                    }
-                    main=0; continuation=0; exclusions=""
-                }
-                /^[[:space:]]*\[/ { finish(); main=($0 ~ /^[[:space:]]*\[main\][[:space:]]*$/); if (main) found=1; print; next }
-                main && /^[[:space:]]*(exclude|excludepkgs)[[:space:]]*=/ {
-                    line=$0; sub(/^[^=]*=[[:space:]]*/, "", line); exclusions=exclusions " " line; continuation=1; next
-                }
-                main && continuation && /^[[:space:]]+[^#;[:space:]]/ { exclusions=exclusions " " $0; next }
-                { continuation=0; print }
-                END { finish(); if (!found) { print "[main]"; print "exclude=kernel*" } }
-            ' "$real" > "$work/rpm.conf"
+            rpm_exclusions apply "$real" > "$work/rpm.conf" || fail "Cannot update global exclusions in $config"
             # Install via the resolved path; do not replace yum.conf symlinks.
             cat "$work/rpm.conf" > "$real"
         done
@@ -152,8 +173,9 @@ if [ "$family" = apt ]; then
     while read -r package version; do grep -Fxq "$package" "$work/holds" || fail "$package is not held"; done < "$work/kernel-packages.tsv"
     grep -Fq 'Pin-Priority: -1' /etc/apt/preferences.d/00-ventoy-center-kernel || fail 'Kernel ABI pin is missing'
 else
+    [ -f /etc/yum.conf ] || [ -f /etc/dnf/dnf.conf ] || fail 'No yum/dnf configuration found'
     for config in /etc/yum.conf /etc/dnf/dnf.conf; do
-        [ ! -f "$config" ] || grep -Eq '^exclude=.*kernel\*' "$config" || fail "Kernel exclusion is missing in $config"
+        [ ! -f "$config" ] || rpm_exclusions check "$config" || fail "Global kernel exclusion is missing or ambiguous in $config"
     done
 fi
 printf 'Kernel packages locked; automatic repository refresh and unattended upgrades disabled.\n'

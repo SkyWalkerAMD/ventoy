@@ -6,9 +6,11 @@ let data = { machines: [], jobs: [], images: [], profiles: [] };
 let selectedImage = '';
 let armId = '';
 let closeId = '';
+let editingPXE = null;
+let retiringPXE = null;
 let refreshInFlight = null;
 let acceptanceData = {entries:[],records:[],release:''};
-const states = {draft:'草稿',ready:'等待网启',installing:'正在安装',enrolling:'配置接入中',enrolled:'接入已配置',installed:'系统已安装',failed:'失败',canceled:'已取消'};
+const states = {draft:'草稿',ready:'等待网启',expired:'授权已过期',installing:'正在安装',enrolling:'配置接入中',enrolled:'接入已配置',installed:'系统已安装',failed:'失败',canceled:'已取消'};
 const osNames = {centos:'CentOS',rocky:'Rocky Linux',almalinux:'AlmaLinux',rhel:'Red Hat Enterprise Linux',ubuntu:'Ubuntu Server',debian:'Debian',windows:'Windows'};
 const profileFor = id => data.profiles.find(p => p.id === id);
 function jobSystem(job) { return profileFor(job.profile)?.label || osNames[job.os] || job.os; }
@@ -36,6 +38,7 @@ function renderJobs(target,jobs) {
     const name=el('div',job.machine.name);name.append(el('small',job.machine.mac));const system=el('div',jobSystem(job));system.append(el('small',job.iso));const actions=el('div',null,'actions');
     if(job.state==='draft')actions.append(button('授权安装',()=>openArm(job)));
     if(job.state==='ready')actions.append(button('下载安装包',()=>downloadBundle(job)));
+    if(job.state==='expired' && data.machines.some(m=>m.id===job.machine.id))actions.append(button('新建任务',()=>newJob(job.iso,job.machine.id)));
     if(job.os!=='windows' && (job.state==='ready'||job.preparation))actions.append(button('iVentoy 文件',()=>openPreparation(job),'primary'));
     actions.append(button('记录',()=>details(job)));
     if(['installing','enrolling'].includes(job.state))actions.append(button('结束失败任务',()=>{closeId=job.id;$('#close-form').reset();$('#close-target').textContent='目标机器：'+job.machine.name;$('#close-dialog').showModal();}));
@@ -108,11 +111,45 @@ function refresh(force = false) {
 }
 function newMachine(){ $('#machine-form').reset();$('#machine-dialog').showModal(); }
 function setOptions(select,items,label,value){select.replaceChildren();const p=el('option','请选择');p.value='';select.append(p);items.forEach(item=>{const o=el('option',label(item));o.value=value(item);select.append(o);});}
-function newJob(imagePath=''){if(!data.machines.length){notify('请先登记一台目标机器');newMachine();return;}if(!data.images?.length){notify('请先把 ISO 放入服务器镜像目录并刷新');location.hash='images';return;}const f=$('#job-form');f.reset();setOptions(f.elements.machine_id,data.machines,m=>`${m.name} · ${m.mac}`,m=>m.id);setOptions(f.elements.profile,data.profiles,p=>p.label,p=>p.id);f.elements.profile.value='rocky-9';setOptions(f.elements.iso,data.images,i=>i.path,i=>i.path);if(typeof imagePath==='string'&&imagePath){f.elements.iso.value=imagePath;const image=data.images.find(i=>i.path===imagePath);if(image?.suggested_profile)f.elements.profile.value=image.suggested_profile;}updateJobFields();$('#job-dialog').showModal();}
-function updateLinuxPasswordFields(f,win=false){const shared=!!data.linux_initial_password_configured;const input=f.elements.password_hash;input.required=!win&&!shared;input.disabled=win||shared;input.closest('label').hidden=win||shared;const username=f.elements.username;username.readOnly=!win&&!!data.linux_admin_username;if(username.readOnly)username.value=data.linux_admin_username;const note=$('[data-password-policy]',f);note.hidden=win||(!shared&&!username.readOnly);note.textContent=(username.readOnly?`后续安装的管理员账户统一为 ${data.linux_admin_username}。`:'')+(shared?'管理员和 root 使用服务端配置的统一初始密码。':'');}
+function suggestedProfile(imagePath) {
+  const image = data.images.find(item => item.path === imagePath);
+  return profileFor(image?.suggested_profile);
+}
+function newJob(imagePath='',machineID='') {
+  if (!data.machines.length) {notify('请先登记一台目标机器');newMachine();return;}
+  if (!data.images?.length) {notify('请先把 ISO 放入服务器镜像目录并刷新');location.hash='images';return;}
+  const f = $('#job-form');
+  f.reset();
+  setOptions(f.elements.machine_id,data.machines,m=>`${m.name} · ${m.mac}`,m=>m.id);
+  if (machineID) f.elements.machine_id.value = machineID;
+  setOptions(f.elements.profile,data.profiles,p=>p.label,p=>p.id);
+  setOptions(f.elements.iso,data.images,i=>i.path,i=>i.path);
+  if (typeof imagePath === 'string' && imagePath) f.elements.iso.value = imagePath;
+  f.elements.profile.value = suggestedProfile(f.elements.iso.value)?.id || '';
+  updateJobFields();
+  $('#job-dialog').showModal();
+}
+function updateLinuxPasswordFields(f,win=false,keepExisting=false) {
+  const shared=!!data.linux_initial_password_configured;
+  const input=f.elements.password_hash;
+  input.required=!win && !shared && !keepExisting;
+  input.disabled=win || shared;
+  input.closest('label').hidden=input.disabled;
+  const username=f.elements.username;
+  username.readOnly=!win && !!data.linux_admin_username;
+  if (username.readOnly) username.value=data.linux_admin_username;
+  const note=$('[data-password-policy]',f);
+  note.hidden=win || (!shared && !username.readOnly);
+  note.textContent=(username.readOnly?`后续安装的管理员账户统一为 ${data.linux_admin_username}。`:'')+
+    (shared?'管理员和 root 使用服务端配置的统一初始密码。':'');
+}
 function updateJobFields(){const f=$('#job-form');const profile=profileFor(f.elements.profile.value);const win=profile?.os==='windows';$$('[data-windows]',f).forEach(n=>n.hidden=!win);$$('[data-linux]',f).forEach(n=>n.hidden=win);f.elements.password.required=win;updateLinuxPasswordFields(f,win);$('#profile-hint').textContent=profile?`${profile.media}。${profile.notes}`:'请选择目标系统版本。';}
 $('#job-form').elements.profile.addEventListener('change',updateJobFields);
-$('#job-form').elements.iso.addEventListener('change',()=>{const f=$('#job-form');const image=data.images.find(i=>i.path===f.elements.iso.value);if(image?.suggested_profile)f.elements.profile.value=image.suggested_profile;updateJobFields();});
+$('#job-form').elements.iso.addEventListener('change',()=>{
+  const f = $('#job-form');
+  f.elements.profile.value = suggestedProfile(f.elements.iso.value)?.id || '';
+  updateJobFields();
+});
 $$('[data-action]').forEach(b=>b.addEventListener('click',()=>b.dataset.action==='new-machine'?newMachine():b.dataset.action==='new-pxe'?newPXE():newJob()));
 async function submit(form,action){const b=$('button[type=submit]',form)||$('button.primary:last-child',form)||$('button.danger',form);if(b)b.disabled=true;try{await action();await refresh(true);form.closest('dialog').close();}catch(error){notify(error.message);}finally{if(b)b.disabled=false;}}
 async function openPreparation(job) {
@@ -165,18 +202,72 @@ if(token)refresh().catch(e=>notify(e.message));else showLogin();
 $('#close-form').addEventListener('submit',event=>{event.preventDefault();const f=event.target;submit(f,async()=>{await post(`/api/jobs/${closeId}/close`,{name:f.elements.name.value,stopped:f.elements.stopped.checked,reason:f.elements.reason.value});notify('任务已结单，旧授权已失效；重新安装请创建新任务');});});
 
 function pxeSupported(p){return ['kickstart','preseed','autoinstall','ubiquity'].includes(p.installer);}
-function newPXE(){
-  const f=$('#pxe-form');f.reset();
+function showBindingConfirmation(form, prepared) {
+  const checkbox = form.elements.bindings_removed;
+  checkbox.closest('label').hidden = !prepared;
+  checkbox.disabled = !prepared;
+  checkbox.required = prepared;
+  checkbox.checked = false;
+}
+function newPXE(){openPXEForm(null);}
+function openPXEForm(entry) {
+  const f = $('#pxe-form');
+  editingPXE = entry;
+  f.reset();
   setOptions(f.elements.profile,data.profiles.filter(pxeSupported),p=>p.label,p=>p.id);
   setOptions(f.elements.iso,data.images||[],i=>i.path,i=>i.path);
-  updateLinuxPasswordFields(f);
+  if (entry) {
+    f.elements.label.value = entry.label;
+    f.elements.profile.value = entry.profile;
+    f.elements.iso.value = entry.iso;
+    f.elements.username.value = entry.username;
+    f.elements.ssh_key.value = entry.ssh_key || '';
+  }
+  $('#pxe-form-title').textContent = entry ? '修改 PXE 系统入口' : '添加 PXE 系统入口';
+  f.elements.password_hash.placeholder = entry ? '留空保留原密码哈希' : '用 openssl passwd -6 生成';
+  updateLinuxPasswordFields(f,false,!!entry);
+  showBindingConfirmation(f,!!entry?.preparation);
   $('#pxe-dialog').showModal();
 }
 $('#pxe-form').elements.iso.addEventListener('change',()=>{
   const f=$('#pxe-form'), item=data.images.find(i=>i.path===f.elements.iso.value);
-  if(item){f.elements.label.value=item.path.split('/').at(-1).replace(/\.iso$/i,'')+' 自动安装';const p=profileFor(item.suggested_profile);if(p&&pxeSupported(p))f.elements.profile.value=p.id;}
+  if (item && !editingPXE) f.elements.label.value=item.path.split('/').at(-1).replace(/\.iso$/i,'')+' 自动安装';
+  const profile=suggestedProfile(f.elements.iso.value);
+  f.elements.profile.value=profile && pxeSupported(profile) ? profile.id : '';
 });
-$('#pxe-form').addEventListener('submit',event=>{event.preventDefault();const f=event.target;submit(f,async()=>{await post('/api/pxe/entries',Object.fromEntries(new FormData(f)));f.reset();notify('入口已保存，请准备并关联 iVentoy');});});
+$('#pxe-form').addEventListener('submit',event=>{
+  event.preventDefault();
+  const f=event.target, entry=editingPXE;
+  return submit(f,async()=>{
+    const body=Object.fromEntries(new FormData(f));
+    if (!body.profile) throw new Error('请选择与 ISO 匹配的系统模板');
+    if (entry) {
+      if (entry.preparation) body.bindings_removed=f.elements.bindings_removed.checked;
+      await api(`/api/pxe/entries/${entry.id}`,{method:'PATCH',body:JSON.stringify(body)});
+    } else {
+      await post('/api/pxe/entries',body);
+    }
+    notify('入口已保存，请准备并关联 iVentoy');
+  });
+});
+function confirmRetirePXE(entry) {
+  const f=$('#retire-pxe-form');
+  retiringPXE=entry;
+  $('#retire-pxe-title').textContent=entry.preparation?'退役 PXE 入口':'删除 PXE 草稿';
+  $('#retire-pxe-target').textContent=`${entry.label} · ${entry.iso}`;
+  showBindingConfirmation(f,!!entry.preparation);
+  $('#retire-pxe-dialog').showModal();
+}
+$('#retire-pxe-form').addEventListener('submit',event=>{
+  event.preventDefault();
+  const f=event.target, entry=retiringPXE;
+  return submit(f,async()=>{
+    const options={method:'DELETE'};
+    if (entry.preparation) options.body=JSON.stringify({bindings_removed:f.elements.bindings_removed.checked});
+    await api(`/api/pxe/entries/${entry.id}`,options);
+    notify(entry.preparation?'原入口已退役，准备记录和制品已保留':'入口草稿已删除');
+  });
+});
 function renderPXE(){
   const entries=data.pxe_entries||[];
   if(!entries.length){empty($('#pxe-table'),'准备第一个系统入口','选择系统和自动安装脚本后，单内置盘直接安装；多盘在 PXE 画面选盘并输入 yes。',['添加系统入口',newPXE]);return;}
@@ -184,6 +275,9 @@ function renderPXE(){
     const actions=el('div',null,'actions');
     actions.append(button('准备与关联',()=>pxeDetails(e)));
     if(e.preparation?.prepared_at&&!e.preparation.prepared_at.startsWith('0001'))actions.append(button(e.enabled?'停用入口':'启用入口',async()=>{await post(`/api/pxe/entries/${e.id}/enabled`,{enabled:!e.enabled});await refresh(true);notify(e.enabled?'入口已停用，未开始的安装授权已撤销':'入口已启用；请确认 iVentoy 关联完成');}));
+    if (!e.enabled) {
+      actions.append(button('修改入口',()=>openPXEForm(e)),button(e.preparation?'退役入口':'删除草稿',()=>confirmRetirePXE(e)));
+    }
     const selection=e.disk_policy==='single-or-console'?'单盘自动安装；多盘在 PXE 选盘':e.disk_policy==='single-internal'?'旧策略：多盘需预先指定':'控制台选盘并确认';
     return[e.label,e.iso,selection,e.enabled?'已启用':'未启用',actions];
   }));
@@ -235,7 +329,7 @@ async function refreshOperations(){
     const [o,c]=await Promise.all([api('/api/operations').then(r=>r.json()),api('/api/installer-cache').then(r=>r.json())]);
     const release=o.release||{};
     $('#release-summary').replaceChildren(el('h2','当前管理端 '+o.version),el('p',release.published?`发布于 ${new Date(release.published).toLocaleString()} · 来源 ${release.source_commit||'未记录'}`:'尚未通过版本发布工具登记。'),el('p',`入口 ${o.entries.length} 个；版本一致 ${o.entries.filter(e=>e.current).length} 个；活动任务 ${o.active_tasks.length} 个。`),el('p',`setup SHA-256：${release.setup_sha256||'尚未登记'}`,'hash-value'),el('p',release.rollback_available?`保留回退版本：${release.previous_version}。实机结果见“实机验收”。`:'回退备份尚未登记。'));
-    table($('#release-entries'),['系统入口','预置版本','版本状态'],o.entries.map(e=>[e.iso,e.release||'未知',e.current?'一致，待文件校验':'需要更新']));
+    table($('#release-entries'),['系统入口','预置版本','版本状态'],o.entries.map(e=>[e.iso,e.release||'未知',e.current?'版本一致':'需要更新']));
     $('#cache-summary').replaceChildren(el('p',c.enabled?`缓存 ${gib(c.bytes)} / ${gib(c.max_bytes)}；正在下载 ${c.active_downloads} / ${c.concurrency} 个。`:'缓存未启用。'),el('p',`读取缓存 ${c.hits} 次，完成下载 ${c.downloads} 个，失败 ${c.failures} 次。`),el('p','同一文件合并下载；APT 保留原厂签名验证。预热结果只代表记录时间的依赖验证，未命中文件仍需上游可达。红帽系安装依赖优先使用 DVD。'));
     const warm=c.warm_evidence||[];
     if(warm.length)table($('#cache-warm'),['源 / 版本','预热时间','结果','下载包数'],warm.map(x=>[`${x.origin} / ${x.suite}`,new Date(x.time).toLocaleString(),x.status==='verified'?'签名与下载已验证':'未完成',x.downloaded_packages||0]));
@@ -243,10 +337,14 @@ async function refreshOperations(){
   }catch(error){notify(error.message);}
 }
 $('#audit-release').addEventListener('click',async event=>{
-  const b=event.currentTarget;b.disabled=true;$('#release-audit').textContent='正在校验预置包和全部入口文件…';
-  try{const a=await(await post('/api/operations/audit')).json();const failed=a.entries.filter(e=>!e.passed);$('#release-audit').textContent=`文件校验：${a.entries.length-failed.length}/${a.entries.length} 个入口通过；tools 中的 setup ${a.tools_setup_matches?'一致':(a.tools_setup_error||'内容不一致')}。`;
-    table($('#release-entries'),['系统入口','文件校验','详情'],a.entries.map(e=>[e.iso,e.passed?'通过':'未通过',e.problems.join('；')||'版本和校验值一致']));
-  }catch(error){$('#release-audit').textContent='校验未完成：'+error.message;}finally{b.disabled=false;}
+  const b=event.currentTarget, results=$('#release-audit-entries'), status=$('#release-audit-status');
+  b.disabled=true;
+  status.textContent='正在校验预置包和全部入口文件…';
+  try{const a=await(await post('/api/operations/audit')).json();const failed=a.entries.filter(e=>!e.passed);$('#release-audit').textContent=`${new Date().toLocaleString('zh-CN')} 校验管理端 ${a.version}：${a.entries.length-failed.length}/${a.entries.length} 个入口通过；tools 中的 setup ${a.tools_setup_matches?'一致':(a.tools_setup_error||'内容不一致')}。`;
+    table(results,['系统入口','文件校验','详情'],a.entries.map(e=>[e.iso,e.passed?'通过':'未通过',e.problems.join('；')||'版本和校验值一致']));
+    results.hidden=false;
+    status.textContent='';
+  }catch(error){status.textContent='本次校验未完成：'+error.message;}finally{b.disabled=false;}
 });
 $('#scan-storage').addEventListener('click',async event=>{
   const b=event.currentTarget;b.disabled=true;
@@ -265,7 +363,6 @@ for(const [key,label] of Object.entries(acceptanceLabels)){const l=el('label',nu
 async function refreshAcceptance(){
   try{acceptanceData=await(await api('/api/acceptance')).json();
     for(const select of [$('#acceptance-filter'),$('#acceptance-form').elements.entry_id]){const previous=select.value;setOptions(select,acceptanceData.entries,e=>e.label||e.iso,e=>e.id);select.options[0].textContent=select.id==='acceptance-filter'?'全部系统':'请选择系统';select.value=previous;}
-    const version=$('#acceptance-form').elements.release;if(!version.value)version.value=acceptanceData.release;
     renderAcceptance();
   }catch(error){notify(error.message);}
 }
@@ -280,6 +377,24 @@ function renderAcceptance(){
 for(const id of ['acceptance-filter','acceptance-mode-filter','acceptance-platform-filter'])$('#'+id).addEventListener('change',renderAcceptance);
 $('#export-acceptance').addEventListener('click',()=>downloadJSON('ventoy-acceptance.json',acceptanceData));
 $('#acceptance-form').addEventListener('submit',async event=>{
-  event.preventDefault();const f=event.target,b=$('button[type=submit]',f);b.disabled=true;
-  try{const body=Object.fromEntries(new FormData(f));body.checks={};for(const k of Object.keys(acceptanceLabels)){body.checks[k]=f.elements[k].checked;delete body[k];}body.reports=body.reports.split(',').map(x=>x.trim()).filter(Boolean);await post('/api/acceptance',body);notify('实机验收记录已保存');await refreshAcceptance();}catch(error){notify(error.message);}finally{b.disabled=false;}
+  event.preventDefault();
+  const f=event.target, body=Object.fromEntries(new FormData(f));
+  body.checks={};
+  for(const key of Object.keys(acceptanceLabels)){
+    body.checks[key]=f.elements[key].checked;
+    delete body[key];
+  }
+  body.reports=body.reports.split(',').map(x=>x.trim()).filter(Boolean);
+  const controls=Array.from(f.elements).filter(control=>!control.disabled);
+  controls.forEach(control=>{control.disabled=true;});
+  try {
+    await post('/api/acceptance',body);
+    f.reset();
+    notify('实机验收记录已保存');
+    await refreshAcceptance();
+  } catch(error) {
+    notify(error.message);
+  } finally {
+    controls.forEach(control=>{control.disabled=false;});
+  }
 });

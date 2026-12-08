@@ -76,7 +76,9 @@ CI 在 Linux 和 Windows 测试 Go 代码，在 Linux 运行 race 检查，输�
 
 `scripts/validate_manual_setup.py` 覆盖永久 MAC 匹配、修改过的 MAC / 未知配置保护、驱动解包的路径和符号链接拒绝，以及 E610 待注册证书状态不误报完成。Go 的手动包测试验证下载鉴权、缺包/损坏包处理、路径边界、文件摘要、无控制器令牌和无开发缓存。
 
-真实离线包集成测试可设置 `VENTOY_E610_ARCHIVE` 为 `E610-MultiOS-6.4.5-r2.tar.gz`，再运行 `go test ./internal/center -run TestManual`。可选 `VENTOY_MANUAL_OUTPUT` 指定 tar.gz 输出路径，同时生成同名前缀的 `.run`。该包受固定摘要校验，不在仓库提交驱动二进制。
+发行包 CI 下载 E610 项目的 `E610-MultiOS-6.4.5-r4.tar.gz`，校验 SHA-256 `35cfb7ef582d95e8f005220b518aa2a7a1acc44aac95d65c94acfbd65055f1af` 后执行 `TestManualSetupDownload`。它通过管理端接口生成 setup 归档、自解压 `.run` 和预置注入包，检查包内清单、原始驱动文件和 93 个系统／内核目标。验证通过后才构建 Linux／Windows 发行包。随后分别解压两个发行包，用随包验收脚本比较两次不同启动和同一次启动的快照。[E610 r4 发行文件](https://github.com/SkyWalkerAMD/E610/releases/tag/v6.4.5-multios-r4)
+
+本地复测时，将 `VENTOY_E610_ARCHIVE` 设为已校验的 r4 归档路径，再运行 `go test -count=1 -run '^TestManualSetupDownload$' ./internal/center`。可选 `VENTOY_MANUAL_OUTPUT` 指定 `.tar.gz` 输出路径，同时生成同名前缀的 `.run` 和 `-injection.tar.gz`。
 
 现场隔离运行验证覆盖 Ubuntu 22.04.3 / 24.04.3、Debian 10.11 / 13.4、CentOS 7.9、Rocky 8.10：完整配置、重复执行、重启自动服务和外部 root/admin 密码 SSH。记录见 `qa-alpha23-manual/*/final-reboot-evidence.log`。测试没有改动真实 `.39`、`.235` 硬盘，也没有假设虚拟网卡等于 E610 硬件。
 

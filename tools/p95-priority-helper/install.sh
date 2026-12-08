@@ -1,5 +1,5 @@
 #!/bin/bash
-# p95-priority independent helper installer 1.0.3
+# p95-priority independent helper installer 1.0.4
 set -euo pipefail
 umask 077
 
@@ -129,7 +129,7 @@ systemctl daemon-reload
 systemctl enable "$unit"
 systemctl start "$unit"
 systemctl is-active --quiet "$unit"
-"$binary" check-scheduling --product "$product"
+"$binary" check-scheduling --product "$product" --allow-inactive
 # Type=notify becomes active only after this invocation completes its first scan.
 journalctl -u "$unit" -n 8 --no-pager
 trap - ERR

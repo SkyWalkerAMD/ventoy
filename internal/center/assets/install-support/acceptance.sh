@@ -25,14 +25,72 @@ if ip -4 -o addr show scope global | grep -q .; then ipv4=yes; fi
 if ip -6 -o addr show scope global | grep -q .; then ipv6=yes; fi
 rootfs=$(findmnt -n -o FSTYPE /)
 root_source=$(findmnt -n -o SOURCE /)
-disk_boot=yes
-case "$rootfs" in overlay|squashfs|iso9660|tmpfs|'') disk_boot=no;; esac
+boot_source=$(findmnt -n -o SOURCE /boot 2>/dev/null || true)
+mounted_block() (
+    # findmnt appends a bracketed subvolume path on filesystems such as btrfs.
+    source=$(readlink -f "${1%%\[*}") || exit 1
+    case "$source" in /dev/*) ;; *) exit 1;; esac
+    name=${source##*/}
+    [ -d "/sys/class/block/$name" ] || exit 1
+    printf '%s\n' "$name"
+)
+disk_boot=no
+case "$rootfs" in
+    overlay|squashfs|iso9660|tmpfs|'') ;;
+    *) case "$(mounted_block "$root_source")" in
+        ''|loop*|ram*|zram*|sr*) ;; *) disk_boot=yes;;
+       esac;;
+esac
 raid=not-present
 if grep -q '^md' /proc/mdstat; then
     if grep -Eq '\[[U_]*_[U_]*\]|inactive' /proc/mdstat; then raid=degraded; else raid=healthy-or-syncing; fi
 fi
+# Follow only an unambiguous chain (e.g. the root LV to its single MD PV).
+# An unrelated array elsewhere on this machine provides no mount evidence.
+mounted_md() (
+    name=$(mounted_block "$1") || exit 1
+    node=/sys/class/block/$name
+    while [ -d "$node" ]; do
+        if [ -d "$node/md" ]; then printf '%s\n' "${node##*/}"; exit 0; fi
+        set -- "$node"/slaves/*
+        [ "$#" -eq 1 ] && [ -e "$1" ] || exit 1
+        node=/sys/class/block/${1##*/}
+    done
+    exit 1
+)
+member_serials() (
+    for member in "$1"/slaves/*; do
+        [ -e "$member" ] || exit 1
+        device=$(readlink -f "$member") || exit 1
+        [ -f "$device/partition" ] || exit 1
+        device=${device%/*}
+        name=${device##*/}
+        case "$name" in sd*|hd*|vd*|xvd*|nvme*n*) ;; *) exit 1;; esac
+        serial=$(udevadm info --query=property --path="/sys/class/block/$name" 2>/dev/null | sed -n 's/^ID_SERIAL_SHORT=//p')
+        for file in "$device/device/serial" "$device/serial"; do
+            if [ -z "$serial" ] && [ -r "$file" ]; then serial=$(cat "$file"); fi
+        done
+        if [ -z "$serial" ]; then serial=$(lsblk -dn -o SERIAL "/dev/$name" 2>/dev/null) || exit 1; fi
+        serial=$(printf '%s\n' "$serial" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        case "$serial" in ''|*[!A-Za-z0-9_.:/-]*) exit 1;; esac
+        printf '%s\n' "$serial"
+    done
+)
+mount_evidence() (
+    prefix=$1
+    md=$(mounted_md "$2") || exit 0
+    node=/sys/class/block/$md
+    serials=$(member_serials "$node") || serials=
+    printf '%s_md=%s\n' "$prefix" "$md"
+    for field in level raid_disks degraded; do
+        printf '%s_%s=%s\n' "$prefix" "$field" "$(cat "$node/md/$field" 2>/dev/null || true)"
+    done
+    printf '%s_members=%s\n' "$prefix" "$(printf '%s\n' "$serials" | sort | paste -sd, -)"
+)
+runner=/root/ventoy-linux-setup.run
+actual=$(sha256sum "$runner" 2>/dev/null) || actual=
 {
-    printf 'format=ventoy-acceptance-v1\n'
+    printf 'format=ventoy-acceptance-v2\n'
     printf 'time=%s\nboot_id=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$boot"
     printf 'node_id=%s\nattempt_id=%s\n' "$(cat /etc/machine-id 2>/dev/null || true)" "$(cat "$state/install-attempt" 2>/dev/null || true)"
     printf 'hostname=%s\nkernel=%s\n' "$(hostname)" "$(uname -r)"
@@ -40,12 +98,19 @@ fi
     printf 'cpu_vendor=%s\n' "$(sed -n 's/^vendor_id[[:space:]]*: //p' /proc/cpuinfo | head -n 1)"
     printf 'mode=%s\nrelease=%s\n' "$(cat "$state/install-mode" 2>/dev/null || echo unknown)" "$(cat "$state/install-release" 2>/dev/null || echo unknown)"
     printf 'disk_boot=%s\nroot_source=%s\nrootfs=%s\n' "$disk_boot" "$root_source" "$rootfs"
+    printf 'boot_source=%s\n' "$boot_source"
+    mount_evidence root "$root_source"
+    mount_evidence boot "$boot_source"
+    if [ -f "$state/raid1-target-serials" ]; then
+        printf 'raid1_target_members=%s\n' "$(sort "$state/raid1-target-serials" | paste -sd, -)"
+    fi
     printf 'ssh_active=%s\n' "$ssh_active"
     printf '%s\n' "$sshd_config" | awk '$1=="permitrootlogin" || $1=="passwordauthentication" {print $1 "=" $2}'
     printf 'dhcp_observed=%s\nupdate_policy=%s\nraid=%s\n' "$dhcp" "$policy" "$raid"
     printf 'ipv4_global=%s\nipv6_global=%s\n' "$ipv4" "$ipv6"
     printf 'setup=%s\n' "$(head -n 1 "$state/manual-init/status" 2>/dev/null || echo PRELOADED_ONLY)"
-    printf 'setup_sha256=%s\n' "$(cut -d ' ' -f 1 /root/ventoy-linux-setup.run.sha256 2>/dev/null || echo unknown)"
+    printf 'setup_sha256=%s\n' "${actual%% *}"
+    printf 'setup_expected_sha256=%s\n' "$(cut -d ' ' -f 1 "$runner.sha256" 2>/dev/null || true)"
     printf '\n[storage]\n'; lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT
     printf '\n[raid]\n'; cat /proc/mdstat
     printf '\n[addresses]\n'; ip -4 -o addr show scope global; ip -6 -o addr show scope global

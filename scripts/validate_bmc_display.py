@@ -21,7 +21,7 @@ spec.loader.exec_module(builder)
 POLICY = ROOT / 'internal/center/assets/manual-preload/bmc-display-target.sh'
 
 
-@unittest.skipUnless(shutil.which('sh') and sys.platform.startswith('linux'), 'requires Linux shell tools')
+@unittest.skipUnless(shutil.which('sh'), 'requires a POSIX shell and coreutils')
 class TargetPolicyTests(unittest.TestCase):
     def test_explicit_policy_on_disposable_grub_configurations(self):
         # Run the chroot body with paths scoped to a fixture. A fake update-grub
@@ -32,32 +32,52 @@ class TargetPolicyTests(unittest.TestCase):
                 root = Path(tmp)
                 defaults = root / 'etc/default'
                 defaults.mkdir(parents=True)
-                (defaults / 'grub').write_text('GRUB_CMDLINE_LINUX="rootfixed nomodeset nomodeset"\n'
-                                              'GRUB_CMDLINE_LINUX_DEFAULT="nomodeset quiet unrelated=nomodeset"\n')
+                (defaults / 'grub').write_bytes(b'GRUB_CMDLINE_LINUX="rootfixed nomodeset nomodeset"\n'
+                                                b'GRUB_CMDLINE_LINUX_DEFAULT="nomodeset quiet unrelated=nomodeset"\n')
                 boot = root / 'boot/grub'
                 boot.mkdir(parents=True)
                 (boot / 'grub.cfg').touch()
                 fake = r'''update_grub() {
     . /etc/default/grub
     for conf in /etc/default/grub.d/*.cfg; do [ ! -f "$conf" ] || . "$conf"; done
-    printf 'linux /boot/vmlinuz-test %s %s\n' "$GRUB_CMDLINE_LINUX" \
-      "$GRUB_CMDLINE_LINUX_DEFAULT" > /boot/grub/grub.cfg
+    {
+        echo '### BEGIN /etc/grub.d/10_linux ###'
+        echo "menuentry 'Linux' {"
+        printf 'linux /boot/vmlinuz-test %s %s\n' "$GRUB_CMDLINE_LINUX" "$GRUB_CMDLINE_LINUX_DEFAULT"
+        echo '}'
+        echo "menuentry 'Linux (recovery mode)' {"
+        echo 'linux /boot/vmlinuz-test recovery nomodeset'
+        echo '}'
+        echo '### END /etc/grub.d/10_linux ###'
+        echo '### BEGIN /etc/grub.d/40_custom ###'
+        echo "menuentry 'Maintenance' {"
+        echo 'linux /boot/vmlinuz-custom maintenance nomodeset'
+        echo '}'
+        echo '### END /etc/grub.d/40_custom ###'
+    } > /boot/grub/grub.cfg
 }
 '''
                 body = script.replace('command -v grubby >/dev/null 2>&1', 'false')
                 body = body.replace('    update-grub\n', '    update_grub\n')
-                sandbox = (fake + body).replace('/etc/default', str(defaults))
+                sandbox = (fake + body).replace('/etc/default', 'etc/default')
                 # Replace only the menu location, not vmlinuz inside it.
-                sandbox = sandbox.replace('/boot/grub/grub.cfg', str(boot / 'grub.cfg'))
+                sandbox = sandbox.replace('/boot/grub/grub.cfg', 'boot/grub/grub.cfg')
                 for _ in range(2):
-                    subprocess.run(['sh', '-s', '--', mode], input=sandbox, text=True, check=True)
-                actual = (boot / 'grub.cfg').read_text().split()
+                    subprocess.run(['sh', '-s', '--', mode], cwd=root, input=sandbox.encode(), check=True)
+                lines = (boot / 'grub.cfg').read_text().splitlines()
+                actual = next(line.split() for line in lines if 'rootfixed' in line)
                 self.assertEqual(actual.count('nomodeset'), int(mode == 'installed'))
                 self.assertIn('rootfixed', actual)
                 self.assertIn('quiet', actual)
                 self.assertIn('unrelated=nomodeset', actual)
+                self.assertIn('linux /boot/vmlinuz-test recovery nomodeset', lines)
+                self.assertIn('linux /boot/vmlinuz-custom maintenance nomodeset', lines)
                 self.assertEqual((defaults / 'grub.d/zz-ventoy-bmc-display.cfg').exists(),
                                  mode == 'installed')
+                bad_args = 'nomodeset' if mode == 'install' else 'quiet'
+                broken = sandbox.replace('vmlinuz-test %s %s', 'vmlinuz-test ' + bad_args)
+                self.assertNotEqual(subprocess.run(['sh', '-s', '--', mode], cwd=root,
+                                                    input=broken.encode()).returncode, 0)
 
 
 class MenuTests(unittest.TestCase):
@@ -93,6 +113,56 @@ class MenuTests(unittest.TestCase):
         for name in ['/boot/grub2/grub.cfg', '/boot/grub/grub.cfg', '/EFI/BOOT/grub.cfg']:
             self.assertEqual(menus.menu_kind(name), 'grub')
         self.assertIsNone(menus.menu_kind('/boot/grub2-unrelated/grub.cfg'))
+
+    def test_each_catalog_firmware_must_reach_its_own_compatibility_choices(self):
+        grub = (b'menuentry "Install" {\n insmod gzio\n linux /boot/vmlinuz ---\n'
+                b' initrd /boot/initrd\n}\n')
+        syslinux = b'label install\n kernel vmlinuz\n append initrd=initrd.img\n'
+        configs = {
+            '/isolinux/isolinux.cfg': b'include menu.cfg\n',
+            '/isolinux/menu.cfg': b'menu include txt.cfg\n',
+            '/isolinux/txt.cfg': syslinux,
+            '/EFI/BOOT/grub.cfg': grub,
+            '::/EFI/BOOT/GRUB.CFG': b'search --label --set=root fixture\n'
+                                    b'set prefix=($root)"/EFI/BOOT"\nconfigfile $prefix/grub.cfg\n',
+        }
+        record = builder.boot_records('El Torito boot img : 1 BIOS y none 0x0000 0x00 4 100\n'
+                                      'El Torito img path : 1 /isolinux/isolinux.bin\n'
+                                      'El Torito boot img : 2 UEFI y none 0x0000 0x00 4 200\n')
+        def verified():
+            stats = {name: menus.compatibility_choices(data, menus.menu_kind(name.removeprefix('::')))[1]
+                     for name, data in configs.items()}
+            return menus.verify_boot_menus(record, configs, stats)
+        self.assertEqual(verified(), {'BIOS': ['/isolinux/txt.cfg'], 'UEFI': ['/EFI/BOOT/grub.cfg']})
+        updated, _ = menus.compatibility_choices(grub, 'grub')
+        self.assertEqual(updated.count(b'insmod gzio'), 3)
+        configs['/EFI/BOOT/unrelated.cfg'] = grub
+        advanced = grub.replace(b'insmod gzio', b'if false; then\n  source /EFI/BOOT/unrelated.cfg\n fi')
+        configs['/EFI/BOOT/grub.cfg'] = advanced
+        with self.assertRaisesRegex(ValueError, 'UEFI'):
+            verified()
+        configs['/EFI/BOOT/grub.cfg'] = grub
+        configs['::/EFI/BOOT/GRUB.CFG'] = advanced
+        with self.assertRaisesRegex(ValueError, 'UEFI.*::/EFI/BOOT'):
+            verified()
+        del configs['::/EFI/BOOT/GRUB.CFG']
+        configs['/isolinux/menu.cfg'] = b'include isolinux.cfg\n'
+        with self.assertRaisesRegex(ValueError, 'BIOS'):
+            verified()
+
+    def test_shared_grub_and_fat_only_uefi(self):
+        grub = b'menuentry "Install" {\n linux /vmlinuz\n initrd /initrd\n}\n'
+        configs = {'/boot/grub2/grub.cfg': grub}
+        stats = {name: menus.compatibility_choices(data, 'grub')[1] for name, data in configs.items()}
+        record = builder.boot_records('El Torito boot img : 1 BIOS y none 0x0000 0x00 4 100\n'
+                                      'El Torito img path : 1 /images/eltorito.img\n'
+                                      'El Torito boot img : 2 UEFI y none 0x0000 0x00 4 200\n')
+        self.assertEqual(menus.verify_boot_menus(record, configs, stats),
+                         {'BIOS': list(configs), 'UEFI': list(configs)})
+        record = builder.boot_records('El Torito boot img : 1 UEFI y none 0x0000 0x00 4 100\n')
+        fat = '::/EFI/BOOT/grub.cfg'
+        self.assertEqual(menus.verify_boot_menus(record, {fat: grub}, {fat: stats['/boot/grub2/grub.cfg']}),
+                         {'UEFI': [fat]})
 
     def test_grub_all_install_modes_keep_boot_paths_and_defaults(self):
         original = (b'set default="1"\nset timeout=60\n'

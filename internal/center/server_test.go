@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -189,6 +191,64 @@ func TestManualRecoveryRequiresStoppedConfirmation(t *testing.T) {
 	mustCode(t, request(s, "DELETE", "/api/machines/"+j.Machine.ID, s.admin, nil), 200)
 }
 
+func TestCompletionUsesSeparateBoundedRetryWindow(t *testing.T) {
+	for _, enroll := range []bool{false, true} {
+		final, wrong := "installed", "enrolled"
+		if enroll {
+			final, wrong = "enrolled", "installed"
+		}
+		t.Run(final, func(t *testing.T) {
+			s := fixture(t)
+			j := arm(t, s, createFixtureJob(t, s, "rocky", enroll))
+			base := "/bootstrap/" + j.ID
+			post := func(server *Server, token, state string) *httptest.ResponseRecorder {
+				return request(server, "POST", base+"/event", token, map[string]string{"state": state})
+			}
+			mustCode(t, post(s, j.Token, "installing"), 200)
+			if enroll {
+				mustCode(t, post(s, j.Token, "enrolling"), 200)
+			}
+			setExpiry := func(expires time.Time) {
+				t.Helper()
+				if err := s.store.update(func(st *State) error { findJob(st, j.ID).Expires = expires; return nil }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			setExpiry(time.Now().Add(-completionRetryWindow - time.Hour))
+			mustCode(t, post(s, j.Token, final), 410)
+			setExpiry(time.Now().Add(-24 * time.Hour))
+			mustCode(t, post(s, j.Token, "installing"), 410)
+			mustCode(t, post(s, j.Token, "failed"), 410)
+			mustCode(t, post(s, j.Token, wrong), 410)
+			mustCode(t, request(s, "GET", base+"/connection", j.Token, nil), 410)
+			mustCode(t, request(s, "GET", base+"/package", j.Token, nil), 410)
+			mustCode(t, post(s, j.Token, final), 200)
+			done := savedJob(s, j.ID)
+			if done.State != final || done.Token != "" || done.CompletionDigest == "" {
+				t.Fatal("late completion did not persist a receipt and erase credentials")
+			}
+			reopened, err := NewServer(s.config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mustCode(t, post(reopened, j.Token, final), 200)
+			mustCode(t, post(reopened, "wrong-token", final), 401)
+			mustCode(t, post(reopened, j.Token, wrong), 401)
+			if len(savedJob(reopened, j.ID).Events) != len(done.Events) {
+				t.Fatal("replay added a completion event")
+			}
+			if err := reopened.store.update(func(st *State) error {
+				job := findJob(st, j.ID)
+				job.Events[len(job.Events)-1].Time = time.Now().Add(-completionRetryWindow - time.Hour)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			mustCode(t, post(reopened, j.Token, final), 410)
+		})
+	}
+}
+
 func TestCancellationAndExpiryPreventClaims(t *testing.T) {
 	for _, mode := range []string{"cancel", "expire"} {
 		t.Run(mode, func(t *testing.T) {
@@ -260,6 +320,79 @@ func TestBundlesAndWindowsGuard(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestWindowsPERequiresCompletedInjection(t *testing.T) {
+	s := fixture(t)
+	j := arm(t, s, createFixtureJob(t, s, "windows", false))
+	files, err := s.renderFiles(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var answer struct {
+		Settings []struct {
+			Path []string `xml:"component>RunSynchronous>RunSynchronousCommand>Path"`
+		} `xml:"settings"`
+	}
+	if err := xml.Unmarshal([]byte(files["autounattend.xml"]), &answer); err != nil {
+		t.Fatal(err)
+	}
+	command := answer.Settings[0].Path[0]
+	halt := "for /L %i in (1,0,2) do (wpeutil shutdown & ping -n 6 127.0.0.1 >nul)"
+	gate := "(cd /d X:\\ventoy-center && call .\\preinstall.cmd && if exist .\\" + j.ID + ".ok exit /b 0)"
+	guard := strings.TrimSpace(files["injection/ventoy-center/guard.ps1"])
+	if !strings.Contains(command, gate) || !strings.HasSuffix(command, halt+"\"") ||
+		!strings.HasSuffix(guard, "[IO.File]::WriteAllText('X:\\ventoy-center\\"+j.ID+".ok', 'ok')") ||
+		!strings.Contains(guard, "([string]$_.SerialNumber).Trim() -eq $expectedSerial") {
+		t.Fatal("WinPE setup must wait for the matching guard to finish")
+	}
+	if runtime.GOOS != "windows" {
+		return
+	}
+	// Exercise cmd.exe's grouping and errorlevel behavior. Substitute a finite
+	// echo loop for shutdown before writing the command into the disposable root.
+	command = strings.NewReplacer("X:\\ventoy-center", "injection", halt, "for /L %i in (1,1,2) do @echo BLOCKED").Replace(command)
+	command = "@echo off\r\n" + strings.ReplaceAll(command, "%", "%%") + "\r\n"
+	for _, mode := range []string{"no-directory", "no-hook", "no-marker", "other-marker", "hook-failed", "verified"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			injection := filepath.Join(dir, "injection")
+			write := func(path, body string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode != "no-directory" {
+				if err := os.Mkdir(injection, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if mode != "no-hook" {
+					code := "0"
+					if mode == "hook-failed" {
+						code = "1"
+					}
+					write(filepath.Join(injection, "preinstall.cmd"), "@exit /b "+code+"\r\n")
+				}
+				if mode == "verified" || mode == "hook-failed" {
+					write(filepath.Join(injection, j.ID+".ok"), "ok")
+				} else if mode == "other-marker" {
+					write(filepath.Join(injection, "other.ok"), "ok")
+				}
+			}
+			write(filepath.Join(dir, "exercise.cmd"), command)
+			cmd := exec.Command("cmd.exe", "/d", "/c", "exercise.cmd")
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
+			wantBlocks := 2
+			if mode == "verified" {
+				wantBlocks = 0
+			}
+			if err != nil || strings.Count(string(out), "BLOCKED") != wantBlocks {
+				t.Fatalf("unexpected setup guard result: %v, %s", err, out)
 			}
 		})
 	}

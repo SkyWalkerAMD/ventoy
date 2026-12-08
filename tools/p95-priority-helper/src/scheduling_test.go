@@ -5,6 +5,42 @@ import (
 	"testing"
 )
 
+func TestNodeStartAndRestartInSameGroup(t *testing.T) {
+	group := "/system.slice/fyhocsys-node.service"
+	files := map[string]string{"/proc/101/cgroup": "0::" + group, "/proc/102/cgroup": "0::" + group}
+	read := func(name string) ([]byte, error) {
+		if value, ok := files[name]; ok {
+			return []byte(value), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	node := nodeService{group: group}
+	if state, err := node.scheduling(read, true); err != nil || state.NodeActive || state.CPUActive {
+		t.Fatal("watch must wait for MainPID", state, err)
+	}
+	if _, err := node.scheduling(read, false); err == nil {
+		t.Fatal("explicit check verified an inactive node")
+	}
+	node.pid = 101
+	if state, err := node.scheduling(read, true); err == nil || !state.NodeActive || state.CPUActive {
+		t.Fatal("node started without the CPU controller", state, err)
+	}
+	weight := "/sys/fs/cgroup" + group + "/cpu.weight"
+	files[weight] = "100"
+	if state, err := node.scheduling(read, false); err != nil || !state.CPUActive {
+		t.Fatal("active node did not pass", state, err)
+	}
+	delete(files, weight)
+	node.pid = 102
+	if state, err := node.scheduling(read, true); err == nil || state.CPUActive {
+		t.Fatal("restarted node was not rechecked", state, err)
+	}
+	delete(files, "/proc/102/cgroup")
+	if state, err := node.scheduling(read, true); err != nil || state.NodeActive {
+		t.Fatal("watch did not tolerate an exited main process", state, err)
+	}
+}
+
 func TestSchedulingRequiresRealCPUController(t *testing.T) {
 	group := "/system.slice/fyhocsys-node.service"
 	for _, tc := range []struct {

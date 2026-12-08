@@ -71,11 +71,12 @@ alpha.45 起：网卡链路建立较慢或稍后接网线时，先加载新增 D
 
 ```bash
 sudo bash /opt/ventoy-manual/current/install.sh --check
+sudo cat /var/lib/ventoy-center/manual-init/system-check-status
 sudo cat /var/lib/ventoy-center/manual-init/status
 sudo journalctl -u ventoy-manual-init.service
 ```
 
-`VERIFIED` 表示当前适用检查通过；`PENDING` / 退出码 3 表示仍需要驱动重启、证书注册或 DHCP 租约。已安装服务在以后每次启动继续处理和检查，不自动重启机器。没有 E610 时输出 `E610_NOT_PRESENT`，不能据此认定实际 E610 硬件已验收。
+`--check` 的独立结果写入 `system-check-status`，成功时输出 `SYSTEM_CHECK_VERIFIED`。完整安装结果在 `status` 中，只有系统检查和本次请求的账户、软件操作都成功才会写入 `verified`。退出码 3 表示仍有待办，例如驱动重启、证书注册或 DHCP 租约。已安装服务在以后每次启动继续处理和检查。没有 E610 时输出 `E610_NOT_PRESENT`。
 
 alpha.32 将用户请求的软件安装与这些待完成检查分开：例如启动网卡已联网、附加网卡尚未取得 DHCP 地址时，仍会安装中心软件。软件安装结果单独输出；系统检查仍未完成时继续报告 `PENDING`，不会把附加网卡误报为已获得地址。软件下载或安装失败保留重试请求，`--check` 只检查系统、不触发软件安装。
 
@@ -94,3 +95,5 @@ Ubuntu 20.04.3 的 Subiquity 尚无原生 postinst 目录，因此在安装器�
 更新预置绑定时，只有尚未执行的托管旧包才可刷新：`PRELOADED_ONLY`、原校验文件和实际 SHA-256 必须一致，且不存在 `manual-init` 已应用状态。旧文件以 `.preload-backup.<摘要>` 保留。用户修改、无标记或已应用的文件继续保护，不覆盖；介质内置 E610 驱动不受此更新影响。
 
 用户提供的 `safe-server-init` 保留为独立工具；本项目另加激活和检查封装。此处适配增加 Debian 10 范围，以及仅在 sysfs 确认永久地址未被修改时识别 networkd 的 `PermanentMACAddress`。原脚本未知配置保护仍保留；完整包的新增网卡激活行为不能解释为原脚本单独运行也会全局应用网络。
+
+安装和升级会保留 `/usr/local/sbin/safe-server-init` 中管理员已有的可执行文件或链接。setup 创建该命令时会记录文件身份、权限和摘要，卸载时据此识别可移除的文件。原先版本留下的同名文件若缺少归属记录，也会保留。重新安装会再次检查命令是否可用。

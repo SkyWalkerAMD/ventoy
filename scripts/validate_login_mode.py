@@ -28,7 +28,8 @@ def transactions():
         print('SKIP: Linux login transaction tests')
         return
     runtime_socket_checks()
-    for scenario in ('success', 'repeated', 'wrong-password', 'no-sudo', 'no-user',
+    check_private_probe()
+    for scenario in ('success', 'repeated', 'wrong-password', 'no-sudo', 'id-only-sudo', 'no-user',
                      'locked-user', 'invalid-user', 'noninteractive', 'match-override',
                      'reload-failure', 'post-sudo-failure', 'root-already-locked',
                      'atomic-failure', 'invalid-saved-mode'):
@@ -80,10 +81,14 @@ def transactions():
                 if args[:2] == ['getent', 'passwd']:
                     if scenario == 'no-user':
                         raise mod.PolicyError('missing user')
+                    if args[-1] == 'root':
+                        return 'root:x:0:0::/root:/bin/bash\n'
                     return args[-1] + ':x:1000:1000::/home/user:/bin/bash\n'
                 if args[0] in ('visudo', 'sudo'):
                     if scenario == 'no-sudo':
                         raise mod.PolicyError('no sudo')
+                    if scenario == 'id-only-sudo' and args[0] == 'sudo' and '--' in args and args[-1] != '/usr/bin/id':
+                        raise mod.PolicyError('Only id -u is allowed')
                     return ''
                 if args[:2] == ['systemctl', 'reload']:
                     reloads[0] += 1
@@ -157,6 +162,8 @@ def transactions():
                     assert not mod.POLICY.exists(), scenario
                     assert all(p.read_bytes() == old for p, old in before.items()), scenario
                     assert not mod.HELPER.exists(), scenario
+                    if scenario == 'id-only-sudo':
+                        assert not any(c[0] == 'usermod' for c in calls) and probes == [0]
     print('PASS: optional user login, preflight denial, unchanged passwords, repeated restore, rollback and persisted policy')
 
     # Exercise the real dispatch used by migrations, --check and boot --resume.
@@ -326,6 +333,41 @@ def runtime_socket_checks():
     print('PASS: ordinary-user checks support idle SSH sockets and reject unsafe runtime paths/failed daemons')
 
 
+def check_private_probe():
+    mod = load()
+    with tempfile.TemporaryDirectory(prefix='vc-admin-probe-') as temp:
+        root = Path(temp)
+        mod.STATE = root / 'state'
+        mod.SSH_RUNTIME = root / 'run/sshd'
+        mod.STATE.mkdir()
+        mod.SSH_RUNTIME.parent.mkdir()
+        key = root / 'fixture.pub'
+        key.write_text('ssh-ed25519 fixture\n')
+        password = 'fixture-volatile-password'
+
+        def atomic(path, data, mode=0o600):
+            path.write_bytes(data)
+            path.chmod(mode)
+
+        def ssh(args, data, env, timeout):
+            assert data == password + '\n' and password not in str(args) and password not in str(env)
+            assert 'sudo -k -S -p "" -i -- /bin/sh -c ' in args[-1]
+            assert all(password.encode() not in p.read_bytes() for p in mod.STATE.rglob('*') if p.is_file())
+            secret, = mod.SSH_RUNTIME.parent.rglob('password')
+            assert secret.stat().st_mode & 0o777 == 0o600
+            assert secret.parent.stat().st_mode & 0o777 == 0o700
+            assert secret.read_text() == password + '\n'
+            proof = secret.with_name('root-proof')
+            assert str(proof) in args[-1]
+            return 'user\n0\n' + proof.read_text()
+
+        with mock.patch.object(mod, 'atomic', atomic), mock.patch.object(mod.glob, 'glob', return_value=[str(key)]), \
+             mock.patch.object(mod, 'run', ssh):
+            with mod.credentials('user', password, '2222') as verify:
+                verify()
+        assert not list(mod.STATE.iterdir()) and not list(mod.SSH_RUNTIME.parent.iterdir())
+
+
 def native():
     # This test intentionally changes accounts/config only inside a disposable
     # container marked by the CI job. Never run against a real installed node.
@@ -337,8 +379,9 @@ def native():
         return
     subprocess.run(['useradd', '-m', '-s', '/bin/bash', 'vc_login_test'], check=True)
     subprocess.run(['chpasswd'], input='vc_login_test:fixture-Login-942\nroot:fixture-Root-872\n', text=True, check=True)
-    Path('/etc/sudoers.d/90-ventoy-test').write_text('vc_login_test ALL=(ALL:ALL) ALL\n')
-    Path('/etc/sudoers.d/90-ventoy-test').chmod(0o440)
+    sudoers = Path('/etc/sudoers.d/90-ventoy-test')
+    sudoers.write_text('vc_login_test ALL=(root) /usr/bin/id -u\n')
+    sudoers.chmod(0o440)
     Path('/run/sshd').mkdir(exist_ok=True)
     mod.private_dir(mod.STATE)
     mod.CLOUD.parent.mkdir(parents=True, exist_ok=True)
@@ -371,6 +414,15 @@ def native():
             # Actual password SSH success before the mode change (root has sudo).
             with mod.credentials('root', 'fixture-Root-872', '2222') as verify:
                 verify()
+            old_config = mod.CONFIG.read_bytes()
+            try:
+                mod.restore('vc_login_test')
+            except mod.PolicyError:
+                pass
+            else:
+                raise AssertionError('Limited sudo was accepted as a root recovery shell')
+            assert mod.shadow('root') == before and mod.CONFIG.read_bytes() == old_config and not mod.POLICY.exists()
+            sudoers.write_text('vc_login_test ALL=(ALL:ALL) ALL\n')
             mod.restore('vc_login_test')
             assert mod.shadow('root') == '!' + before
             with mod.credentials('root', 'fixture-Root-872', '2222') as verify:

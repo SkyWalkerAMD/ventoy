@@ -116,7 +116,7 @@ func TestLinuxGuardDiskIdentity(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("requires Linux /bin/bash")
 	}
-	for _, mode := range []string{"legacy-virtio", "modern-virtio", "sata", "missing-serial", "wrong-serial", "conflicting-serial", "duplicate-mixed", "duplicate-virtio", "wrong-mac", "wrong-version", "wrong-firmware", "usb", "raid", "unsupported-storage", "mount-probe-failed", "claim-rejected", "ubuntu-sata", "ubuntu-binding-failed", "ubuntu-kernel-failed", "ubuntu-duplicate", "ubuntu-raid"} {
+	for _, mode := range []string{"legacy-virtio", "modern-virtio", "sata", "missing-serial", "wrong-serial", "conflicting-serial", "duplicate-mixed", "duplicate-virtio", "wrong-mac", "wrong-version", "wrong-firmware", "usb", "fc", "multipath", "raid", "unsupported-storage", "btrfs", "probe-failed", "probe-ambiguous", "mount-probe-failed", "claim-rejected", "ubuntu-sata", "ubuntu-binding-failed", "ubuntu-kernel-failed", "ubuntu-duplicate", "ubuntu-raid"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			write := func(name, content string, perm os.FileMode) {
@@ -163,7 +163,15 @@ func TestLinuxGuardDiskIdentity(t *testing.T) {
 			if err := os.MkdirAll(filepath.Join(root, "tmp"), 0700); err != nil {
 				t.Fatal(err)
 			}
-			write("bin/udevadm", "#!/bin/sh\nexit 0\n", 0700)
+			write("bin/udevadm", "#!/bin/sh\ncase \"$GUARD_TEST_MODE\" in multipath) echo DM_MULTIPATH_DEVICE_PATH=1;; fc) echo ID_PATH=pci-0000:01:00.0-fc-0x01-lun-0;; esac\n", 0700)
+			write("bin/blkid", `#!/bin/sh
+[ "$2" != -i ] || { echo LOGICAL_SECTOR_SIZE=512; exit 0; }
+case "$GUARD_TEST_MODE" in
+ raid|ubuntu-raid) echo linux_raid_member;; unsupported-storage) echo zfs_member;;
+ btrfs) echo btrfs;; probe-failed) exit 4;; probe-ambiguous) exit 8;; *) exit 2;;
+esac
+`, 0700)
+			write("bin/btrfs", "#!/bin/sh\necho 'num_devices 2'\n", 0700)
 			write("bin/base64", "#!/bin/sh\necho 'base64 unavailable in CentOS 7 installer' >&2\nexit 127\n", 0700)
 			// Exercise the shell's binder/claim ordering; the validator executes
 			// the real embedded Python against temporary autoinstall documents.
@@ -177,9 +185,8 @@ case "$3" in
    vda) case "$GUARD_TEST_MODE" in modern-virtio) echo DISK-001;; conflicting-serial) echo DIFFERENT;; esac ;;
   esac ;;
  TYPE) echo disk ;;
- TRAN) if [ "$GUARD_TEST_MODE" = usb ]; then echo usb; fi ;;
+ TRAN) if [ "$GUARD_TEST_MODE" = usb ]; then echo usb; else echo virtio; fi ;;
  MOUNTPOINT) if [ "$GUARD_TEST_MODE" = mount-probe-failed ]; then exit 2; fi ;;
- FSTYPE) case "$GUARD_TEST_MODE" in raid|ubuntu-raid) echo linux_raid_member;; unsupported-storage) echo zfs_member;; esac ;;
  *) exit 2 ;;
 esac
 exit 0
@@ -243,7 +250,7 @@ func TestDebianGuardAuthorizesOnlyAfterChecks(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("requires Linux /bin/sh")
 	}
-	for _, mode := range []string{"allowed", "virtio-serial", "wrong-release", "wrong-mac", "wrong-serial", "duplicate-serial", "wrong-firmware", "usb", "readonly", "mounted", "raid", "no-wget-udeb", "claim-rejected"} {
+	for _, mode := range []string{"allowed", "virtio-serial", "wrong-release", "wrong-mac", "wrong-serial", "duplicate-serial", "wrong-firmware", "usb", "fc", "multipath", "readonly", "mounted", "raid", "probe-failed", "probe-ambiguous", "btrfs", "no-wget-udeb", "claim-rejected"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			write := func(name, content string, perm os.FileMode) {
@@ -301,7 +308,11 @@ func TestDebianGuardAuthorizesOnlyAfterChecks(t *testing.T) {
 			if err := os.MkdirAll(filepath.Join(root, "tmp"), 0700); err != nil {
 				t.Fatal(err)
 			}
-			write("bin/udevadm", "#!/bin/sh\nexit 0\n", 0700)
+			properties := ""
+			if mode == "multipath" {
+				properties = "DM_MULTIPATH_DEVICE_PATH=1"
+			}
+			write("bin/udevadm", "#!/bin/sh\necho '"+properties+"'\n", 0700)
 			// Early partman hooks run before every question template is registered.
 			write("bin/debconf-set", "#!/bin/sh\nexit 10\n", 0700)
 			write("bin/debconf-set-selections", "#!/bin/sh\nawk '{print \"SET \" $2 \" \" $4}' \"$1\" >> \"$GUARD_TEST_LOG\"\n", 0700)
@@ -309,7 +320,18 @@ func TestDebianGuardAuthorizesOnlyAfterChecks(t *testing.T) {
 			if mode == "raid" {
 				fsType = "linux_raid_member"
 			}
-			write("bin/blkid", "#!/bin/sh\necho '"+fsType+"'\n", 0700)
+			if mode == "btrfs" {
+				fsType = "btrfs"
+				write("bin/btrfs", "#!/bin/sh\necho 'num_devices 2'\n", 0700)
+			}
+			probe := "echo '" + fsType + "'"
+			if mode == "probe-failed" || mode == "probe-ambiguous" {
+				probe = "exit 4"
+				if mode == "probe-ambiguous" {
+					probe = "exit 8"
+				}
+			}
+			write("bin/blkid", "#!/bin/sh\n"+probe+"\n", 0700)
 			annaExit := "0"
 			if mode == "no-wget-udeb" {
 				annaExit = "1"
@@ -322,6 +344,10 @@ func TestDebianGuardAuthorizesOnlyAfterChecks(t *testing.T) {
 			write("bin/wget", "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'GNU Wget'; exit 0; fi\necho CLAIM >> \"$GUARD_TEST_LOG\"\nexit "+claimExit+"\n", 0700)
 			if mode == "usb" {
 				write("bin/readlink", "#!/bin/sh\necho /devices/usb1/storage\n", 0700)
+			} else if mode == "fc" {
+				write("bin/readlink", "#!/bin/sh\necho /devices/pci0000:00/host2/rport-2:0-0/target2:0:0/block/sda\n", 0700)
+			} else {
+				write("bin/readlink", "#!/bin/sh\necho /devices/pci0000:00/host0/block/sda\n", 0700)
 			}
 			p, _ := findProfile("debian-13")
 			d := renderData{Target: p, CA: "fixture CA", Base: "https://controller.invalid/bootstrap/test", PrivateJob: PrivateJob{Job: Job{Machine: Machine{MAC: "02:00:00:00:01:01", DiskSerial: "DISK-001", Firmware: "uefi"}}, Token: "fixture-token"}}

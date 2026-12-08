@@ -147,6 +147,7 @@ systemctl() {
         ('--apply', 'nonzero', 1, 3, False, False),
         ('--check', 'success', 0, 1, True, False),
         ('--check', 'success', 0, 1, True, True),
+        ('--apply', 'success', 0, 2, True, True),
     ]
     for mode, scenario, expected, calls, custom, password_file in scenarios:
         with tempfile.TemporaryDirectory(prefix='manual-ssh-regression-') as temp:
@@ -154,6 +155,7 @@ systemctl() {
 die() { echo "$*" >&2; exit 1; }
 port=22
 root_password_file=
+keep=0
 state=$scratch
 setsid() {
     n=$(cat "$scratch/calls" 2>/dev/null || echo 0)
@@ -173,7 +175,7 @@ sleep() { :; }
             import shlex
             code = 'scratch=' + shlex.quote(temp) + '\n' + mocks
             if custom:(Path(temp)/'root-password-custom').write_text('custom\n')
-            if password_file:code += '\nroot_password_file="$state/password-check.test/root-password"\n'
+            if password_file:code += '\nroot_password_file=/run/ventoy-password-check.test/root-password\n'
             code += '\nmode=' + mode + '\nscenario=' + scenario + '\n' + login_loop
             result = subprocess.run(['bash', '-c', code], capture_output=True, text=True)
             actual_calls = int((Path(temp) / 'calls').read_text())
@@ -196,6 +198,7 @@ sleep() { :; }
     assert not unit['Service']['ExecStart'].startswith('-')
     completion = source[source.index('[[ $(systemctl get-default) == multi-user.target ]]'):]
     completion = next(line for line in source.splitlines() if line.startswith('setup_stage() {')) + '\n' + completion
+    completion = source[source.index('write_setup_status() {'):source.index('current_stage=initialization')] + completion
     scenarios = [
         # pending, mode, offline, request, software_rc, expected_rc, calls, request_after
         (1, '--resume', 0, '1', 0, 3, 1, '0'),
@@ -206,6 +209,7 @@ sleep() { :; }
         (1, '--check', 0, '1', 0, 3, 0, '1'),
         (0, '--check', 0, '1', 0, 0, 0, '1'),
         (1, '--resume', 1, '1', 0, 3, 0, '1'),
+        (0, '--resume', 1, '1', 0, 3, 0, '1'),
         (1, '--resume', 0, '0', 0, 3, 0, '0'),
         (0, '--resume', 0, '0', 0, 0, 0, '0'),
         (1, '--resume', 0, None, 0, 3, 0, None),
@@ -238,13 +242,17 @@ software_action() {
             actual_request = request_file.read_text().strip() if request_file.exists() else None
             assert (result.returncode, actual_calls, actual_request) == (expected_rc, calls, request_after), result
             assert (result.returncode in accepted) == (expected_rc in (0, 3))
+            system_check = (state / 'system-check-status').read_text()
+            assert system_check.startswith('pending ' if pending else 'verified '), system_check
             if software_rc and calls:
                 assert not (state / 'status').exists(), 'failed software transaction was reported as completed'
                 assert not any(line.startswith(('PENDING:', 'VERIFIED:')) for line in result.stdout.splitlines())
                 assert 'SOFTWARE_FAILED:' in result.stderr, result
+            elif mode == '--check':
+                assert not (state / 'status').exists(), 'system check completed an unverified setup'
             else:
                 status = (state / 'status').read_text()
-                assert status.startswith('pending ' if pending else 'verified '), status
+                assert status.startswith('pending ' if expected_rc == 3 else 'verified '), status
             # Once fulfilled, a normal boot/resume must not fetch software again,
             # even when an unrelated check still remains pending.
             if calls and software_rc == 0:

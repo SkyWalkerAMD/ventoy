@@ -182,26 +182,38 @@ for users in ([], ["default"], [{}], [{"name": "admin"}]):
 def fake_output(args):
     if args[:2] == ["lsblk", "-bdnP"]:
         return 'NAME="sda" TYPE="disk" SIZE="137438953472" SERIAL="DISK-ONE" MODEL="Test Disk" TRAN="sata" RO="0" RM="0"'
-    if "MOUNTPOINT" in args or "FSTYPE" in args:
+    if "MOUNTPOINT" in args or "storage-probe" in args or args[0] == 'udevadm':
         return ""
     raise AssertionError(args)
 
 
-with patch.object(client, "output", side_effect=fake_output), patch.object(client, "read", return_value=mac), patch.object(client.glob, "glob", return_value=["/mock/address"]), patch.object(client.subprocess, "check_call"), patch.object(client.os.path, "isdir", return_value=True):
+with patch.object(client, "output", side_effect=fake_output), patch.object(client, "read", return_value=mac), patch.object(client.glob, "glob", side_effect=lambda path: ["/mock/address"] if path.endswith('/address') else []), patch.object(client.subprocess, "check_call"), patch.object(client.os.path, "isdir", return_value=True):
     inv = client.inventory(mac)
     assert inv["disks"][0]["blocked"] == ""
     assert inv["disks"][0]["serial"] == "DISK-ONE"
     assert inv["version"] == 2 and inv["disks"][0]["location"] == "internal"
-    for blocked_case in ("MOUNTPOINT", "FSTYPE"):
+    for blocked_case in ("MOUNTPOINT", "storage-probe"):
         def blocked(args):
             if blocked_case in args:
                 return "/target" if blocked_case == "MOUNTPOINT" else "LVM2_member"
             return fake_output(args)
         with patch.object(client, "output", side_effect=blocked):
             assert client.inventory(mac)["disks"][0]["blocked"]
-    for signature in ('isw_raid_member', 'ddf_raid_member', 'zfs_member', 'bcache'):
-        with patch.object(client, 'output', side_effect=lambda args: signature if 'FSTYPE' in args else fake_output(args)):
+    for signature in ('isw_raid_member', 'ddf_raid_member', 'zfs_member', 'bcache', 'btrfs', 'mpath_member'):
+        with patch.object(client, 'output', side_effect=lambda args: signature if 'storage-probe' in args else fake_output(args)):
             assert client.inventory(mac)['disks'][0]['blocked'] == 'Unsupported storage metadata: ' + signature
+    for probe, expected in [('btrfs_single', ''), (None, 'Cannot verify storage signatures')]:
+        def probe_output(args):
+            if 'storage-probe' in args:
+                if probe is None:
+                    raise subprocess.CalledProcessError(8, 'blkid')
+                return probe
+            return fake_output(args)
+        with patch.object(client, 'output', side_effect=probe_output):
+            assert client.inventory(mac)['disks'][0]['blocked'] == expected
+    for properties in ('ID_BUS=scsi\nID_PATH=pci-0000:01:00.0-fc-0x123-lun-0', 'DM_MULTIPATH_DEVICE_PATH=1'):
+        with patch.object(client, 'output', side_effect=lambda args: properties if args[0] == 'udevadm' else fake_output(args)):
+            assert client.inventory(mac)['disks'][0]['location'] == 'unknown'
 
     def missing_lsblk_serial(args):
         if args[0] == 'udevadm':
@@ -256,6 +268,7 @@ for transport, removable, path, location in [
         ("", "0", "/sys/devices/virtual/block/nbd0", "unknown"),
         ("nvme", "0", "/sys/devices/virtual/nvme-fabrics/ctl/nvme0n1", "unknown"),
         ("", "0", "/sys/devices/pci0000:00/host0/session1/block/sda", "unknown"),
+        ("", "0", "/sys/devices/pci0000:00/host2/rport-2:0-0/target2:0:0/block/sda", "unknown"),
         ("fc", "0", "/sys/devices/pci0000:00/host0/block/sda", "unknown"),
         ("", "0", "/sys/devices/platform/unrecognized/block/sda", "unknown")]:
     with patch.object(client.os.path, "realpath", return_value=path):
@@ -319,7 +332,7 @@ for values in (["q"], ["99", "", "-1"], ["1", "q"], ["1", "no"], ["1", "NO"], ["
             raise AssertionError("invalid confirmation accepted")
 
 # Refresh only aged tickets and stop if the selection assumptions changed.
-original_auth = dict(ticket="first", disk_policy="console", preset_disk="", automatic_disk="", filesystem="xfs", preset_filesystem="")
+original_auth = dict(ticket="first", disk_policy="console", preset_job="", preset_disk="", automatic_disk="", filesystem="xfs", preset_filesystem="")
 renewed_auth = dict(original_auth, ticket="renewed")
 with patch.object(client, "uptime_seconds", return_value=100), patch.object(client, "api") as renew:
     assert client.current_ticket("/mock", inv, original_auth, 0) == "first"
@@ -328,13 +341,14 @@ with patch.object(client, "uptime_seconds", return_value=1200):
     with patch.object(client, "api", return_value=renewed_auth) as renew:
         assert client.current_ticket("/mock", inv, original_auth, 0) == "renewed"
         renew.assert_called_once_with("/mock", "discover", inv)
-    with patch.object(client, "api", return_value=dict(renewed_auth, preset_disk="NEW-DISK")):
-        try:
-            client.current_ticket("/mock", inv, original_auth, 0)
-        except RuntimeError as exc:
-            assert "authorization changed" in str(exc)
-        else:
-            raise AssertionError("changed authorization accepted")
+    for change in (dict(preset_disk="NEW-DISK"), dict(preset_job="replacement")):
+        with patch.object(client, "api", return_value=dict(renewed_auth, **change)):
+            try:
+                client.current_ticket("/mock", inv, original_auth, 0)
+            except RuntimeError as exc:
+                assert "authorization changed" in str(exc)
+            else:
+                raise AssertionError("changed authorization accepted")
 
 # A timeout must identify the unanswered prompt.
 with patch.object(client.select, "select", return_value=([], [], [])):

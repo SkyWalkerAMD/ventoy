@@ -67,6 +67,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: go test -race ./...
       - run: node --check internal/center/web/app.js
+      - run: node --test scripts/test_admin_web.cjs
   build:
     needs: test
     runs-on: ubuntu-24.04
@@ -76,17 +77,39 @@ jobs:
         with:
           go-version: '1.25.x'
           cache: false
+      - name: Verify setup and preload with the published E610 r4 archive
+        env:
+          VENTOY_E610_ARCHIVE: ${{ runner.temp }}/E610-MultiOS-6.4.5-r4.tar.gz
+          VENTOY_MANUAL_OUTPUT: ${{ runner.temp }}/ventoy-linux-setup.tar.gz
+        run: |
+          curl --fail --location --silent --show-error --retry 3 --connect-timeout 15 --max-time 180 \
+            --output "$VENTOY_E610_ARCHIVE" \
+            https://github.com/SkyWalkerAMD/E610/releases/download/v6.4.5-multios-r4/E610-MultiOS-6.4.5-r4.tar.gz
+          printf '%s  %s\n' 35cfb7ef582d95e8f005220b518aa2a7a1acc44aac95d65c94acfbd65055f1af "$VENTOY_E610_ARCHIVE" | sha256sum --check --strict
+          go test -count=1 -run '^TestManualSetupDownload$' ./internal/center
+          test -s "$VENTOY_MANUAL_OUTPUT"
+          test -s "${VENTOY_MANUAL_OUTPUT%.tar.gz}.run"
+          test -s "${VENTOY_MANUAL_OUTPUT%.tar.gz}-injection.tar.gz"
       - name: Build portable binaries
         run: |
           mkdir -p dist/linux dist/windows
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o dist/linux/ventoy-center ./cmd/ventoy-center
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o dist/windows/ventoy-center.exe ./cmd/ventoy-center
-          cp -r deploy docs README.md dist/linux/
-          cp -r deploy docs README.md dist/windows/
+          for package in dist/linux dist/windows; do
+            cp -r deploy docs README.md "$package/"
+            install -Dm644 scripts/validate_install_acceptance.py "$package/scripts/validate_install_acceptance.py"
+          done
           tar -czf dist/ventoy-center-linux-amd64.tar.gz -C dist/linux .
           (cd dist/windows && zip -qr ../ventoy-center-windows-amd64.zip .)
           cd dist
           sha256sum ventoy-center-linux-amd64.tar.gz ventoy-center-windows-amd64.zip > SHA256SUMS
+      - name: Run acceptance from the unpacked Linux and Windows releases
+        run: |
+          qa="$RUNNER_TEMP/packaged-acceptance"
+          mkdir -p "$qa/linux" "$qa/windows"
+          tar -xzf dist/ventoy-center-linux-amd64.tar.gz -C "$qa/linux"
+          unzip -q dist/ventoy-center-windows-amd64.zip -d "$qa/windows"
+          python3 scripts/validate_packaged_acceptance.py "$qa/linux" "$qa/windows"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ventoy-center-packages
@@ -94,6 +117,31 @@ jobs:
             dist/ventoy-center-linux-amd64.tar.gz
             dist/ventoy-center-windows-amd64.zip
             dist/SHA256SUMS
+  storage-vm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: '1.25.x'
+          cache: false
+      - name: Render single-disk rebuild and RAID installation guards
+        env:
+          VENTOY_TEST_OUTPUT: ${{ runner.temp }}/storage-fixtures
+        run: go test -count=1 -run '^(TestSingleRebuildInstallerFiles|TestRAIDInstallerFiles)$' ./internal/center
+      - name: Test storage guards in a networkless QEMU guest
+        run: |
+          sudo apt-get update -qq
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            qemu-system-x86 linux-image-generic initramfs-tools busybox-initramfs \
+            udev lvm2 mdadm btrfs-progs fdisk util-linux e2fsprogs
+          kernel=$(find /boot -maxdepth 1 -type f -name 'vmlinuz-*-generic' | sort -V | tail -n 1)
+          sudo env TMPDIR="$RUNNER_TEMP" python3 scripts/validate_storage_vm.py "$RUNNER_TEMP/storage-fixtures" \
+            --kernel "$kernel" --log "$RUNNER_TEMP/ventoy-storage-vm.log"
+      - name: Show guest diagnostics on failure
+        if: failure()
+        run: sudo tail -n 120 "$RUNNER_TEMP/ventoy-storage-vm.log" 2>/dev/null || true
   linux-update-policy:
     runs-on: ubuntu-24.04
     strategy:

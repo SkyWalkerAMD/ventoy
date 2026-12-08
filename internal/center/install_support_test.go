@@ -17,6 +17,29 @@ import (
 
 type repositoryTransport func(*http.Request) (*http.Response, error)
 
+func TestSetupIncludesBothConfiguredControllerFamilies(t *testing.T) {
+	s := fixture(t)
+	s.config.SoftwareDir, s.config.InstallerCacheDir = t.TempDir(), t.TempDir()
+	s.config.PublicURL, s.config.InstallerCacheURL = "https://192.0.2.2:26080", "http://192.0.2.2:26081"
+	for _, alternate := range []string{"", "https://[2001:db8::2]:26080"} {
+		s.config.PXEIPv6URL = alternate
+		files := s.supportSettings()
+		if string(files["support-cache-url"]) != "http://192.0.2.2:26081/installer-cache\n" ||
+			(alternate == "" && len(files["support-cache-url6"]) != 0) ||
+			(alternate != "" && string(files["support-cache-url6"]) != "http://[2001:db8::2]:26081/installer-cache\n") {
+			t.Fatal("wrong setup cache endpoints for", alternate)
+		}
+		s.addSoftwareClient(files)
+		var client struct{ URL, URL6 string }
+		if err := json.Unmarshal(files["software-client.json"], &client); err != nil {
+			t.Fatal(err)
+		}
+		if client.URL != s.config.PublicURL || client.URL6 != alternate {
+			t.Fatal("setup software endpoints differ from the configured controller", client)
+		}
+	}
+}
+
 func TestInstallerCacheConfigAndInstallerRouting(t *testing.T) {
 	s := fixture(t)
 	valid := s.config
@@ -37,6 +60,7 @@ func TestInstallerCacheConfigAndInstallerRouting(t *testing.T) {
 		}
 	}
 	s.config = valid
+	s.ca, _ = syntheticServicePEM(t)
 	j := createFixtureJob(t, s, "ubuntu", false)
 	for _, tc := range []struct{ profile, os, file, want string }{
 		{"ubuntu-22.04", "ubuntu", "user-data", "/installer-cache/ubuntu"},
@@ -179,7 +203,10 @@ func TestInstallerCacheRejectsPartialDownloadsAndExternalRedirects(t *testing.T)
 	}
 	// Only owned hash-named regular files count toward eviction; never foreign files.
 	os.WriteFile(filepath.Join(s.config.InstallerCacheDir, strings.Repeat("z", 64)+".data"), []byte("keep"), 0600)
-	items, total := cacheFiles(s.config.InstallerCacheDir)
+	items, total, scanErr := cacheInventory(s.config.InstallerCacheDir, nil, false)
+	if scanErr != nil {
+		t.Fatal(scanErr)
+	}
 	if len(items) != 0 || total != 0 {
 		t.Fatal("foreign file included in eviction")
 	}
@@ -249,6 +276,9 @@ func TestBootReportIDPreservesStateChanges(t *testing.T) {
 	if first == resultReportID("Booted installed system: host\nCenter completion: CONFIRMED\n", meta) {
 		t.Fatal("completion confirmation was deduplicated")
 	}
+	if resultReportID("Expected setup SHA-256: old", meta) == resultReportID("Expected setup SHA-256: changed", meta) {
+		t.Fatal("a change to the expected setup checksum was deduplicated")
+	}
 	meta["setup_status"] = "VERIFIED"
 	if first == resultReportID("Booted installed system: host\nCenter completion: PENDING\n", meta) {
 		t.Fatal("setup state change was deduplicated")
@@ -275,6 +305,20 @@ func TestReportRetentionPrefersFailuresAndDeduplicatesResults(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Acceptance records predate the evidence archive. Their reports remain
+	// downloadable even after rotation removes them from the recent list.
+	referenced := fmt.Sprintf("%032x", 1)
+	acceptanceDir := filepath.Join(s.config.DataDir, "acceptance")
+	if err := os.MkdirAll(acceptanceDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	record, err := json.Marshal(AcceptanceRecord{Reports: []string{referenced}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(acceptanceDir, randomID(16)+".json"), record, 0600); err != nil {
+		t.Fatal(err)
+	}
 	submit := func() *httptest.ResponseRecorder {
 		r := httptest.NewRequest("POST", "/diagnostics/v1/report", strings.NewReader("VC_META node_id=qa-node\nVC_META boot_id=qa-boot\nBooted installed system: host\n"))
 		r.Header.Set("Authorization", "Bearer "+s.diagnosticToken())
@@ -290,6 +334,11 @@ func TestReportRetentionPrefersFailuresAndDeduplicatesResults(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, fmt.Sprintf("%032x.json", 1))); !os.IsNotExist(err) {
 		t.Fatal("oldest routine report was not evicted", err)
+	}
+	w := request(s, "GET", "/api/installation-reports/"+referenced, s.admin, nil)
+	mustCode(t, w, 200)
+	if w.Body.String() != `{"kind":"result"}` {
+		t.Fatalf("archived evidence changed: %s", w.Body.String())
 	}
 }
 

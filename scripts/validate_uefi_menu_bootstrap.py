@@ -14,6 +14,24 @@ spec.loader.exec_module(bootstrap)
 
 
 class BootstrapTests(unittest.TestCase):
+    def test_base_is_pinned_across_both_reads(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / 'reviewed.iso'
+            source.write_bytes(b'reviewed input')
+            expected = bootstrap.digest(source)
+            with bootstrap.verified_base_image(source, expected, root) as snapshot:
+                self.assertEqual(snapshot.read_bytes(), b'reviewed input')
+                replacement = root / 'replacement.iso'
+                replacement.write_bytes(b'different input')
+                replacement.replace(source)
+                self.assertEqual(snapshot.read_bytes(), b'reviewed input')
+            self.assertFalse(snapshot.exists())
+            with self.assertRaisesRegex(ValueError, 'SHA256 mismatch'):
+                with bootstrap.verified_base_image(source, expected, root):
+                    self.fail('unreviewed snapshot was yielded')
+            self.assertEqual(list(root.iterdir()), [source])
+
     def test_only_selected_nic_and_menu(self):
         script = bootstrap.render_script('02:00:00:AB:CD:EF', 'http://pxe.example.test:16000/hboot/loader/menu.efi')
         self.assertIn('02:00:00:ab:cd:ef', script)

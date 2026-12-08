@@ -26,13 +26,20 @@ func statText(id int, start uint64, nice, policy int, ticks uint64) []byte {
 type fakeProc struct {
 	p      procFS
 	links  map[string]string
+	images map[string]executableImage
 	t      *testing.T
 	writes []int
 }
 
 func fake(t *testing.T) *fakeProc {
-	f := &fakeProc{t: t, links: map[string]string{}}
+	f := &fakeProc{t: t, links: map[string]string{}, images: map[string]executableImage{}}
 	f.p = procFS{Root: t.TempDir(), Product: "fyhocsys", ReadFile: os.ReadFile, ReadDir: os.ReadDir}
+	f.p.ImageID = func(path string) (executableImage, error) {
+		if id, ok := f.images[path]; ok {
+			return id, nil
+		}
+		return executableImage{}, os.ErrNotExist
+	}
 	f.p.Readlink = func(path string) (string, error) {
 		v, ok := f.links[path]
 		if !ok {
@@ -57,6 +64,7 @@ func (f *fakeProc) add(pid int, tool string, start uint64, nice int) {
 	dir := filepath.Join(f.p.Root, strconv.Itoa(pid))
 	cwd := "/var/lib/fyhocsys/node/runs/batch/steps/step-001/" + map[string]string{"mprime": "cpu", "memtester": "memory"}[tool]
 	f.links[filepath.Join(dir, "exe")] = "/opt/fyhocsys/workloads/0.1.0/" + tool + "/" + tool
+	f.images[filepath.Join(dir, "exe")] = executableImage{Device: 8, Inode: uint64(pid)}
 	f.links[filepath.Join(dir, "cwd")] = cwd
 	f.put(filepath.Join(dir, "stat"), statText(pid, start, nice, 0, 100))
 	f.put(filepath.Join(dir, "cgroup"), []byte("1:name=systemd:"+testGroup+"\n"))
@@ -252,7 +260,7 @@ func TestRestoreRespectsChangesAndReusedIDs(t *testing.T) {
 
 func TestJournalBootAndValidation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
-	s := savedThread{100, 101, 1000, 1001, 19}
+	s := savedThread{PID: 100, TID: 101, ProcessStart: 1000, ThreadStart: 1001, Original: 19}
 	j := journal{1, "fyhocsys", "old-boot", map[string]savedThread{s.key(): s}}
 	b, _ := json.Marshal(j)
 	os.WriteFile(path, b, 0600)
@@ -263,11 +271,93 @@ func TestJournalBootAndValidation(t *testing.T) {
 	if _, err = loadState(path, "sckocstp", "old-boot"); err == nil {
 		t.Fatal("wrong product accepted")
 	}
-	j.Threads[s.key()] = savedThread{100, 101, 1000, 1001, -10}
+	s.Original = -10
+	j.Threads[s.key()] = s
 	b, _ = json.Marshal(j)
 	os.WriteFile(path, b, 0600)
 	if _, err = loadState(path, "fyhocsys", "old-boot"); err == nil {
 		t.Fatal("invalid original nice accepted")
+	}
+}
+
+func TestRestoreAfterExecutableRotation(t *testing.T) {
+	for _, replacement := range []string{"deleted", "renamed", "different_inode", "different_device"} {
+		t.Run(replacement, func(t *testing.T) {
+			f := fake(t)
+			f.add(100, "mprime", 1000, 19)
+			c := f.ctl()
+			if n, err := c.adjust(testGroup); err != nil || n != 1 {
+				t.Fatal(n, err)
+			}
+			path := filepath.Join(t.TempDir(), "state.json")
+			body, err := json.Marshal(c.State)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.put(path, body)
+			c.State, err = loadState(path, "fyhocsys", "boot")
+			if err != nil {
+				t.Fatal(err)
+			}
+			exe := filepath.Join(f.p.Root, "100", "exe")
+			sameImage := true
+			switch replacement {
+			case "deleted":
+				f.links[exe] += " (deleted)"
+			case "renamed":
+				f.links[exe] += ".old"
+			case "different_inode":
+				f.images[exe] = executableImage{Device: 8, Inode: 101}
+				sameImage = false
+			case "different_device":
+				f.images[exe] = executableImage{Device: 9, Inode: 100}
+				sameImage = false
+			}
+			if sameImage {
+				f.addThread(100, 102, 1002, 19, 0)
+			}
+			if n, err := c.adjust(testGroup); err != nil || n != 0 {
+				t.Fatal("unexpected new adjustment", n, err)
+			}
+			want := 0
+			if sameImage {
+				want = 1
+			}
+			if len(c.State.Threads) != want {
+				t.Fatalf("unexpected undo records: %+v", c.State)
+			}
+			if n, err := c.restore(testGroup); err != nil || n != want || len(f.writes) != 1+want {
+				t.Fatal("wrong undo", n, err, f.writes)
+			}
+		})
+	}
+}
+
+func TestLegacyUndoAndTemporarilyMissingGroup(t *testing.T) {
+	f := fake(t)
+	f.add(100, "mprime", 1000, 0)
+	c := f.ctl()
+	old := savedThread{PID: 100, TID: 100, ProcessStart: 1000, ThreadStart: 1000, Original: 19}
+	c.State.Threads[old.key()] = old
+	exe := filepath.Join(f.p.Root, "100", "exe")
+	packaged := f.links[exe]
+	f.links[exe] += " (deleted)"
+	if n, err := c.adjust(testGroup); err != nil || n != 0 || len(c.State.Threads) != 1 {
+		t.Fatal("lost unverified legacy record", n, err)
+	}
+	if n, err := c.restore(testGroup); !errors.Is(err, errLegacyImage) || n != 0 || len(c.State.Threads) != 1 {
+		t.Fatal("claimed legacy undo without image proof", n, err)
+	}
+	f.links[exe] = packaged
+	if _, err := c.adjust(testGroup); err != nil || c.State.Threads[old.key()].Image == nil {
+		t.Fatal("legacy journal not migrated", err)
+	}
+	if n, err := c.restore(""); !errors.Is(err, errNoGroup) || n != 0 || len(c.State.Threads) != 1 {
+		t.Fatal("lost live thread when node group was temporarily absent", n, err)
+	}
+	f.links[exe] += ".old"
+	if n, err := c.restore(testGroup); err != nil || n != 1 || len(c.State.Threads) != 0 {
+		t.Fatal("migrated undo did not survive rotation", n, err)
 	}
 }
 

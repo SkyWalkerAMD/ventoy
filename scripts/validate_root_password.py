@@ -25,6 +25,8 @@ def run(entries, expected, password_rc=0, ssh_rc=0, terminal=True, user_login=Fa
         root = Path(folder)
         state = root / 'state'
         state.mkdir(mode=0o700)
+        runtime = root / 'run'
+        runtime.mkdir(mode=0o700)
         if user_login:
             (state / 'login-policy.json').write_text('{"schema":1,"mode":"user-sudo","user":"user"}\n')
         binpath = root / 'bin'
@@ -32,6 +34,7 @@ def run(entries, expected, password_rc=0, ssh_rc=0, terminal=True, user_login=Fa
         source = SOURCE.replace('[[ $EUID == 0 ]] || exit 1', ':')
         source = source.replace('$(stat -c %u "$state") == 0', '$(stat -c %u "$state") == ' + str(os.getuid()))
         source = source.replace('state=/var/lib/ventoy-center/manual-init', 'state=' + shlex.quote(str(state)))
+        source = source.replace('/run/ventoy-password-check.', str(runtime) + '/ventoy-password-check.')
         source = source.replace('password_prompt_timeout=120', 'password_prompt_timeout=1')
         source = source.replace('export PATH=/usr/sbin:/usr/bin:/sbin:/bin', 'export PATH=' + shlex.quote(str(binpath)) + ':/usr/sbin:/usr/bin:/sbin:/bin')
         (root / 'root-password.sh').write_text(source)
@@ -47,13 +50,14 @@ sys.exit(int(os.environ['FIXTURE_PASSWORD_RC']))
         (root / 'manual-ssh.sh').write_text('''#!/bin/bash
 set -e
 test "$1:$2" = --check:0
+test "${3%/*/*}" = "$FIXTURE_RUNTIME"
 test "$(stat -c %a "$3")" = 600
 test "$(stat -c %a "${3%/*}")" = 700
 test "$(sha256sum "$3" | cut -d' ' -f1)" = "$FIXTURE_FILE_SHA"
 echo checked > "$FIXTURE_STATE/ssh-checked"
 exit "$FIXTURE_SSH_RC"
 ''')
-        env = dict(os.environ, FIXTURE_STATE=str(state), FIXTURE_PASSWORD_RC=str(password_rc), FIXTURE_SSH_RC=str(ssh_rc),
+        env = dict(os.environ, FIXTURE_STATE=str(state), FIXTURE_RUNTIME=str(runtime), FIXTURE_PASSWORD_RC=str(password_rc), FIXTURE_SSH_RC=str(ssh_rc),
                    FIXTURE_FILE_SHA=hashlib.sha256((SECRET + '\n').encode()).hexdigest())
         args = ['/bin/bash', '-ec', '''
 password=$(bash "$1" --prompt)
@@ -107,6 +111,7 @@ fi
             assert b'Confirm new root password' not in output, output
         assert SECRET.encode() not in output, 'Password was echoed'
         assert not list(state.glob('password-check.*')), 'Plaintext scratch was retained'
+        assert not list(runtime.iterdir()), 'Volatile password scratch was retained'
         changed = (state / 'root-password-custom').exists()
         assert changed == (password_rc == 0 and entries[-2:] == [SECRET, SECRET]), output
         if changed:

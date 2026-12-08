@@ -121,7 +121,10 @@ def check_user(user):
     if not shadow(user) or shadow(user).startswith(('!', '*')):
         raise PolicyError('The selected user password is locked or unavailable. Set it before restoring user login.')
     run(['visudo', '-c'])
-    run(['sudo', '-l', '-U', user])
+    root = run(['getent', 'passwd', 'root']).strip().split(':')
+    if len(root) != 7 or root[0] != 'root' or root[2] != '0' or not os.path.isabs(root[6]) or not os.access(root[6], os.X_OK):
+        raise PolicyError('Cannot verify the root login shell.')
+    run(['sudo', '-l', '-U', user, '-u', 'root', '--', root[6]])
 
 
 def effective(user, config=None):
@@ -231,10 +234,14 @@ def check(policy=None):
 def credentials(user, password, port):
     # Keep secrets out of arguments, environment values and logs. The temporary
     # root-only file is removed even after a failed SSH/sudo probe.
-    with tempfile.TemporaryDirectory(prefix='login-check.', dir=str(STATE)) as temp:
+    with tempfile.TemporaryDirectory(prefix='ventoy-login-check.', dir=str(SSH_RUNTIME.parent)) as runtime, \
+            tempfile.TemporaryDirectory(prefix='login-check.', dir=str(STATE)) as temp:
         folder = Path(temp)
-        secret = folder / 'password'
+        secret = Path(runtime) / 'password'
         atomic(secret, (password + '\n').encode('utf-8'))
+        challenge = os.urandom(24).hex()
+        proof = Path(runtime) / 'root-proof'
+        atomic(proof, (challenge + '\n').encode('ascii'))
         askpass = folder / 'askpass'
         atomic(askpass, ('#!/bin/sh\nexec /bin/cat -- ' + shlex.quote(str(secret)) + '\n').encode(), 0o700)
         hosts = []
@@ -252,11 +259,12 @@ def credentials(user, password, port):
                    '-o', 'ConnectTimeout=8', '-o', 'NumberOfPasswordPrompts=1',
                    '-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=password',
                    '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=' + str(known),
-                   user + '@127.0.0.1', 'id -un && sudo -k -S -p "" -u root -- id -u']
+                   user + '@127.0.0.1', 'id -un && sudo -k -S -p "" -i -- /bin/sh -c ' +
+                   shlex.quote('id -u && cat -- ' + shlex.quote(str(proof)))]
         def verify():
             result = run(command, data=password + '\n', env=env, timeout=25)
-            if result.splitlines() != [user, '0']:
-                raise PolicyError('SSH/sudo did not return the expected user and root identities.')
+            if result.splitlines() != [user, '0', challenge]:
+                raise PolicyError('The selected SSH account could not verify a root maintenance shell.')
         yield verify
 
 

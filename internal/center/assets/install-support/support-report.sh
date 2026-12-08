@@ -33,6 +33,9 @@ if systemctl list-jobs --no-legend --no-pager 2>/dev/null | grep -Eq 'cloud-(ini
             printf 'Automatic installation checks: PASSED (SSH policy, filesystem, kernel/update policy).\n'
             if [ -f "$state/completion-confirmed" ]; then
                 printf 'Center completion: CONFIRMED.\n'
+            elif [ -f "$state/completion-rejected" ]; then
+                printf 'Center completion: OPERATOR REVIEW. '
+                cat "$state/completion-rejected"
             elif grep -Eq '^completion=(installed|enrolled)$' "$state/automatic-checks"; then
                 printf 'Center completion: PENDING. Local checks have passed.\n'
             fi
@@ -63,8 +66,11 @@ if systemctl list-jobs --no-legend --no-pager 2>/dev/null | grep -Eq 'cloud-(ini
     else
         printf 'Setup: PRELOADED, NOT EXECUTED. Run /root/ventoy-linux-setup.run to configure hostname, passwords, SSH, DHCP and software.\n'
     fi
+    if [ -f /root/ventoy-linux-setup.run ]; then
+        printf 'Preloaded setup SHA-256: '; sha256sum /root/ventoy-linux-setup.run | cut -d ' ' -f 1
+    fi
     if [ -f /root/ventoy-linux-setup.run.sha256 ]; then
-        printf 'Preloaded setup SHA-256: '; cut -d ' ' -f 1 /root/ventoy-linux-setup.run.sha256
+        printf 'Expected setup SHA-256: '; cut -d ' ' -f 1 /root/ventoy-linux-setup.run.sha256
     fi
     printf 'Console login: enter your system username. If boot logs covered the login prompt, press Enter.\n'
     printf 'Full report: /run/ventoy-install-report.txt\n\n'
@@ -94,5 +100,9 @@ if [ "$initializing" = no ]; then
         else uploaded=no; fi
     fi
 fi
-# Once settled and saved, refresh at the next boot or explicitly after setup.
-if [ "$initializing" = no ] && [ "$uploaded" = yes ]; then systemctl stop ventoy-install-report.timer || true; fi
+# An explicit setup check may run after a previous upload stopped the timer.
+if [ "$initializing" = no ] && [ "$uploaded" = yes ]; then
+    systemctl stop ventoy-install-report.timer || true
+else
+    systemctl start --no-block ventoy-install-report.timer
+fi

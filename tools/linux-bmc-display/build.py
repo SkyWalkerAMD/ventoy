@@ -15,7 +15,7 @@ import shutil
 import struct
 import subprocess
 
-from menus import compatibility_choices, menu_kind, patch_checksums, patch_treeinfo
+from menus import compatibility_choices, menu_kind, patch_checksums, patch_treeinfo, verify_boot_menus
 
 
 def digest(path):
@@ -222,7 +222,7 @@ def build(args):
     original_report = report(source)
     (output / 'source-boot-report.txt').write_text(original_report)
     signature = boot_signature(original_report)
-    changes, stats = {}, {}
+    changes, stats, configs = {}, {}, {}
     for name in paths:
         kind = menu_kind(name)
         if not kind:
@@ -230,6 +230,7 @@ def build(args):
         original = before / name.lstrip('/')
         extract(source, name, original)
         data = original.read_bytes()
+        configs[name] = data
         updated, counts = compatibility_choices(data, kind)
         stats[name] = counts
         if updated != data:
@@ -239,9 +240,6 @@ def build(args):
                 check.parent.mkdir(parents=True, exist_ok=True)
                 check.write_bytes(updated)
                 run([checker, check])
-    if not sum(row['entries_added'] for row in stats.values()):
-        raise ValueError('no recognized primary Linux installer entries')
-
     efi_before = output / 'original-efi.img'
     efi_before.write_bytes(efi_bytes(source, original_report))
     fat_before = fat_inventory(efi_before, output / 'fat-before')
@@ -249,15 +247,18 @@ def build(args):
     shutil.copyfile(efi_before, efi_after)
     fat_updates = {}
     for name, path in fat_before.items():
-        if name.lower().endswith('/grub.cfg'):
+        if menu_kind(name[2:]) == 'grub':
             data = path.read_bytes()
-            updated, _ = compatibility_choices(data, 'grub')
+            configs[name] = data
+            updated, stats[name] = compatibility_choices(data, 'grub')
             if updated != data:
                 replacement = output / ('fat-menu-' + str(len(fat_updates)))
                 replacement.write_bytes(updated)
                 run([checker, replacement])
                 run(['mcopy', '-o', '-i', efi_after, replacement, name])
                 fat_updates[name] = hashlib.sha256(updated).hexdigest()
+    record = boot_records(original_report)
+    boot_menus = verify_boot_menus(record, configs, stats)
     fat_after = fat_inventory(efi_after, output / 'fat-after')
     if set(fat_before) != set(fat_after):
         raise ValueError('EFI filesystem paths changed')
@@ -265,7 +266,8 @@ def build(args):
         expected = fat_updates.get(name, digest(fat_before[name]))
         if digest(fat_after[name]) != expected:
             raise ValueError('unexpected EFI file change: ' + name)
-    visible_efi = next((r[1] for r in boot_records(original_report)['paths'] if r[0] == '2'), None)
+    efi_id = next(row[0] for row in record['images'] if row[1] == 'UEFI')
+    visible_efi = dict(record['paths']).get(efi_id)
     if fat_updates and visible_efi:
         original = before / visible_efi.lstrip('/')
         extract(source, visible_efi, original)
@@ -398,6 +400,7 @@ def build(args):
     result = {'status': 'built-not-published', 'source_sha256': args.source_sha256,
               'candidate_sha256': digest(final), 'candidate_size': final.stat().st_size,
               'display_policy': 'normal-default-optional-ast-bmc', 'storage': storage, 'menus': stats,
+              'boot_menus': boot_menus,
               'changed_files': sorted(changes), 'efi_menu_changes': sorted(fat_updates),
               'preserved_files': preserved, 'el_torito': signature,
               'physical_ast2500': 'not-tested', 'physical_ast2600': 'not-tested'}

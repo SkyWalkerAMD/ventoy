@@ -45,7 +45,9 @@ bash ventoy-setup-upgrade.sh
 
 管理端“版本与维护”显示版本、全部入口预置版本、setup 校验值、依赖缓存与维护快照。“校验全部入口文件”执行只读内容校验；版本文字一致不能替代文件校验。
 
-在中心 Linux 服务器以 root 运行源码包中的维护工具，配置中的路径必须是绝对路径。程序包和源码放在菜单外；所有临时配置、凭据、备份保存在 root 专属目录，不能放入 Git 或 tools。
+在中心 Linux 服务器以 root 运行源码包中的维护工具。配置文件中的相对路径以该文件所在目录为基准。
+暂存进程使用独立的 `data_dir`、`iso_dir` 和 `iventoy_root`，其余目录、证书和凭据沿用生产配置解析出的路径。
+程序包和源码放在菜单外。临时配置、凭据和备份保存在 root 专属目录。
 
 ```bash
 python3 deploy/release.py stage --releases /home/ventoy-center/releases \
@@ -55,9 +57,10 @@ python3 deploy/release.py activate --releases /home/ventoy-center/releases --nam
 python3 deploy/release.py activate --releases /home/ventoy-center/releases --name alpha49 --apply
 ```
 
-`stage` 不停止生产服务。它通过隔离管理进程生成所有已绑定入口及 setup，校验 ISO 身份、入口文件、各预置包中的 setup 字节一致性。当前仅支持已经共用 ISO、文件名及绑定不变的发布；新增或改变绑定需单独迁移。
+`stage` 在生产服务运行期间，通过隔离管理进程生成各入口和 setup。它记录生产版本与二进制摘要，核对 ISO 身份、入口文件和各预置包内的 setup。停服前再次对照准备时记录的源大小和修改时间。入口 ID 或绑定变动后需重新准备候选。
 
-`activate` 默认只核对；`--apply` 才发布。它检查活动任务及网络镜像连接，备份原二进制、setup、入口配置，短暂停止服务后原子替换。失败会恢复旧版本。任务记录不会被历史快照覆盖。服务健康与文件一致性属于软件验证，不代表所有硬件安装成功。
+`activate` 默认预检，附加 `--apply` 后发布。工具检查运行版本、活动任务及镜像连接，备份实际前驱版本，再逐个原子替换受管文件。若停服时入口或任务发生变化，工具恢复原服务和 PXE 网络，保留刚写入的状态。
+新控制器和预置文件通过检查后才启动 iVentoy 并验收原生绑定。若最后的验收失败时已有客户端接入，工具保留运行中的服务与待恢复事务。待安装结束后，用下方的回退命令继续。
 
 tools 中的 setup 保持 root 所有，给予管理数据所属组只读权限（0740），供管理服务核对实际文件。发布完成前还会用管理服务身份校验全部入口和 tools 文件；无法读取或内容不一致都会回退。回退恢复原来的文件权限。
 
@@ -80,7 +83,8 @@ python3 deploy/release.py rollback --releases /home/ventoy-center/releases --nam
 python3 deploy/release.py rollback --releases /home/ventoy-center/releases --name alpha49 --apply
 ```
 
-只允许回退当前发布，或恢复中断于 `activating` 的发布。仍要求没有安装客户端；若备份完整性或入口清单改变则停止。磁盘损坏、断电等无法自动恢复时，保留发布目录和 transaction.json 供恢复，不要覆盖其中内容。
+回退预检读取实际备份，核对文件、原生配置、入口清单和发布身份。`--apply` 恢复当前发布或与现场前驱匹配的中断事务。发布目录的 `transaction.json` 记录切换阶段及事务编号。
+在 `activating` 或 `rolling-back` 阶段中断后，保留目录和备份，核对客户端空闲状态后重跑该版本的回退。恢复完成后可以激活下一候选。
 
 ## 依赖预热与缓存
 
@@ -106,7 +110,8 @@ python3 deploy/maintenance.py --releases /home/ventoy-center/releases --report
 python3 deploy/maintenance.py --releases /home/ventoy-center/releases --apply --report
 ```
 
-默认只列出占用和候选。只清理新发布工具标记的版本目录，保留当前版本、最近两个版本及至少七天历史。挂载、符号链接、最后一份 ISO、未知历史构建目录均不清理。不会删除原始镜像、工具软件或机器任务记录。发布目录中的 ISO 是硬链接，目录逻辑大小不等于可释放空间。
+默认只列出占用和候选。清理范围限于受管版本目录，保留当前版本、最近两个版本及至少七天历史。
+挂载、符号链接、未结束或无法识别的事务均保留。清理时按 inode 核对 ISO 的全部目录项，确认待删除树外仍有链接后才可移除。多个目录可共享同一份 ISO 数据，目录逻辑大小可能大于可释放空间。
 
 管理端显示快照时间，以及 85%/95% 用量提示；目录占用可现场重新核对，实际文件系统余量由维护命令更新。没有默认周期删除任务。
 

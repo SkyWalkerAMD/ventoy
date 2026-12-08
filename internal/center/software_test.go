@@ -1,7 +1,9 @@
 package center
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,6 +26,62 @@ func addSoftware(t *testing.T, s *Server, name, data string) {
 		t.Fatal(err)
 	}
 }
+
+func TestSoftwarePrivateFilesExcludedFromAllViews(t *testing.T) {
+	s := softwareFixture(t)
+	privateDir := t.TempDir()
+	body := []byte("synthetic fixture")
+	restricted := filepath.Join(privateDir, "configuration")
+	if err := os.WriteFile(restricted, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.config.FYHOCUnlockPasswordFile = restricted
+	aliases := []string{"alias.txt", "alias.zip", "alias_1_amd64.deb", "ubuntu/24.04/amd64/default/alias.deb"}
+	for _, name := range aliases {
+		path := filepath.Join(s.config.SoftwareDir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(restricted, path); err != nil {
+			t.Skipf("filesystem cannot create hard links: %v", err)
+		}
+	}
+	addSoftware(t, s, "public.txt", "public fixture")
+	for _, view := range []struct{ url, token string }{
+		{"/api/software", s.admin}, {"/software/v1/manifest?os=ubuntu&version=24.04&arch=amd64", s.softwareToken()},
+	} {
+		w := request(s, "GET", view.url, view.token, nil)
+		mustCode(t, w, 200)
+		if strings.Contains(w.Body.String(), "alias") || !strings.Contains(w.Body.String(), "public.txt") {
+			t.Fatal("incorrect filtering of private file identities")
+		}
+	}
+	for _, name := range aliases {
+		url := fmt.Sprintf("/software/v1/package?path=%s&sha256=%x", name, sha256.Sum256(body))
+		mustCode(t, request(s, "GET", url, s.softwareToken(), nil), 404)
+	}
+}
+
+func TestSoftwarePrivateDirectoryAlias(t *testing.T) {
+	s := softwareFixture(t)
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(s.config.SoftwareDir, alias); err != nil {
+		t.Skipf("filesystem cannot create directory symlinks: %v", err)
+	}
+	name := "sample.txt"
+	s.config.FYHOCUnlockPasswordFile = filepath.Join(alias, name)
+	if nodeJoinFileOutsideSoftware(s.config.FYHOCUnlockPasswordFile, s.config.SoftwareDir) {
+		t.Fatal("accepted a private file beneath a directory alias before provisioning")
+	}
+	addSoftware(t, s, name, "synthetic")
+	w := request(s, "GET", "/software/v1/manifest?os=ubuntu&version=24.04&arch=amd64", s.softwareToken(), nil)
+	mustCode(t, w, 200)
+	if strings.Contains(w.Body.String(), name) {
+		t.Fatal("accepted a private file through a directory alias")
+	}
+	mustCode(t, request(s, "GET", "/software/v1/fyhoc-unlock", s.softwareToken(), nil), 503)
+}
+
 func TestSoftwareIsolationAndSelection(t *testing.T) {
 	s := softwareFixture(t)
 	addSoftware(t, s, "ubuntu/22.04/amd64/default/app.deb", "deb fixture")

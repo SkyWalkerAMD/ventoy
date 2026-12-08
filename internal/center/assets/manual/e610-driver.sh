@@ -21,19 +21,44 @@ native_support() {
     for id in 57AE 57AF 57B0 57B1 57B2; do [[ $aliases == *v00008086d0000$id* ]] || return 1; done
 }
 verify() {
-    local pci expected active
+    local deadline=${1:-$SECONDS} pci expected active module_path
+    local -a interfaces
     if ! native_support; then
         echo "E610_DRIVER_PENDING: effective ixgbe for $kver lacks E610 support; installation/MOK enrollment is still required."
         return 3
     fi
-    expected=$(modinfo -k "$kver" -F srcversion ixgbe)
+    expected=$(modinfo -k "$kver" -F srcversion ixgbe 2>/dev/null || true)
     active=$(cat /sys/module/ixgbe/srcversion 2>/dev/null || true)
-    if [[ -z $expected || $active != "$expected" ]]; then echo 'E610_REBOOT_REQUIRED: installed and loaded driver differ.'; return 3; fi
+    if [[ -z $expected || -z $active ]]; then
+        # Stock kernels need not export srcversion. For a native driver also
+        # compare the version if available, then verify the actual PCI binding.
+        module_path=$(modinfo -k "$kver" -n ixgbe 2>/dev/null || true)
+        case "$module_path" in
+            '(builtin)'|*/kernel/drivers/net/ethernet/intel/ixgbe/ixgbe.ko|*/kernel/drivers/net/ethernet/intel/ixgbe/ixgbe.ko.*)
+                expected=$(modinfo -k "$kver" -F version ixgbe 2>/dev/null || true)
+                active=$(cat /sys/module/ixgbe/version 2>/dev/null || true);;
+            *)
+                echo 'E610_DRIVER_PENDING: cannot verify the loaded replacement module fingerprint.'
+                return 3;;
+        esac
+    fi
+    if [[ -n $expected && -n $active && $active != "$expected" ]]; then
+        echo 'E610_REBOOT_REQUIRED: installed and loaded driver differ.'
+        return 3
+    fi
     for pci in "${devices[@]}"; do
-        if [[ $(basename "$(readlink -f "$pci/driver" 2>/dev/null)") != ixgbe || ! -d $pci/net ]]; then
-            echo "E610_PENDING: ${pci##*/} is not bound to ixgbe with a network interface."; return 3
-        fi
-        echo "E610_DRIVER_VERIFIED pci=${pci##*/} interfaces=$(ls "$pci/net") kernel=$kver"
+        while :; do
+            interfaces=("$pci"/net/*)
+            if [[ $(basename "$(readlink -f "$pci/driver" 2>/dev/null)") == ixgbe && -e ${interfaces[0]:-} ]]; then
+                break
+            fi
+            if ((SECONDS >= deadline)); then
+                echo "E610_PENDING: ${pci##*/} is not bound to ixgbe with a network interface."
+                return 3
+            fi
+            sleep 1
+        done
+        echo "E610_DRIVER_VERIFIED pci=${pci##*/} interfaces=${interfaces[*]##*/} kernel=$kver"
     done
 }
 if [[ $mode == --check ]]; then verify; exit $?; fi
@@ -64,5 +89,5 @@ fi
 if ! native_support; then echo 'E610_DRIVER_PENDING: the effective driver still lacks E610 support; inspect the offline installation log.'; exit 3; fi
 # Loading an absent driver is safe; never unload/rebind a driver carrying SSH.
 [[ -d /sys/module/ixgbe ]] || modprobe ixgbe
-udevadm settle --timeout=10
-verify
+# Only wait for the detected adapters; unrelated udev jobs may still be busy.
+verify "$((SECONDS + 10))"

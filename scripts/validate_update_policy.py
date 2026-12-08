@@ -61,7 +61,20 @@ def main():
         assert run("sh", policy, "--check", good=False).returncode != 0
         managed.write_bytes(before)
     else:
-        assert "kernel*" in managed.read_text()
+        try:
+            for wrong in (
+                "[main]\nexclude=kernel-core*\n[only-this-repo]\nexclude=kernel*\n",
+                "[main]\nexclude=mykernel*,kernel*-debug # kernel*\n",
+                "[main]\nexclude=kernel*\nexcludepkgs=editor*\n",
+            ):
+                managed.write_text(wrong)
+                assert run("sh", policy, "--check", good=False).returncode != 0, wrong
+            managed.write_text("[main]\nexcludepkgs=editor*,\n  kernel*\n  keepcache=1\n[repo]\nexclude=local*\n")
+            run("sh", policy, "--check")
+            run("sh", policy, "--apply", "--offline")
+            assert "  keepcache=1\n" in managed.read_text() and "[repo]\nexclude=local*\n" in managed.read_text()
+        finally:
+            managed.write_bytes(before)
     run("sh", policy, "--check")
     print("PASS: apply/check, repeat application, persistent masks, kernel inventory and package policy")
 

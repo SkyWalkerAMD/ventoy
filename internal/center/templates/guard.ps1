@@ -4,7 +4,7 @@ $expectedDisk = {{.Machine.WindowsDisk}}
 $expectedSerial = {{ps .Machine.DiskSerial}}
 $macs = @(Get-CimInstance Win32_NetworkAdapter | Where-Object MACAddress | ForEach-Object { $_.MACAddress.ToLowerInvariant() })
 if ($macs -notcontains $expectedMac) { throw 'MAC mismatch; installation stopped' }
-$disks = @(Get-Disk | Where-Object { $_.SerialNumber.Trim() -eq $expectedSerial })
+$disks = @(Get-Disk | Where-Object { ([string]$_.SerialNumber).Trim() -eq $expectedSerial })
 if ($disks.Count -ne 1 -or $disks[0].Number -ne $expectedDisk -or $disks[0].BusType -eq 'USB') { throw 'Target disk identity mismatch; installation stopped' }
 wpeutil UpdateBootInfo
 if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect firmware mode' }
@@ -39,3 +39,4 @@ New-Item -ItemType Directory -Path $target -Force | Out-Null
 Copy-Item -LiteralPath X:\ventoy-center\postinstall.ps1 -Destination $target
 {{if .CA}}Copy-Item -LiteralPath X:\ventoy-center\ca.crt -Destination $target
 {{end}}
+[IO.File]::WriteAllText('X:\ventoy-center\{{.ID}}.ok', 'ok')

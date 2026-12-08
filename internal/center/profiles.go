@@ -63,6 +63,15 @@ func findProfile(id string) (Profile, bool) {
 	return Profile{}, false
 }
 
+// Debian d-i's wget-udeb needs an explicit PEM trust anchor before it can
+// contact the controller. The other installers can use their system trust.
+func (s *Server) checkInstallerTrust(p Profile) error {
+	if p.OS == "debian" && len(s.ca) == 0 {
+		return errors.New("Debian 安装环境需要显式 CA；请先配置 bootstrap_ca_file 后重启服务")
+	}
+	return nil
+}
+
 // Full DVD media supplies the installation packages. Avoid fetching newer
 // packages while installing an older point release; netinst still needs a mirror.
 func debianDVD(p Profile, iso string) bool {

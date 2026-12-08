@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -32,7 +33,7 @@ func injectionFixtureJob(t *testing.T, s *Server, profile string) PrivateJob {
 }
 
 func TestKickstartInjectionBundle(t *testing.T) {
-	for _, profile := range []string{"centos-7.9", "rocky-8", "rocky-9"} {
+	for _, profile := range []string{"centos-7.9", "rocky-8", "rocky-9", "rocky-10"} {
 		t.Run(profile, func(t *testing.T) {
 			injectionName := bootInjectionName(profile)
 			s := fixture(t)
@@ -90,7 +91,12 @@ func TestKickstartInjectionBundle(t *testing.T) {
 }
 
 func TestKickstartInjectionPreparation(t *testing.T) {
-	for _, profile := range []string{"centos-7.9", "rocky-8", "rocky-9", "ubuntu-22.04", "ubuntu-24.04"} {
+	guide, err := os.ReadFile(filepath.Join("..", "..", "docs", "deployment", "iventoy-files.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindings := strings.NewReplacer(" ", "", "\t", "", "`", "").Replace(string(guide))
+	for _, profile := range []string{"centos-7.9", "rocky-8", "rocky-9", "rocky-10", "ubuntu-22.04", "ubuntu-24.04"} {
 		t.Run(profile, func(t *testing.T) {
 			injectionName := bootInjectionName(profile)
 			s := stagingFixture(t)
@@ -106,6 +112,12 @@ func TestKickstartInjectionPreparation(t *testing.T) {
 			expected := filepath.Join(s.config.IVentoyRoot, filepath.Dir(filepath.FromSlash(j.Preparation.ScriptPath)), injectionName)
 			if plan.InjectionSelection != expected || j.Preparation.Files[injectionName] == "" {
 				t.Fatal("injection archive missing from plan or durable cleanup inventory")
+			}
+			if injectionName == centosInjectionName || injectionName == rockyInjectionName {
+				row := fmt.Sprintf("|%s|%s|%s|", profile, filepath.Base(plan.ScriptSelection), filepath.Base(plan.InjectionSelection))
+				if !strings.Contains(bindings, row) {
+					t.Fatalf("binding guide does not match the prepared Kickstart files: %s", row)
+				}
 			}
 			if _, err := os.Stat(expected); err != nil {
 				t.Fatal(err)

@@ -31,10 +31,18 @@ Windows 使用运行管理端的专用账户，为两个专用目录授予修改
 
 1. 创建任务，核对机器与磁盘后授权。
 2. 打开任务的“iVentoy 文件”，点击“准备安装文件”。创建 `iso/ventoy-center/任务号/image.iso` 和 `user/scripts/ventoy-center/任务号/` 内的脚本、清单。
-3. 按弹窗中的路径关联 iVentoy 镜像与脚本，设置默认脚本及非零超时，再在专业版分机独启绑定准确 MAC。
-   CentOS 7.9 和 Rocky 8 还需为同一镜像设置弹窗显示的“启动注入文件”：分别为 `centos7-iventoy.tar.gz` 和 `rocky-iventoy.tar.gz`，用于补上 iVentoy 1.0.44 的 dracut Kickstart 入口；它不能代替自动安装脚本。Rocky 9 / 10 不使用这两个注入包。
+3. 按弹窗中的完整路径将自动安装脚本关联到任务镜像。若准备计划列出“启动注入文件”，将它也绑定到同一镜像。设置默认脚本及非零超时，再在专业版分机独启绑定准确 MAC。
 4. 客户端从网卡启动。文件已准备不代表 PXE 已启动或安装成功。
 5. 任务结束后先移除 iVentoy 的关联，再点击“清理任务文件”。只清理清单中的文件与硬链接，原始 ISO 保留。
+
+下列专属 Kickstart 任务均需绑定两个文件。启动注入文件向 dracut 指明自动安装脚本的位置，安装器从该脚本读取任务配置。
+
+| 任务模板 | 自动安装脚本 | 启动注入文件 |
+| --- | --- | --- |
+| `centos-7.9` | `kickstart.cfg` | `centos7-iventoy.tar.gz` |
+| `rocky-8` | `kickstart.cfg` | `rocky-iventoy.tar.gz` |
+| `rocky-9` | `kickstart.cfg` | `rocky-iventoy.tar.gz` |
+| `rocky-10` | `kickstart.cfg` | `rocky-iventoy.tar.gz` |
 
 专用 `ventoy-center` 子目录不会作为新任务的原始镜像来源。Windows 仍使用 ZIP 安装包。
 

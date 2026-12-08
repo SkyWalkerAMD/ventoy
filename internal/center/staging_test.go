@@ -28,6 +28,41 @@ func stagingFixture(t *testing.T) *Server {
 
 func savedJob(s *Server, id string) PrivateJob { st := s.store.snapshot(); return *findJob(&st, id) }
 
+func TestLegacyJobPreparationUsesResolvedProfile(t *testing.T) {
+	for _, tc := range []struct{ os, injection string }{{"rocky", rockyInjectionName}, {"ubuntu", ubuntuInjectionName}} {
+		t.Run(tc.os, func(t *testing.T) {
+			s := stagingFixture(t)
+			j := arm(t, s, createFixtureJob(t, s, tc.os, false))
+			if err := s.store.update(func(st *State) error {
+				old := findJob(st, j.ID)
+				old.Profile, old.Request.Profile = "", ""
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			url := "/api/jobs/" + j.ID
+			w := request(s, "GET", url+"/preparation", s.admin, nil)
+			mustCode(t, w, 200)
+			var plan PreparationPlan
+			if err := json.Unmarshal(w.Body.Bytes(), &plan); err != nil {
+				t.Fatal(err)
+			}
+			if filepath.Base(plan.InjectionSelection) != tc.injection || !plan.CanPrepare {
+				t.Fatalf("legacy binding plan: %+v", plan)
+			}
+			mustCode(t, request(s, "POST", url+"/prepare", s.admin, nil), 200)
+			prepared := savedJob(s, j.ID)
+			if prepared.Preparation.Files[tc.injection] == "" {
+				t.Fatal("binding plan does not match prepared artifacts")
+			}
+			delete(prepared.Preparation.Files, tc.injection)
+			if plan := s.plan(prepared); plan.CanPrepare || plan.InjectionSelection != "" {
+				t.Fatalf("incomplete old bundle accepted: %+v", plan)
+			}
+		})
+	}
+}
+
 func TestPreparationLifecycle(t *testing.T) {
 	s := stagingFixture(t)
 	j := createFixtureJob(t, s, "rocky", false)

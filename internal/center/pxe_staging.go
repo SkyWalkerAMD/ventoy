@@ -21,6 +21,9 @@ func (s *Server) renderPXEFiles(e PrivatePXEEntry) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := s.checkInstallerTrust(p); err != nil {
+		return nil, err
+	}
 	if !strings.HasPrefix(s.config.PublicURL, "https://") {
 		return nil, errors.New("PXE 菜单要求 HTTPS 管理端")
 	}
