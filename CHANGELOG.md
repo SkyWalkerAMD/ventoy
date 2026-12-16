@@ -1,5 +1,11 @@
 # 开发记录
 
+## 0.3.0-alpha.74 — 2026-12-16
+
+- Keep later administrator hostname changes across interrupted setup retries. Filter systemd OSC 3008 hooks on interactive Bash login while preserving other prompt customizations.
+- Add `--sync-tools` to fetch matching tools and update the runner without installing packages or enrolling nodes.
+- Add `--uninstall --dry-run`, protect local edits and preserve login and network settings. Retain the OSC compatibility profile and remove managed setup completions. See [uninstall scope](docs/deployment/node-software.md#卸载) for product and driver handling.
+
 ## 0.3.0-alpha.73 — 2026-12-08
 
 - Bind PXE discovery tickets to the job that authorized installation. Check disk identity and storage membership again before repartitioning. Retry first-boot reports across network outages.

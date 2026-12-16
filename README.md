@@ -54,7 +54,8 @@ sudo bash /root/ventoy-linux-setup.run
 | `--upgrade` | 更新并应用最新版 setup。 |
 | `--install-fyhoct` | 显式安装匹配的 `sckoct-fyh` 并初始化组件。常规软件分发仅保存它的包文件。 |
 | `--restore-user-login` | 在 Ubuntu／Debian 验证普通用户及 sudo 后，关闭 root 直登。 |
-| `--uninstall` | 预览并确认卸载受管软件及文件。旧版安装记录可通过 `--include-legacy-packages` 纳入预览。 |
+| `--sync-tools` | 仅同步工具和 setup 脚本，不安装软件。 |
+| `--uninstall` | 用 `--dry-run` 预览。完整卸载包含指定监控和调优产品，保留 SSH 和网络配置。旧版安装记录可通过 `--include-legacy-packages` 纳入预览。 |
 
 命令细节和退出码见英文帮助，常见升级、软件和登录操作见[日常维护](docs/operations.md)。
 

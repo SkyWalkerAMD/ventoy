@@ -116,7 +116,7 @@ class Boundaries(unittest.TestCase):
                     (root/'tool.sh').write_bytes(b'edited')
                     self.assertEqual(uninstall.managed_archives(), [])
         self.assertEqual(uninstall.removal_commands('deb', [('owned', 'amd64')])[1],
-                         ['dpkg', '--remove', 'owned:amd64'])
+                         ['dpkg', '--purge', 'owned:amd64'])
 
     @unittest.skipUnless((source.parent / 'fyhoct_install.py').is_file(), 'requires full setup source')
     def test_fyhoct_receives_verified_bundles_and_key_after_package_install(self):
@@ -570,6 +570,32 @@ class Boundaries(unittest.TestCase):
                 client.execute('--software')
                 client.execute('--check-software')
                 self.assertNotIn('VERIFIED:', output.getvalue())
+
+    def test_sync_tools_only(self):
+        wanted = dict(os='ubuntu', version='22.04', arch='amd64')
+        items = [dict(path=name, size=1, sha256='a'*64) for name in
+                 ('tool.zip', 'helper.sh', 'ubuntu/22.04/amd64/default/tool.deb')]
+        group = dict(wanted, id='ubuntu/22.04/amd64/default', files=items[2:])
+        manifest = dict(schema=1, target=wanted, group=group, archives=items[:1], copy_files=items[1:2])
+        client.validate_manifest(manifest, wanted)
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp)/'software-client.json'
+            config.write_text('{"enabled":true,"node_join":true}')
+            with patch.object(client, 'HERE', tmp), patch.object(client, 'target', return_value=wanted), \
+                 patch.object(client, 'Client') as api, patch.object(client, 'sync_archives') as sync, \
+                 patch.object(client, 'verify_archives') as verify, patch.object(client, 'save_report') as report, \
+                 patch.object(client, 'configure_nodes') as join, patch.object(client, 'tracked_transaction') as install:
+                api.return_value.manifest.return_value = manifest
+                client.execute('--sync-tools')
+                api.return_value.manifest.assert_called_once_with(wanted)
+                api.return_value.get.assert_not_called()
+                sync.assert_called_once_with(api.return_value, items)
+                verify.assert_called_once_with(items)
+                for action in (report, join, install):
+                    action.assert_not_called()
+                config.write_text('{"enabled":false}')
+                with self.assertRaisesRegex(RuntimeError, 'not configured'):
+                    client.execute('--sync-tools')
 
     @unittest.skipIf(sys.platform == 'win32', 'Linux filesystem delivery')
     def test_archive_only_execution_and_readonly_check(self):

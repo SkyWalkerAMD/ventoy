@@ -85,6 +85,9 @@ if ! native_support; then
         exit 3
     fi
     ((rc == 0)) || die "Offline driver installation failed ($rc); inspect $log and the recorded rollback state."
+    if [[ -n ${VENTOY_E610_RECEIPT:-} ]]; then
+        printf '%s\n' "$kver" >> "$VENTOY_E610_RECEIPT"
+    fi
 fi
 if ! native_support; then echo 'E610_DRIVER_PENDING: the effective driver still lacks E610 support; inspect the offline installation log.'; exit 3; fi
 # Loading an absent driver is safe; never unload/rebind a driver carrying SSH.

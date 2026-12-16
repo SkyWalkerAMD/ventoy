@@ -121,6 +121,18 @@ hostname() { cat "$scratch/runtime"; }
         run(transaction)
         verify('linux-abcdef01')
 
+    # A later persistent administrator rename supersedes an interrupted setup.
+    rename('setup-first')
+    run('export fixture_skip_hostname=1\nname=setup-retry\n' + request + '\n' + transaction, 1)
+    rename('Operator-Node02')
+    previous = calls()
+    for _ in range(2):
+        run(transaction)
+        verify('Operator-Node02')
+    assert calls() == previous
+    assert not (state / 'hostname-pending').exists()
+    assert not (state / 'hostname-before-request').exists()
+
     # Failure keeps the new explicit request for recovery, but never records a
     # success or silently replaces the requested name with an old snapshot.
     rename('unchanged-on-failure')

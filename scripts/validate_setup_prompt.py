@@ -44,7 +44,10 @@ exit "${FIXTURE_RC:-0}"
 '''
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode='w:gz') as archive:
-        for name, body in [('install.sh', payload), ('root-password.sh', b'#!/bin/bash\necho UNEXPECTED_LATE_PASSWORD_DIALOG\nexit 99\n')]:
+        for name, body in [('install.sh', payload),
+                           ('software.py', b'import sys, os; assert sys.argv[1:] == ["--sync-tools"]; print("TOOLS_ONLY"); sys.exit(int(os.environ["FIXTURE_RC"]))'),
+                           ('setup-release.py', b'import sys; assert sys.argv[1] == "--update-setup"; print("RUNNER_ONLY")'),
+                           ('root-password.sh', b'#!/bin/bash\necho UNEXPECTED_LATE_PASSWORD_DIALOG\nexit 99\n')]:
             item = tarfile.TarInfo('ventoy-manual-setup/' + name)
             item.mode = 0o755
             item.size = len(body)
@@ -98,6 +101,11 @@ exit "${FIXTURE_RC:-0}"
                                                        'UNEXPECTED_LATE_PASSWORD_DIALOG', 'SETUP_SUMMARY')), output
         return os.waitstatus_to_exitcode(status), output
 
+    for args, expected in [(['--sync-tools'], 0), (['--sync-tools', '--apply'], 2), (['--sync-tools'], 17)]:
+        code, out = run(args=args, terminal=False, rc=17 if expected == 17 else 0)
+        assert code == expected and 'SETUP_PAYLOAD_DONE' not in out, out
+        assert ('TOOLS_ONLY' in out) == (expected != 2), out
+        assert ('RUNNER_ONLY' in out) == (expected == 0), out
     code, out = run()
     assert 'SETUP_LOCALE_NOT_ENGLISH' not in out, out
     assert code == 0 and 'HOSTNAME_VERIFIED: new-host' in out and 'run exec bash' in out, out
@@ -131,3 +139,49 @@ _ventoy_setup_complete
 [[ ${COMPREPLY[*]} == '--hostname --keep-passwords' ]]
 ''', 'completion-fixture', str(completion)], check=True)
 print('PASS: Bash offers setup commands and options allowed by the selected command')
+
+osc = completion.with_name('90-ventoy-osc-context.sh')
+for mode in ('-i', '+i'):
+    subprocess.run(['bash', '--noprofile', '--norc', mode, '-euc', r'''
+unset PROMPT_COMMAND PS0 VENTOY_KEEP_OSC_CONTEXT
+source "$1"
+[[ ! -v PS0 && ! -v PROMPT_COMMAND ]]
+PROMPT_COMMAND=('history -a' __systemd_osc_context_precmdline 'echo custom')
+PS0='$(__systemd_osc_context_ps0)custom'
+PS1='user prompt'
+before=$(declare -p PROMPT_COMMAND PS0 PS1)
+VENTOY_KEEP_OSC_CONTEXT=1 source "$1"
+[[ $(declare -p PROMPT_COMMAND PS0 PS1) == "$before" ]]
+source "$1"
+source "$1"
+if [[ $- == *i* ]]; then
+    [[ ${PROMPT_COMMAND[*]} == 'history -a echo custom' && $PS0 == custom && $PS1 == 'user prompt' ]]
+    unset PROMPT_COMMAND
+    PROMPT_COMMAND='echo __systemd_osc_context_precmdline'
+    source "$1"
+    [[ $PROMPT_COMMAND == 'echo __systemd_osc_context_precmdline' ]]
+else
+    [[ $(declare -p PROMPT_COMMAND PS0 PS1) == "$before" ]]
+fi
+''', 'osc-fixture', str(osc)], check=True, stdin=subprocess.DEVNULL)
+print('PASS: Bash filters systemd OSC 3008 while preserving unrelated prompt hooks')
+
+# Exercise prompt expansion around consecutive commands in the same shell.
+session = r'''
+__systemd_osc_context_precmdline() { printf '\033]3008;end=test;exit=success\033\\'; }
+__systemd_osc_context_ps0() { printf '\033]3008;start=test;type=command\033\\'; }
+PROMPT_COMMAND=(__systemd_osc_context_precmdline)
+PS0='$(__systemd_osc_context_ps0)'
+source "$OSC_FIXTURE"
+printf 'REA%s\n' DY
+echo FIRST
+echo SECOND
+exit
+'''
+result = subprocess.run(['bash', '--noprofile', '--norc', '-i'], input=session, text=True,
+                        env=dict(os.environ, OSC_FIXTURE=osc.as_posix(), HISTFILE='/dev/null',
+                                 VENTOY_KEEP_OSC_CONTEXT='0'), stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT, check=True, timeout=10)
+before, after = result.stdout.split('READY\n', 1)
+assert '\x1b]3008;start=' in before and '\x1b]3008;end=' in before, before
+assert '\x1b]3008;' not in after and '\nFIRST\n' in after and '\nSECOND\n' in after, after

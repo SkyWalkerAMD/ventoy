@@ -44,13 +44,15 @@ Setup updates and removal
   --version                   Print the local setup version.
   --check-version             Check the version published by the center.
   --update-setup              Download and replace this setup file.
+  --sync-tools                Download matching tools and update this setup file.
+                              No installation, enrollment or system changes.
   --upgrade [--hostname NAME] [--keep-passwords]
                               Update setup and apply the current version.
-  --uninstall [--login-user NAME] [--include-legacy-packages]
+  --uninstall [--dry-run] [--login-user NAME] [--include-legacy-packages]
                               Preview and confirm removal of setup-managed
                               packages, scripts and transferred files.
-                              On Ubuntu/Debian, verify an ordinary sudo login
-                              before disabling direct root login.
+                              Preserve SSH and account settings. Use --dry-run
+                              to inspect the plan without making changes.
   --include-legacy-packages   Include matching packages from the old software
                               report in the uninstall preview.
   --help, -h, help             Print this guide offline without root.
@@ -58,7 +60,7 @@ Setup updates and removal
 Examples
   sudo bash ./ventoy-linux-setup.run --hostname server01
   sudo bash ./ventoy-linux-setup.run --list-software
-  sudo bash ./ventoy-linux-setup.run --uninstall --login-user admin
+  sudo bash ./ventoy-linux-setup.run --uninstall --dry-run
 
 Exit codes: 0 completed, 1 failed, 2 invalid input, 3 system checks pending,
             4 system configuration checked with a software failure.
@@ -136,6 +138,12 @@ case "${1:-}" in
         export VENTOY_UNINSTALL_RUNNER="$0"
         bash "$stage/ventoy-manual-setup/install.sh" "$@"
         exit $?;;
+    --sync-tools)
+        (($# == 1)) || { echo 'This action takes no additional arguments.' >&2; exit 2; }
+        "$python" "$stage/ventoy-manual-setup/software.py" --sync-tools
+        "$python" "$stage/ventoy-manual-setup/setup-release.py" --update-setup "$0"
+        echo 'SYNC_COMPLETE: tools and setup verified. No installation performed.'
+        exit 0;;
     --check-version|--update-setup)
         (($# == 1)) || { echo 'This action takes no additional arguments.' >&2; exit 2; }
         "$python" "$stage/ventoy-manual-setup/setup-release.py" "$1" "$0"

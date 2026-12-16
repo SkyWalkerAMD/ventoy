@@ -8,15 +8,15 @@ _ventoy_setup_complete() {
     esac
     for word in "${COMP_WORDS[@]:1:COMP_CWORD-1}"; do
         case "$word" in
-            --apply|--upgrade|--uninstall|--restore-user-login|--check|--offline|--hostname|--keep-passwords|--software|--list-software|--check-software|--install-fyhoct|--check-login|--version|--check-version|--update-setup|--help|-h|help)
+            --apply|--upgrade|--uninstall|--restore-user-login|--check|--offline|--hostname|--keep-passwords|--software|--list-software|--check-software|--install-fyhoct|--check-login|--version|--check-version|--sync-tools|--update-setup|--help|-h|help)
                 mode=$word; break;;
         esac
     done
     case "$mode" in
-        '') options='--apply --hostname --offline --keep-passwords --check --list-software --software --check-software --install-fyhoct --restore-user-login --check-login --version --check-version --update-setup --upgrade --uninstall --help -h help';;
+        '') options='--apply --hostname --offline --keep-passwords --check --list-software --software --check-software --install-fyhoct --restore-user-login --check-login --version --check-version --sync-tools --update-setup --upgrade --uninstall --help -h help';;
         --apply|--hostname|--offline|--keep-passwords) options='--hostname --offline --keep-passwords';;
         --upgrade) options='--hostname --keep-passwords';;
-        --uninstall) options='--login-user --include-legacy-packages';;
+        --uninstall) options='--dry-run --login-user --include-legacy-packages';;
         --restore-user-login) options='--login-user';;
         *) return 0;;
     esac

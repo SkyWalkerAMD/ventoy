@@ -211,7 +211,8 @@ esac''',
             if name == 'linux-update-policy.sh':
                 text += '[ "${FAIL_POLICY:-}" != "$1" ] || exit 89\n'
             (self.here / name).write_text(text)
-        for name in ('ventoy-setup-completion.sh', 'ventoy-setup-completion.bash', 'safe-server-init-file.sh'):
+        for name in ('ventoy-setup-completion.sh', 'ventoy-setup-completion.bash', 'safe-server-init-file.sh',
+                     '90-ventoy-osc-context.sh'):
             (self.here / name).write_bytes((ASSETS / 'manual' / name).read_bytes())
         (self.here / 'root-password.sh').write_text('''#!/bin/bash
 set -eu
@@ -250,6 +251,8 @@ esac
             self.assertEqual((self.state / 'keep-passwords').read_text(), '1\n')
             self.assertEqual((self.state / 'applied-version').read_text(), version + '\n')
             self.assertTrue((self.root / 'profile.d/ventoy-setup-completion.sh').is_file())
+            self.assertEqual((self.root / 'profile.d/90-ventoy-osc-context.sh').read_bytes(),
+                             (self.here / '90-ventoy-osc-context.sh').read_bytes())
             self.assertTrue((self.root / 'share/ventoy-setup/ventoy-setup-completion.bash').is_file())
 
     def interactive_apply(self, expected=0):
@@ -465,7 +468,7 @@ esac
             '/etc/systemd/system/': str(self.root / 'systemd') + '/',
         }
         source = (ASSETS / 'manual/uninstall.py').read_text()
-        source = re.sub(r"""(['"])(/(?:etc|root|opt|usr|var)(?:/[^'"]*)?)\1""",
+        source = re.sub(r"""(['"])(/(?:etc|root|opt|usr|var|run)(?:/[^'"]*)?)\1""",
                         lambda m: repr(mapping.get(m[2], str(shadow) + m[2])), source)
         def run(args, echo=False):
             if args[0] == 'systemctl':
@@ -484,7 +487,7 @@ esac
              patch.object(data_in, 'isatty', return_value=True), patch.object(data_out, 'isatty', return_value=True):
             for _ in range(2):
                 namespace['uninstall'](SimpleNamespace(login_user=None, include_legacy_packages=False, runner=''))
-                self.assertEqual((self.state / 'status').read_text(), 'uninstalled\n')
+                self.assertFalse((self.state / 'status').exists())
                 self.assertFalse(command.exists())
                 for name in ('configured', 'applied-version', 'configuration-release', 'system-check-status'):
                     self.assertFalse((self.state / name).exists(), name)

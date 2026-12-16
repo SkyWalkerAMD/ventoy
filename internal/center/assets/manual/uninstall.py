@@ -3,13 +3,10 @@ from __future__ import print_function
 
 import argparse
 import errno
-import filecmp
 import fcntl
 import hashlib
 import os
 import re
-import runpy
-import shutil
 import stat
 import sys
 
@@ -31,6 +28,10 @@ def package_targets(current, wanted, include_legacy):
         name, sep, arch = key.partition(':')
         if not sep or not software.NAME.match(name) or not software.NAME.match(arch) or software.protected(name):
             raise RuntimeError('Unexpected package in setup ownership record')
+        if name.startswith(('openssh', 'sudo', 'python', 'network-manager', 'NetworkManager',
+                            'systemd', 'cloud-init', 'netplan', 'dhcp', 'linux-firmware')):
+            print('PRESERVED_PACKAGE: %s (system policy)' % key)
+            continue
         if key in current and current[key] == version:
             result.append((name, arch))
         elif key in current:
@@ -44,7 +45,7 @@ def removal_commands(family, packages):
         # packages for removal. dpkg still checks reverse dependencies.
         # Architecture-independent DEBs have to be addressed without :all.
         specs = [name if arch == 'all' else name + ':' + arch for name, arch in packages]
-        return ['dpkg', '--no-act', '--remove'] + specs, ['dpkg', '--remove'] + specs
+        return ['dpkg', '--no-act', '--purge'] + specs, ['dpkg', '--purge'] + specs
     specs = [name + '.' + arch for name, arch in packages]
     return ['rpm', '-e', '--test'] + specs, ['rpm', '-e'] + specs
 
@@ -86,158 +87,430 @@ def managed_archives():
     return result
 
 
-def remove_units(names):
-    for name in names:
-        path = '/etc/systemd/system/' + name
-        if os.path.isfile(path) and not os.path.islink(path):
-            software.run(['systemctl', 'disable', '--now', name], echo=True)
-            unlink(path)
-    software.run(['systemctl', 'daemon-reload'])
+STATE = '/var/lib/ventoy-center/manual-init'
+PAYLOAD = '/opt/ventoy-manual'
+SUPPORT = '/usr/local/lib/ventoy-install-support'
+UNITS = '/etc/systemd/system/'
+MONITORS = ('sckoc', 'sckocp', 'fyhoc')
+TUNERS = ('sckoct', 'sckoctp', 'fyhoct')
+PRODUCTS = set(MONITORS + TUNERS + (
+    'sckoc-pub', 'sckoc-fyh', 'sckoct-pub', 'sckoct-pub-suite',
+    'sckoct-fyh', 'sckoct-suite', 'sckoct-fyh-suite'))
+# OSC compatibility is a persistent terminal preference, independent of setup.
+OSC_PROFILE = '/etc/profile.d/90-ventoy-osc-context.sh'
+HOOKS = ('/etc/profile.d/ventoy-setup-completion.sh',
+         '/usr/share/ventoy-setup/ventoy-setup-completion.bash')
+SERVICES = ('ventoy-manual-init.service', 'ventoy-fyhoc-unlock.service',
+            'ventoy-install-report.timer', 'ventoy-install-report.service')
 
 
-def remove_payloads():
-    root = '/opt/ventoy-manual'
-    if not os.path.isdir(root) or os.path.realpath(root) != root:
-        return
-    current = os.path.join(root, 'current')
-    for name in os.listdir(root):
-        if not re.match(r'^[0-9a-f]{16}$', name):
+def regular(path):
+    return os.path.isfile(path) and os.path.realpath(path) == path
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for block in iter(lambda: stream.read(1024*1024), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def payload_files():
+    # Never recursively delete a release directory. Unknown and edited files
+    # survive even when the release manifest itself still has the correct hash.
+    files, folders, known = {}, set(), {}
+    if not os.path.isdir(PAYLOAD) or os.path.realpath(PAYLOAD) != PAYLOAD:
+        return files, folders, known
+    for name in os.listdir(PAYLOAD):
+        if not re.match(r'^[a-f0-9]{16}\Z', name):
             continue
-        path = os.path.join(root, name)
-        checksums = os.path.join(path, 'SHA256SUMS')
-        if os.path.islink(path) or os.path.islink(checksums) or not os.path.isfile(checksums):
+        folder = os.path.join(PAYLOAD, name)
+        manifest = os.path.join(folder, 'SHA256SUMS')
+        if not regular(manifest) or digest(manifest)[:16] != name:
             continue
-        with open(checksums, 'rb') as f:
-            if hashlib.sha256(f.read()).hexdigest()[:16] != name:
-                continue
-        if os.path.islink(current) and os.path.realpath(current) == path:
-            unlink(current)
-        shutil.rmtree(path)
-    remove_empty(root)
+        folders.add(folder)
+        files[manifest] = digest(manifest)
+        with open(manifest) as f:
+            for line in f:
+                match = re.match(r'^([a-f0-9]{64})  (.+)$', line)
+                if not match or any(p in ('', '.', '..') for p in match.group(2).split('/')):
+                    raise RuntimeError('Invalid payload manifest: ' + manifest)
+                sha, rel = match.groups()
+                path = os.path.join(folder, rel)
+                if '/' not in rel:
+                    known.setdefault(rel, set()).add(sha)
+                if regular(path) and digest(path) == sha:
+                    files[path] = sha
+                elif os.path.lexists(path):
+                    print('PRESERVED_FILE: ' + path)
+                parent = os.path.dirname(path)
+                while parent != folder and os.path.realpath(parent) == parent:
+                    folders.add(parent)
+                    parent = os.path.dirname(parent)
+    return files, folders, known
 
 
-def remove_runners(runner):
-    standard = '/root/ventoy-linux-setup.run'
-    for path in set(filter(None, (runner, standard))):
-        directory, name = os.path.split(os.path.abspath(path))
-        if os.path.realpath(directory) != directory:
+def runner_files(runner):
+    files = {}
+    for path in set(filter(None, (runner, '/root/ventoy-linux-setup.run'))):
+        path = os.path.abspath(path)
+        directory, name = os.path.split(path)
+        if not os.path.isdir(directory) or os.path.realpath(directory) != directory:
             continue
         for entry in os.listdir(directory):
-            if entry != name and not re.match(re.escape(name) + r'\.previous-[0-9a-f]{12}$', entry):
+            backup = re.match(re.escape(name) + r'\.previous-([0-9a-f]{12})\Z', entry)
+            if entry != name and not backup:
                 continue
             candidate = os.path.join(directory, entry)
-            info = os.lstat(candidate)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_size > 64*1024*1024:
+            if not regular(candidate):
+                continue
+            info = os.stat(candidate)
+            if info.st_uid != 0 or info.st_mode & 0o022 or info.st_size > 64*1024*1024:
                 continue
             with open(candidate, 'rb') as f:
-                header = f.read(32*1024)
-            if b'__VENTOY_MANUAL_ARCHIVE__\n' in header and b'Ventoy setup ' in header:
-                unlink(candidate + '.sha256')
-                unlink(candidate)
-    for name, title in (('README-ventoy-setup.txt', b'Ventoy Linux setup'),
-                        ('README-ventoy-software.txt', b'Ventoy node software')):
-        path = os.path.join('/root', name)
-        if os.path.isfile(path) and not os.path.islink(path):
-            with open(path, 'rb') as f:
-                managed = f.read(len(title)) == title
-            if managed:
-                unlink(path)
+                data = f.read()
+            header, marker, body = data.partition(b'__VENTOY_MANUAL_ARCHIVE__\n')
+            sha = hashlib.sha256(data).hexdigest()
+            side = candidate + '.sha256'
+            valid_side = False
+            if regular(side):
+                with open(side, 'rb') as f:
+                    valid_side = f.read(1024) == (sha + '  ' + entry + '\n').encode('utf-8')
+            if (not marker or b'Ventoy setup ' not in header or
+                    hashlib.sha256(body).hexdigest().encode('ascii') not in header or
+                    (backup and not sha.startswith(backup.group(1))) or
+                    (not backup and not valid_side and (os.path.lexists(side) or candidate != os.path.abspath(runner or '.')))):
+                print('PRESERVED_FILE: ' + candidate)
+                continue
+            files[candidate] = sha
+            if valid_side:
+                files[side] = digest(side)
+    return files
 
 
-def uninstall_status(state, value):
-    path = os.path.join(state, 'status')
-    with open(path + '.new', 'w') as stream:
-        stream.write(value + '\n')
-    os.rename(path + '.new', path)
+def managed_files(full, runner, active=True):
+    files, folders, known = payload_files() if full else ({}, set(), {})
+    files.update(runner_files(runner))
+    if not active:
+        return files, folders, []
+    receipts = software.read_state('setup-files.json', {})
+    candidates = [UNITS + 'ventoy-fyhoc-unlock.service', '/etc/ventoy-center/fyhoc-unlock.key',
+                  '/usr/local/lib/ventoy-center/fyhoc_unlock.py',
+                  '/etc/fyhocsys/node/connection.json', '/etc/sckocstp/node/connection.json']
+    report = software.read_state('last-result.json', {})
+    if report.get('fyhoc_unlock') and regular(candidates[0]) and regular(candidates[1]):
+        # Legacy releases wrote no receipts. Require the exact generated unit
+        # plus the private setup key format, never a service-name match alone.
+        import fyhoc_unlock
+        with open(candidates[0], 'rb') as stream:
+            unit = stream.read(8192)
+        match = re.search(br'^ExecStart=(/[a-zA-Z0-9_./+-]+) ', unit, re.M)
+        if match and unit == fyhoc_unlock.unit_text(match.group(1).decode('ascii')).encode('ascii'):
+            receipts.setdefault(candidates[0], digest(candidates[0]))
+            if candidates[1] == fyhoc_unlock.KEY and candidates[1] not in receipts:
+                try:
+                    fyhoc_unlock.read_key()
+                    receipts[candidates[1]] = digest(candidates[1])
+                except (RuntimeError, ValueError, OSError):
+                    pass
+    for node in report.get('node_join') or []:
+        if node.get('program') in ('fyhocsys', 'sckocstp'):
+            import node_join
+            path = node_join.connection_path(node)
+            if path not in receipts and regular(path):
+                try:
+                    node_join.connection(node)
+                    receipts[path] = digest(path)
+                except RuntimeError:
+                    pass
+    if full:
+        candidates.extend(HOOKS)
+        candidates.extend(UNITS + name for name in SERVICES if name != 'ventoy-fyhoc-unlock.service')
+        candidates.extend(os.path.join(SUPPORT, n) for n in (
+            'acceptance.sh support-metadata.sh support-report.sh support-diagnostic.sh support-watch.sh '
+            'support-version support-url support-url6 support-ca.crt support-curl.conf support-wget.conf '
+            'support-cache-url support-cache-url6').split())
+        for doc in ('/root/README-ventoy-setup.txt', '/root/README-ventoy-software.txt'):
+            candidates.append(doc)
+            receipt = os.path.join('/var/lib/ventoy-center', os.path.basename(doc) + '.sha256')
+            if regular(receipt) and regular(doc):
+                with open(receipt) as stream:
+                    if stream.read(256).strip() == digest(doc) + '  ' + os.path.basename(doc):
+                        files[receipt] = digest(receipt)
+                        receipts[doc] = digest(doc)
+        cloud = '/etc/cloud/cloud.cfg.d/99-ventoy-manual-hostname.cfg'
+        candidates.append(cloud)
+        known[os.path.basename(cloud)] = set([hashlib.sha256(b'preserve_hostname: true\n').hexdigest()])
+        # Older report units were generated inline by support-install.sh.
+        support = os.path.join(software.HERE, 'support-install.sh')
+        if regular(support):
+            with open(support, 'rb') as f:
+                for unit, body in re.findall(br"/(ventoy-install-report\.(?:timer|service))\" <<'UNIT'\n(.*?)\nUNIT", f.read(), re.S):
+                    known.setdefault(unit.decode('ascii'), set()).add(hashlib.sha256(body+b'\n').hexdigest())
+    leftovers = []
+    for path in candidates:
+        if not os.path.lexists(path):
+            continue
+        name = os.path.basename(path)
+        src = os.path.join(software.HERE, name)
+        if regular(path):
+            sha = digest(path)
+            if (receipts.get(path) == sha or sha in known.get(name, ()) or
+                    (regular(src) and digest(src) == sha)):
+                files[path] = sha
+                continue
+        leftovers.append(path)
+    return files, folders, leftovers
+
+
+def product_commands():
+    result = []
+    for name in MONITORS + TUNERS:
+        if any(os.path.exists(os.path.join(d, name)) for d in ('/usr/bin', '/usr/local/bin', '/usr/sbin', '/usr/local/sbin')):
+            from fyhoc_unlock import trusted_binary
+            binary = trusted_binary(name)
+            if name in MONITORS:
+                result.append([binary, 'mode', 'ro'])
+            else:
+                result.append([binary, 'uninstall', '--purge'])
+    return result
+
+
+def driver_commands():
+    receipt = os.path.join(STATE, 'e610-installed')
+    if not regular(receipt):
+        return []
+    with open(receipt) as f:
+        kernels = sorted(set(f.read().splitlines()))
+    if not all(re.match(r'^[0-9][A-Za-z0-9._+-]*\Z', k) for k in kernels):
+        raise RuntimeError('Invalid E610 receipt')
+    return [['bash', os.path.join(software.HERE, 'e610/install.sh'), '--kernel', k, '--rollback'] for k in kernels]
 
 
 def uninstall(args):
     wanted = software.target()
     family = 'deb' if wanted['os'] in ('ubuntu', 'debian') else 'rpm'
-    if args.login_user and family != 'deb':
-        raise RuntimeError('--login-user is only supported on Ubuntu and Debian')
-    current = software.installed(family)
-    packages = package_targets(current, wanted, args.include_legacy_packages)
+    full = any(regular(os.path.join(STATE, n)) for n in
+               ('offline', 'configuration-release', 'configured', 'runner-request', 'uninstalling'))
+    software_only = any(regular(os.path.join(software.STATE, n)) for n in
+                        ('installed-by-setup.json', 'last-result.json', 'fyhoct-components.json'))
+    active = full or software_only
+    current = software.installed(family) if active else {}
+    packages = package_targets(current, wanted, args.include_legacy_packages) if active else []
+    if full:
+        for key in current:
+            name, arch = key.split(':', 1)
+            if name in PRODUCTS and (name, arch) not in packages:
+                packages.append((name, arch))
+    packages.sort()
+    # A reverse dependency must not block removal of the main products.
+    # Add only transaction-recorded extras accepted by a native removal test.
+    if active:
+        for key, version in sorted(software.read_state('setup-dependencies.json', {}).items()):
+            name, sep, arch = key.partition(':')
+            if not sep or not software.NAME.match(name) or not software.NAME.match(arch) or software.protected(name):
+                raise RuntimeError('Invalid dependency receipt')
+            if key not in current or (name, arch) in packages:
+                continue
+            if current[key] != version:
+                print('PRESERVED_PACKAGE: %s (updated dependency)' % key)
+                continue
+            try:
+                software.run(removal_commands(family, packages + [(name, arch)])[0])
+            except RuntimeError:
+                print('PRESERVED_PACKAGE: %s (shared or required dependency)' % key)
+            else:
+                packages.append((name, arch))
     archives = managed_archives()
-    print('Packages to remove: %s' % (', '.join(name for name, _ in packages) or 'none'))
-    print('Managed files to remove: %s' % len(archives))
-    print('The setup runner, saved setup payloads and setup services will be removed.')
+    files, folders, leftovers = managed_files(full, args.runner, active)
+    managed_names = set(name for name, arch in packages)
+    products = full or bool(managed_names.intersection(PRODUCTS))
+    commands = product_commands() if products else []
+    drivers = driver_commands() if full else []
+    print('Scope: ' + ('full setup' if full else 'software' if active else 'downloads only'))
+    print('Preserve SSH, accounts, network, kernel policy, hostname and /etc/hosts.')
+    if os.path.lexists(OSC_PROFILE):
+        print('PRESERVED_FILE: %s (terminal compatibility)' % OSC_PROFILE)
     if args.include_legacy_packages:
-        print('Legacy candidates may include packages originally installed outside setup.')
-    if family == 'deb':
-        print('Direct root SSH and console password login will be disabled after verifying a sudo user.')
+        print('WARNING: legacy reports can include pre-existing packages.')
+    if args.login_user:
+        print('--login-user is obsolete for uninstall. Login policy will not change.')
+    if drivers:
+        print('WARNING: E610 rollback may remove connectivity after reboot. Confirm console or alternate NIC access.')
+    elif full and os.path.isdir('/var/lib/e610-ixgbe'):
+        print('PRESERVED_DRIVER: no setup receipt for existing E610 driver. Verify ownership before rollback.')
+    for cmd in commands + drivers:
+        print('COMMAND: ' + ' '.join(cmd))
+    for name, arch in packages:
+        print('PURGE: %s:%s' % (name, arch))
+    for item in archives:
+        print('REMOVE_TOOL: ' + item['path'])
+    for path in sorted(files):
+        print('REMOVE_FILE: ' + path)
+    if full:
+        print('REMOVE_STATE: setup status, log, reports, driver receipts and owned safe-server-init')
+    print('REMOVE_STATE: transfer receipts and software installation records')
+    for path in leftovers:
+        print('PRESERVED_FILE: %s (modified or unverified)' % path)
+    if packages:
+        software.run(removal_commands(family, packages)[0], echo=True)
+    if getattr(args, 'dry_run', False):
+        print('UNINSTALL_PREVIEW: no changes made.')
+        return
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise RuntimeError('Uninstall requires an interactive terminal')
-    if packages:
-        check, remove = removal_commands(family, packages)
-        software.run(check, echo=True)
     sys.stdout.write('Type yes to uninstall: ')
     sys.stdout.flush()
     if sys.stdin.readline().strip() != 'yes':
         print('UNINSTALL_CANCELED')
         return
-    if family == 'deb':
-        # install.sh holds manual-init/lock for the entire operation.
-        import resource
-        from pathlib import Path
-        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        login = runpy.run_path(os.path.join(software.HERE, 'login-mode.py'))
-        login['private_dir'](Path('/var/lib/ventoy-center/manual-init'))
-        previous = login['saved_policy']()
-        login['restore'](args.login_user or (previous['user'] if previous else 'user'))
-    state = '/var/lib/ventoy-center/manual-init'
-    uninstall_status(state, 'uninstalling')
-    # A same-release reinstall must reapply and check what uninstall removes.
-    # Keep account ownership and login policy across reinstalls.
-    for name in ('configured', 'configuration-release', 'applied-version', 'system-check-status',
-                 'software-request', 'root-password-pending', 'hostname-pending', 'runner-request', 'offline', 'keep-passwords'):
-        unlink(os.path.join(state, name))
-    remove_units(('ventoy-manual-init.service', 'ventoy-fyhoc-unlock.service',
-                  'ventoy-install-report.timer', 'ventoy-install-report.service'))
+    if full and driver_commands() != drivers:
+        raise RuntimeError('E610 installation record changed during confirmation')
+    if active and (software.installed(family) != current or (products and product_commands() != commands)):
+        raise RuntimeError('Installed software changed during confirmation. Retry uninstall.')
+    for path, sha in files.items():
+        if not regular(path) or digest(path) != sha:
+            raise RuntimeError('File changed during confirmation: ' + path)
+    # Complete the fallible product/package phase before deleting recovery data.
+    # Suite uninstallers can remove their own package; recompute remaining specs.
+    if full:
+        marker = os.path.join(STATE, 'uninstalling')
+        if not regular(marker):
+            os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    for cmd in commands:
+        software.run(cmd, echo=True)
+        print('PRODUCT_ACTION_VERIFIED: ' + ' '.join(cmd))
     if packages:
-        if package_targets(software.installed(family), wanted, args.include_legacy_packages) != packages:
-            raise RuntimeError('Installed packages changed during confirmation; rerun uninstall')
-        software.run(remove, echo=True)
+        remaining = software.installed(family)
+        todo = []
+        for name, arch in packages:
+            key = name + ':' + arch
+            if key in remaining:
+                if remaining[key] != current[key]:
+                    raise RuntimeError('Package changed: ' + key)
+                todo.append((name, arch))
+        if todo:
+            check, remove = removal_commands(family, todo)
+            software.run(check, echo=True)
+            software.run(remove, echo=True)
         after = software.installed(family)
         if any(name + ':' + arch in after for name, arch in packages):
-            raise RuntimeError('Package removal verification failed; inspect the package manager output')
+            raise RuntimeError('Package removal verification failed')
+    if products:
+        remaining = product_commands()
+        if remaining:
+            raise RuntimeError('Unmanaged product binaries remain: ' + ', '.join(c[0] for c in remaining))
+    for cmd in drivers:
+        software.run(cmd, echo=True)
+        print('E610_ROLLED_BACK: reboot required. No live module was unloaded.')
+    for name in SERVICES:
+        path = UNITS + name
+        if path in files and regular(path) and digest(path) == files[path]:
+            software.run(['systemctl', 'disable', '--now', name], echo=True)
+            unlink(path)
+    if any(UNITS + name in files for name in SERVICES):
+        software.run(['systemctl', 'daemon-reload'])
+    if full:
+        software.run(['bash', os.path.join(software.HERE, 'safe-server-init-file.sh'), '--remove', STATE,
+                      os.path.join(software.HERE, 'safe-server-init.sh'), '/usr/local/sbin/safe-server-init'], echo=True)
     for item in archives:
         path = os.path.join(software.ARCHIVES, item['path'].rsplit('/', 1)[-1])
         if software.owns_archive(item, path) and software.archive_matches(item):
             unlink(path)
+        elif os.path.lexists(path):
+            leftovers.append(path)
     remove_empty(software.ARCHIVES)
-    for path in ('/etc/ventoy-center/fyhoc-unlock.key',
-                 '/usr/local/lib/ventoy-center/fyhoc_unlock.py'):
-        unlink(path)
-    for name in ('archive-state.json', 'installed-by-setup.json', 'last-result.json', 'fyhoct-components.json'):
+    if full and os.path.realpath(PAYLOAD) == PAYLOAD:
+        link = os.path.join(PAYLOAD, 'current')
+        if os.path.islink(link) and os.path.realpath(link) in folders:
+            unlink(link)
+    # Keep manifests and the invoking runner until the rest has succeeded.
+    runner_path = os.path.abspath(args.runner or '.')
+    for path in sorted(files, key=lambda p: (os.path.basename(p) == 'SHA256SUMS', p)):
+        if path == runner_path:
+            continue
+        sha = files[path]
+        if regular(path) and digest(path) == sha:
+            unlink(path)
+        elif os.path.lexists(path):
+            leftovers.append(path)
+    for folder in sorted(folders, key=len, reverse=True):
+        remove_empty(folder)
+    if active:
+        for folder in ('/etc/ventoy-center', '/usr/local/lib/ventoy-center',
+                       '/etc/fyhocsys/node', '/etc/sckocstp/node'):
+            if os.path.realpath(folder) == folder and any(os.path.dirname(path) == folder for path in files):
+                remove_empty(folder)
+    if full:
+        for folder in (PAYLOAD, SUPPORT, '/usr/share/ventoy-setup'):
+            remove_empty(folder)
+        for path in ('/var/log/ventoy-manual-init.log', '/run/ventoy-install-report.txt',
+                     '/run/ventoy-install-report-uploaded', '/run/lock/ventoy-install-report.lock',
+                     '/var/lib/ventoy-center/installation-report.txt',
+                     '/var/lib/ventoy-center/install-release', '/var/lib/ventoy-center/install-mode',
+                     '/var/lib/ventoy-center/install-attempt', '/var/lib/ventoy-center/install-hook-completed',
+                     '/var/lib/ventoy-center/manual-setup-preloaded'):
+            if regular(path):
+                unlink(path)
+        for name in ('configured', 'configuration-release', 'applied-version', 'system-check-status',
+                     'software-request', 'root-password-pending', 'hostname-pending', 'hostname-before-request',
+                     'hostname-request', 'hostname', 'runner-request', 'offline', 'keep-passwords',
+                     'e610-installed', 'status', 'uninstalling'):
+            unlink(os.path.join(STATE, name))
+    records = ['archive-state.json']
+    if active:
+        records.extend(['installed-by-setup.json', 'last-result.json', 'fyhoct-components.json',
+                        'setup-files.json', 'setup-dependencies.json', 'rpm-scriptlet-failures.json'])
+    for name in records:
         unlink(os.path.join(software.STATE, name))
-    software.run(['bash', os.path.join(software.HERE, 'safe-server-init-file.sh'), '--remove', state,
-                  os.path.join(software.HERE, 'safe-server-init.sh'), '/usr/local/sbin/safe-server-init'], echo=True)
-    for completion in ('/etc/profile.d/ventoy-setup-completion.sh',
-                       '/usr/share/ventoy-setup/ventoy-setup-completion.bash'):
-        source = os.path.join(software.HERE, os.path.basename(completion))
-        if (os.path.isfile(source) and os.path.isfile(completion) and os.path.realpath(completion) == completion and
-                filecmp.cmp(completion, source, shallow=False)):
-            unlink(completion)
-    remove_payloads()
-    remove_runners(args.runner)
-    uninstall_status(state, 'uninstalled')
-    print('UNINSTALL_COMPLETE: setup-managed packages and files removed.')
+    for folder in (software.ARCHIVES, PAYLOAD if full else None, SUPPORT if full else None):
+        if folder and os.path.isdir(folder) and os.path.realpath(folder) == folder:
+            leftovers.extend(os.path.join(folder, n) for n in os.listdir(folder))
+    if full:
+        for folder in (STATE, software.STATE):
+            if os.path.isdir(folder):
+                leftovers.extend(os.path.join(folder, n) for n in os.listdir(folder) if n != 'lock')
+    if runner_path in files:
+        if regular(runner_path) and digest(runner_path) == files[runner_path]:
+            unlink(runner_path)
+        else:
+            leftovers.append(runner_path)
+    if leftovers:
+        print('UNINSTALL_PRESERVED: ' + ', '.join(sorted(set(leftovers))))
+    args.finished = True
+    removed = sum(not os.path.lexists(path) for path in files)
+    removed += sum(not os.path.lexists(os.path.join(software.ARCHIVES, item['path'].rsplit('/', 1)[-1]))
+                   for item in archives)
+    print('UNINSTALL_COMPLETE: %d planned files absent, %d packages removed. Preserved entries: %d.' %
+          (removed, len(packages), len(set(leftovers))))
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('runner')
+    parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--login-user')
     parser.add_argument('--include-legacy-packages', action='store_true')
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise RuntimeError('Run as root or sudo')
+    if os.path.realpath(software.STATE) != software.STATE or os.path.realpath(STATE) != STATE:
+        raise RuntimeError('Unsafe setup state path')
+    if args.dry_run:
+        uninstall(args)
+        return
     if not os.path.isdir(software.STATE):
         os.makedirs(software.STATE, 0o700)
+    if os.path.islink(os.path.join(software.STATE, 'lock')):
+        raise RuntimeError('Unsafe software lock')
     with open(os.path.join(software.STATE, 'lock'), 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         uninstall(args)
+        if getattr(args, 'finished', False):
+            for folder in (software.STATE, STATE):
+                unlink(os.path.join(folder, 'lock'))
+                remove_empty(folder)
 
 
 if __name__ == '__main__':

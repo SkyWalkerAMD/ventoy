@@ -46,6 +46,7 @@ jobs:
           "$RUNNER_TEMP/template-validator/bin/python" scripts/validate_legacy_setup_upgrade.py
           "$RUNNER_TEMP/template-validator/bin/python" scripts/validate_e610_driver.py
           "$RUNNER_TEMP/template-validator/bin/python" scripts/validate_software.py
+          "$RUNNER_TEMP/template-validator/bin/python" scripts/validate_uninstall.py
           "$RUNNER_TEMP/template-validator/bin/python" scripts/validate_fyhoc_unlock.py
           "$RUNNER_TEMP/template-validator/bin/python" scripts/validate_p95_priority.py
           "$RUNNER_TEMP/template-validator/bin/python" scripts/validate_p95_units.py

@@ -165,6 +165,15 @@ def command(args):
     return output.decode('ascii', 'replace').strip()
 
 
+def unit_text(interpreter):
+    return ('[Unit]\nDescription=Unlock installed FYHOC for this boot\n'
+            'After=local-fs.target\nBefore=fyhocsys-node.service\n'
+            'ConditionPathExists=' + KEY + '\n\n[Service]\nType=oneshot\n'
+            'ExecStart=' + interpreter + ' ' + HELPER + '\n'
+            'RemainAfterExit=yes\nTimeoutStartSec=70\nUMask=0077\nLimitCORE=0\n'
+            '\n[Install]\nWantedBy=multi-user.target\n')
+
+
 def configure(client):
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     response = client.get('fyhoc-unlock', {})
@@ -202,12 +211,7 @@ def configure(client):
     with open(__file__, 'rb') as f:
         helper = f.read()
     write_private(HELPER, helper, 0o700)
-    unit = ('[Unit]\nDescription=Unlock installed FYHOC for this boot\n'
-            'After=local-fs.target\nBefore=fyhocsys-node.service\n'
-            'ConditionPathExists=' + KEY + '\n\n[Service]\nType=oneshot\n'
-            'ExecStart=' + interpreter + ' ' + HELPER + '\n'
-            'RemainAfterExit=yes\nTimeoutStartSec=70\nUMask=0077\nLimitCORE=0\n'
-            '\n[Install]\nWantedBy=multi-user.target\n')
+    unit = unit_text(interpreter)
     write_private(UNIT, unit.encode('ascii'), 0o644)
     if os.path.isfile('/usr/sbin/restorecon'):
         command(['/usr/sbin/restorecon', KEY, HELPER, UNIT])

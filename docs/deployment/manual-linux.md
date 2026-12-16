@@ -1,5 +1,9 @@
 # 普通 ISO 手动安装后的完整配置
 
+只从中心拉取工具和脚本时，运行 `sudo bash /root/ventoy-linux-setup.run --sync-tools`。该命令把中心 tools 根目录发布的普通文件、压缩包及匹配当前系统和架构的软件包同步到 `/root/ventoy-tools/`，再校验并更新本次运行的脚本。内容一致时跳过下载。版本、清单和哈希用于校验，旧脚本备份和校验文件在本机生成。
+
+此模式不安装软件、不解压工具、不拉取节点接入配置或解锁凭据，也不更改主机名、网络和账户。工具同步失败时不会替换脚本，已校验的文件可在重试时复用。无参数运行仍执行完整配置。
+
 alpha.56 新增 Ubuntu/Debian 可选的普通用户登录恢复功能：
 
 ```bash
@@ -44,6 +48,8 @@ alpha.33 起，首次执行新版 setup 会补齐 `user` 账户和 sudo 权限�
 交互式完整 setup 开始时先询问主机名，再提示输入新 root 密码。首次安装时按 Enter 也会保留现有 root 密码，普通 `user` 账户仍按首次安装策略配置。输入和确认各有 120 秒，超时会保留当前密码。如果保留的是已锁定的 root 账户，直接登录验证会要求先设置可用密码。输入的新密码会在账户配置阶段应用并通过本机 SSH 验证。若验证中断，请重新运行交互式 setup 输入密码或明确选择保留。`--keep-passwords` 和普通用户登录模式会跳过改密提示。
 
 完整 setup 会安装 Bash 补全。重新登录 Bash，或在当前 Bash 执行 `source /etc/profile.d/ventoy-setup-completion.sh`，然后输入 `./ventoy-linux-setup.run --` 并按 Tab。匹配的大文件下载会显示已传输量和百分比，软件包安装会显示包管理器的进度。
+
+若每次输入命令都出现 `08;start=…;machineid=…` 或 `08;end=…;exit=success`，可能是终端将 systemd 的 OSC 3008 控制序列显示为文本。完整安装或升级后，重新登录交互式 Bash，或执行 `source /etc/profile.d/90-ventoy-osc-context.sh` 让当前会话立即生效。脚本只移除对应的命令钩子和 PS0 前缀。需要保留终端上下文功能时，在该脚本加载前设置 `VENTOY_KEEP_OSC_CONTEXT=1`，再重新登录。
 
 Ubuntu Server 普通手动入口从 alpha.35 起默认使用官方 HTTPS 主源和安全源，24.10 / 25.04 使用 HTTPS 归档源。镜像源页面仍可手动修改。安装 EFI 引导程序所需的包可能需要从源下载，这属于安装依赖；内核锁定和禁止自动升级仍生效。若手动改回不可用的 HTTP 源，仍可能在下载引导包时遇到 `403 Forbidden`，应检查安装日志里的实际失败地址。
 

@@ -104,6 +104,10 @@ for name in README-ventoy-setup.txt README-ventoy-software.txt; do
         README-ventoy-setup.txt) cp README.txt "$target/root/$name" ;;
     esac
     chmod 0600 "$target/root/$name"
+    tmp=$(mktemp "$target/var/lib/ventoy-center/$name.XXXXXXXX")
+    (cd "$target/root" && sha256sum "$name") > "$tmp"
+    mv -fT "$tmp" "$target/var/lib/ventoy-center/$name.sha256"
+    tmp=
 done
 tmp=$(mktemp "${status}.XXXXXX")
 printf '%s\n' 'PRELOADED_ONLY' "sha256=$digest" \

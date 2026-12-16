@@ -49,17 +49,22 @@ Linux 中心在 ext 系列、XFS、Btrfs、tmpfs 上按文件身份、大小、�
 
 ### 卸载
 
+卸载后保留 `/etc/profile.d/90-ventoy-osc-context.sh`，避免终端再次显示 OSC 3008 元数据。移除未修改的 setup Bash 补全脚本及其加载入口，重新登录后生效。
+
+先预览，再确认。卸载过程中不要重启机器。
+
 ```bash
+sudo bash ./ventoy-linux-setup.run --uninstall --dry-run
 sudo bash ./ventoy-linux-setup.run --uninstall
-# 指定 Ubuntu / Debian 上用于恢复登录的账号
-sudo bash ./ventoy-linux-setup.run --uninstall --login-user myadmin
-# 已经使用旧版 setup 安装软件的节点，预览并确认旧记录里的匹配软件包
-sudo bash ./ventoy-linux-setup.run --uninstall --include-legacy-packages
 ```
 
-卸载先列出软件包和文件数量，输入 `yes` 才执行。Ubuntu / Debian 会验证普通用户的 SSH 密码登录和 sudo，再禁用 root SSH 和控制台密码登录。卸载会停止 setup 恢复与 FYHOC 解锁服务，移除受管软件包、未改动的已传输文件、setup 本体和已保存的 setup 副本。旧记录没有记录软件包的初始归属，`--include-legacy-packages` 需要认真核对预览。它也会列出已安装且与旧报告中保留版本相同的 `sckoct-fyh`。
+预览不执行模式切换、驱动回退、包删除及文件删除。正式卸载需要交互输入 `yes`。仅用过 `--sync-tools` 的机器只清理下载记录、未改动的受管文件和脚本。卸载不修改 SSH 登录策略，旧参数 `--login-user` 不再切换账户。若要禁用 root 直登，请单独使用 `--restore-user-login`。
 
-原有软件包和后来被外部升级过的包默认保留。卸载保留 SSH、sudo、Python、共享依赖和现有网络、驱动及内核策略。用户后来修改的 tools 文件保留。
+完整卸载先对检测到的 sckoc、sckocp、fyhoc 执行 `mode ro`，再对 sckoct、sckoctp、fyhoct 调用 `uninstall --purge`。这些指定产品即使来自手动安装，也会纳入完整卸载预览。命令失败或仍有程序本体时会报错，须核实版本和输出再重试。DEB 使用 dpkg purge，RPM 使用 rpm -e。其他包按安装记录和版本识别，只有安装计划和安装前后记录都能确认、且通过包管理器预检的新依赖才纳入删除。旧版未记录的依赖不做全局自动清理。旧软件报告可用 `--include-legacy-packages` 纳入预览，可能涉及原有软件。
+
+保留 SSH、账户及备份、网络、内核锁和更新策略、当前主机名及 /etc/hosts。删除 setup 写入的 cloud-init 主机名保护文件后，云平台可能在下次启动重新下发名称。E610 只按安装记录调用离线包回退，不在线卸载网卡模块。重启后可能失去该网卡连接，应先确认备用网口或控制台。历史驱动缺少记录时保留并报告。
+
+卸载会清理可验证的服务、脚本、节点连接文件、工具、安装报告和运行记录。管理员添加或修改的文件、无法确认归属的旧文件会保留。失败时根据输出重试同一命令。完整卸载一旦开始，自动恢复服务暂停，避免重启时重新配置。已执行的第三方卸载或软件包事务不会自动回滚。
 
 ### 安装与检查
 

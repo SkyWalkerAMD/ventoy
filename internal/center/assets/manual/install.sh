@@ -10,7 +10,7 @@ case "${1:-}" in
     --apply|--resume|--check|--software|--list-software|--check-software|--install-fyhoct|--uninstall|--restore-user-login|--check-login|--help|-h)
         mode=$1; shift;;
 esac
-name=; offline=0; keep_passwords=0; login_user=; legacy=0; password_fd=0
+name=; offline=0; keep_passwords=0; login_user=; legacy=0; dry_run=0; password_fd=0
 die() { echo "Manual setup: $*" >&2; exit 1; }
 while (($#)); do
     case "$1" in
@@ -19,6 +19,7 @@ while (($#)); do
         --keep-passwords) keep_passwords=1;;
         --root-password-fd) password_fd=1;;
         --include-legacy-packages) legacy=1;;
+        --dry-run) dry_run=1;;
         --login-user) (($# >= 2)) && [[ -n $2 && $2 != -* ]] || exit 2; login_user=$2; shift;;
         *) die "Unknown argument: $1";;
     esac
@@ -35,7 +36,7 @@ sudo bash ventoy-linux-setup.run --software
 sudo bash ventoy-linux-setup.run --list-software
 sudo bash ventoy-linux-setup.run --check-software
 sudo bash ventoy-linux-setup.run --install-fyhoct
-sudo bash ventoy-linux-setup.run --uninstall [--login-user user] [--include-legacy-packages]
+sudo bash ventoy-linux-setup.run --uninstall [--dry-run] [--login-user user] [--include-legacy-packages]
 sudo bash ventoy-linux-setup.run --restore-user-login [--login-user user]
 sudo bash ventoy-linux-setup.run --check-login
 
@@ -71,7 +72,7 @@ password SSH login and sudo, then disables root SSH and console password login.
 It changes no passwords or software. Future setup/upgrade runs retain this choice.
 New installations still allow direct root login by default. --check-login is read-only.
 --uninstall previews and removes setup-owned packages and files after confirmation.
-On Ubuntu/Debian it verifies an ordinary user's SSH and sudo before disabling direct root login.
+Login settings are preserved. Use --restore-user-login separately to change access.
 --include-legacy-packages also offers matching packages from the old software report.
 HELP
         exit 0;;
@@ -92,6 +93,7 @@ fi
 if [[ $legacy == 1 && $mode != --uninstall ]]; then
     die '--include-legacy-packages requires --uninstall.'
 fi
+if [[ $dry_run == 1 && $mode != --uninstall ]]; then die "--dry-run requires --uninstall."; fi
 if [[ $mode == --uninstall ]]; then
     [[ -z $name && $offline == 0 && $keep_passwords == 0 ]] || die 'Uninstall cannot be combined with full-setup options.'
 fi
@@ -115,14 +117,23 @@ case "$ID" in
     centos|rocky|almalinux|rhel|ol|scientific|anolis) family=rpm;;
     *) die "Unsupported Linux distribution: $ID";;
 esac
-mkdir -p "$state"
-exec 7>"$state/lock"
-flock -n 7 || die 'Another setup/check is running.'
+[[ ! -L ${state%/*} && ! -L $state ]] || die 'Unsafe setup state directory.'
+if [[ $dry_run == 0 ]]; then
+    mkdir -p "$state"
+    [[ ! -L $state/lock ]] || die "Unsafe setup lock."
+    exec 7>>"$state/lock"
+    flock -n 7 || die 'Another setup/check is running.'
+fi
+if [[ $mode == --resume && -f $state/uninstalling ]]; then
+    echo 'UNINSTALL_PENDING: rerun --uninstall. Automatic setup is paused.' >&2
+    exit 3
+fi
 case "$mode" in
     --uninstall)
         (cd "$here" && sha256sum --status -c SHA256SUMS) || die 'Package integrity check failed.'
         uninstall_args=("${VENTOY_UNINSTALL_RUNNER:-}")
         [[ -z $login_user ]] || uninstall_args+=(--login-user "$login_user")
+        [[ $dry_run == 0 ]] || uninstall_args+=(--dry-run)
         [[ $legacy == 0 ]] || uninstall_args+=(--include-legacy-packages)
         for python in python3 /usr/libexec/platform-python python2 python; do
             if command -v "$python" >/dev/null && "$python" -c 'import fcntl' 2>/dev/null; then
@@ -270,6 +281,7 @@ if [[ $mode == --apply ]]; then
     write_setup_status "$state/runner-request" "$payload_sha256 $runner_sha256"
     ln -sfn "$dest" /opt/ventoy-manual/current.new
     mv -Tf /opt/ventoy-manual/current.new /opt/ventoy-manual/current
+    rm -f -- "$state/uninstalling"
     args=(--resume)
     case "$root_intent" in
         change)
@@ -282,24 +294,27 @@ if [[ $mode == --apply ]]; then
     # This is a one-time request, not a permanent hostname policy. Older
     # releases left hostname-request behind forever; never replay that file.
     if [[ -n "$name" ]]; then
+        # Only retry this request while the original static name is still current.
+        rm -f -- "$state/hostname-pending"
+        cat /etc/hostname > "$state/hostname-before-request"
         printf '%s\n' "$name" > "$state/hostname-pending"
     else
         # A new invocation choosing to keep the name cancels an unfinished
         # older request. Only --resume retries a still-pending explicit name.
-        rm -f -- "$state/hostname-pending"
+        rm -f -- "$state/hostname-pending" "$state/hostname-before-request"
     fi
     printf '%s\n' "$offline" > "$state/offline"
     printf '%s\n' "$keep_passwords" > "$state/keep-passwords"
     printf '%s\n' "$((1 - offline))" > "$state/software-request"
-    if [[ ! -L /usr/share/ventoy-setup ]]; then
-        for completion in /usr/share/ventoy-setup/ventoy-setup-completion.bash /etc/profile.d/ventoy-setup-completion.sh; do
-            if [[ ! -e $completion && ! -L $completion ]]; then
-                install -D -m 0644 "$dest/${completion##*/}" "$completion"
-            elif [[ -L $completion ]] || ! cmp -s "$dest/${completion##*/}" "$completion"; then
-                echo "Bash completion: existing $completion retained." >&2
-            fi
-        done
-    fi
+    for hook in /usr/share/ventoy-setup/ventoy-setup-completion.bash \
+                /etc/profile.d/ventoy-setup-completion.sh /etc/profile.d/90-ventoy-osc-context.sh; do
+        [[ ! -L ${hook%/*} ]] || continue
+        if [[ ! -e $hook && ! -L $hook ]]; then
+            install -D -m 0644 "$dest/${hook##*/}" "$hook"
+        elif [[ -L $hook ]] || ! cmp -s "$dest/${hook##*/}" "$hook"; then
+            echo "Bash integration: existing $hook retained." >&2
+        fi
+    done
     install -m 0644 "$dest/ventoy-manual-init.service" /etc/systemd/system/ventoy-manual-init.service
     if command -v restorecon >/dev/null; then
         restorecon -R /opt/ventoy-manual /etc/systemd/system/ventoy-manual-init.service
@@ -377,14 +392,23 @@ if [[ $mode == --resume ]]; then
     fi
     # The driver step never unloads a live NIC driver or upgrades the kernel.
     setup_stage 'E610 driver preparation'
-    rc=0; bash "$here/e610-driver.sh" --apply "$here/e610" || rc=$?
+    rc=0; VENTOY_E610_RECEIPT="$state/e610-installed" bash "$here/e610-driver.sh" --apply "$here/e610" || rc=$?
     case "$rc" in 0) ;; 3) pending=1;; *) die "E610 preparation failed (exit $rc); see log.";; esac
     # The current persistent hostname belongs to the administrator. The saved
     # hostname is an observation only; setup and boot recovery must not undo a
     # later hostnamectl/safe-server-init change, even after an earlier failure.
     setup_stage 'hostname and persistence'
     name=$(cat /etc/hostname)
-    [[ ! -f "$state/hostname-pending" ]] || name=$(cat "$state/hostname-pending")
+    if [[ -f "$state/hostname-pending" ]]; then
+        requested=$(cat "$state/hostname-pending")
+        if [[ -f "$state/hostname-before-request" && "$name" != "$(cat "$state/hostname-before-request")" &&
+              "${name,,}" != "${requested,,}" ]]; then
+            echo 'Static hostname changed since setup was requested. Keeping the administrator change.'
+            rm -f -- "$state/hostname-pending" "$state/hostname-before-request"
+        else
+            name=$requested
+        fi
+    fi
     case "${name,,}" in ''|localhost|localhost.localdomain) name=linux-$(cut -c1-8 /etc/machine-id);; esac
     if [[ -f "$state/hostname-pending" || $(cat /etc/hostname) != "$name" || $(hostname) != "$name" ]]; then
         name=${name,,}
@@ -395,7 +419,7 @@ if [[ $mode == --resume ]]; then
     cat /etc/hostname > "$state/hostname"
     # Consume only after the name was applied and verified. Retire the legacy
     # sticky request as well, without using it as a source for a new name.
-    rm -f -- "$state/hostname-pending" "$state/hostname-request"
+    rm -f -- "$state/hostname-pending" "$state/hostname-before-request" "$state/hostname-request"
     if [[ -d /etc/cloud/cloud.cfg.d ]]; then
         printf 'preserve_hostname: true\n' > /etc/cloud/cloud.cfg.d/99-ventoy-manual-hostname.cfg
     fi

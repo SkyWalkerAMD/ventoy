@@ -459,7 +459,7 @@ def verify(packages, family, before=None, policy=COPY_ONLY_PACKAGES):
     return after
 
 
-def transaction(packages, family, work, allow_dependencies=True, policy=COPY_ONLY_PACKAGES):
+def transaction(packages, family, work, allow_dependencies=True, policy=COPY_ONLY_PACKAGES, dependency_names=None):
     if any(copy_only(p['name'], policy) for p in packages):
         raise RuntimeError('Copy-only packages must not enter an installation transaction')
     before = installed(family)
@@ -496,6 +496,8 @@ def transaction(packages, family, work, allow_dependencies=True, policy=COPY_ONL
                         '-o', 'Dpkg::Options::=--force-confold']
                 plan = run(base + ['--simulate', 'install'] + files, echo=True)
             for line in plan.splitlines():
+                if dependency_names is not None and line.startswith('Inst '):
+                    dependency_names.add(line.split()[1].split(':')[0])
                 if line.startswith('Remv ') or (line.startswith('Inst ') and protected(line.split()[1])):
                     raise RuntimeError('Package transaction would remove software or change the kernel')
                 if line.startswith(('Inst ', 'Conf ')) and copy_only(line.split()[1], policy):
@@ -516,7 +518,12 @@ def transaction(packages, family, work, allow_dependencies=True, policy=COPY_ONL
                 # whole-system update/upgrade/distro-sync. Preserve user locks.
                 args = [manager, '-y', '--exclude=kernel*', '--setopt=obsoletes=0', '--setopt=install_weak_deps=False', '--setopt=timeout=30', '--setopt=retries=1']
                 args += ['--exclude=' + name for name in policy]
-                run(args + ['--setopt=tsflags=test', 'install'] + files, echo=True)
+                plan = run(args + ['--setopt=tsflags=test', 'install'] + files, echo=True)
+                if dependency_names is not None:
+                    for line in plan.splitlines():
+                        fields = line.split()
+                        if len(fields) >= 4 and fields[1] in ('noarch', 'x86_64', 'aarch64', 'i686'):
+                            dependency_names.add(fields[0])
                 run_rpm_transaction(args + ['install'] + files)
             else:
                 run_rpm_transaction(['rpm', '-Uv', '--percent'] + files)
@@ -537,11 +544,23 @@ def read_state(name, default):
 def tracked_transaction(packages, family, work, policy=COPY_ONLY_PACKAGES):
     before = installed(family)
     owned = read_state('installed-by-setup.json', {})
+    planned = set()
     try:
-        return transaction(packages, family, work, policy=policy)
+        return transaction(packages, family, work, policy=policy, dependency_names=planned)
     finally:
         after = installed(family)
         updated = dict(owned)
+        # Only attribute newly introduced dependencies from this transaction.
+        dependencies = read_state('setup-dependencies.json', {})
+        direct = set(p['name'] + ':' + p['arch'] for p in packages)
+        for key in set(after) - set(before) - direct:
+            name = key.split(':')[0]
+            if name in planned and not protected(name) and not name.startswith((
+                    'openssh', 'sudo', 'python', 'network-manager', 'NetworkManager', 'systemd',
+                    'libc6', 'glibc', 'cloud-init', 'netplan', 'dhcp', 'apt', 'dpkg', 'rpm', 'dnf')):
+                dependencies[key] = after[key]
+        if dependencies:
+            save_json(dependencies, 'setup-dependencies.json')
         for package in packages:
             key = package['name'] + ':' + package['arch']
             if key in after and (key not in before or
@@ -707,10 +726,24 @@ def verify_archives(items):
         print('FILES_VERIFIED: %s files in %s' % (len(items), ARCHIVES))
 
 
+def remember_files(paths):
+    records = read_state('setup-files.json', {})
+    for path in paths:
+        if os.path.isfile(path) and os.path.realpath(path) == path:
+            with open(path, 'rb') as f:
+                records[path] = hashlib.sha256(f.read()).hexdigest()
+    save_json(records, 'setup-files.json')
+
+
 def configure_nodes(client, family):
     import node_join
     nodes = node_join.fetch(client)
-    return node_join.configure(nodes, set(name.split(':')[0] for name in installed(family)))
+    missing = [node_join.connection_path(n) for n in nodes if not os.path.lexists(node_join.connection_path(n))]
+    try:
+        return node_join.configure(nodes, set(name.split(':')[0] for name in installed(family)))
+    finally:
+        if missing:
+            remember_files(missing)
 
 
 def install_fyhoct(client, config, manifest, wanted, family):
@@ -804,7 +837,7 @@ def execute(mode):
     with open(os.path.join(HERE, 'software-client.json')) as f:
         config = json.load(f)
     if not config.get('enabled'):
-        if mode == '--install-fyhoct':
+        if mode in ('--install-fyhoct', '--sync-tools'):
             raise RuntimeError('Controller software library is not configured')
         if mode == '--software':
             save_report(dict(status='skipped', target=wanted))
@@ -818,6 +851,14 @@ def execute(mode):
     group = manifest['group']
     archives = manifest.get('archives', []) + manifest.get('copy_files', [])
     files = group['files'] if group else []
+    if mode == '--sync-tools':
+        # A pull must not enter the installation or enrollment recovery paths.
+        # Keep the last installation report intact for --check-software.
+        items = archives + files
+        sync_archives(client, items)
+        verify_archives(items)
+        print('TOOLS_VERIFIED: %s files; no installation requested.' % len(items))
+        return
     print('Default software group: %s (%s packages)' % (group['id'] if group else 'none', len(files)))
     print('Copy-only packages: %s.' % ', '.join(COPY_ONLY_PACKAGES))
     for f in files:
@@ -882,6 +923,8 @@ def execute(mode):
         if any(name.split(':')[0] == 'fyhoc' for name in installed(family)):
             import fyhoc_unlock
             report['fyhoc_unlock'] = fyhoc_unlock.configure(client)
+            if report['fyhoc_unlock']:
+                remember_files([fyhoc_unlock.UNIT, fyhoc_unlock.KEY, fyhoc_unlock.HELPER])
         if config.get('node_join'):
             node_join_attempted = True
             report['node_join'] = configure_nodes(client, family)
@@ -917,8 +960,8 @@ def execute(mode):
 
 
 def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in ('--software', '--list-software', '--check-software', '--install-fyhoct'):
-        raise RuntimeError('Use setup --software, --list-software, --check-software or --install-fyhoct')
+    if len(sys.argv) != 2 or sys.argv[1] not in ('--software', '--sync-tools', '--list-software', '--check-software', '--install-fyhoct'):
+        raise RuntimeError('Use setup --software, --sync-tools, --list-software, --check-software or --install-fyhoct')
     if os.geteuid() != 0:
         raise RuntimeError('Run as root or sudo')
     os.umask(0o077)
