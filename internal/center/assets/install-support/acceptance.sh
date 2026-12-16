@@ -88,6 +88,9 @@ mount_evidence() (
     printf '%s_members=%s\n' "$prefix" "$(printf '%s\n' "$serials" | sort | paste -sd, -)"
 )
 runner=/root/ventoy-linux-setup.run
+if [ -f "$state/manual-init/setup-source" ] && [ "$(cat "$state/manual-init/setup-source" 2>/dev/null || true)" = package ] && [ -f /usr/bin/ventoy-linux-setup ]; then
+    runner=/usr/bin/ventoy-linux-setup
+fi
 actual=$(sha256sum "$runner" 2>/dev/null) || actual=
 {
     printf 'format=ventoy-acceptance-v3\n'

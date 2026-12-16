@@ -61,7 +61,11 @@ if systemctl list-jobs --no-legend --no-pager 2>/dev/null | grep -Eq 'cloud-(ini
         printf 'Software RAID (initial synchronization is not an installation failure):\n'
         cat /proc/mdstat
     fi
-    actual=$(sha256sum /root/ventoy-linux-setup.run 2>/dev/null | cut -d ' ' -f 1)
+    runner=/root/ventoy-linux-setup.run
+    if [ -f "$state/manual-init/setup-source" ] && [ "$(cat "$state/manual-init/setup-source" 2>/dev/null || true)" = package ] && [ -f /usr/bin/ventoy-linux-setup ]; then
+        runner=/usr/bin/ventoy-linux-setup
+    fi
+    actual=$(sha256sum "$runner" 2>/dev/null | cut -d ' ' -f 1)
     if [ -f "$state/manual-init/status" ]; then
         sh "$(dirname -- "$0")/support-metadata.sh" --setup-fields "$state/manual-init" "$actual" | sed -n \
             -e 's/^setup=/Setup result: /p' -e 's/^setup_applied_sha256=\(.\{1,\}\)$/Last applied runner SHA-256: \1/p' \

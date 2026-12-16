@@ -25,6 +25,9 @@ var manualAssets embed.FS
 //go:embed assets/manual-launcher.sh
 var manualLauncher string
 
+//go:embed assets/manual-cli.sh
+var manualCLI string
+
 const e610ArchiveRoot = "E610-MultiOS-6.4.5-r4"
 const e610ArchiveName = e610ArchiveRoot + ".tar.gz"
 const e610ArchiveSHA = "35cfb7ef582d95e8f005220b518aa2a7a1acc44aac95d65c94acfbd65055f1af"
@@ -153,31 +156,29 @@ func manualSetupLauncher(bundle []byte) []byte {
 	return append([]byte(strings.TrimRight(header, "\n")+"\n"), bundle...)
 }
 
-func (s *Server) manualSetupBundle() ([]byte, error) {
+func (s *Server) ensureManualSetupLocked() error {
 	// Only the release-pinned driver archive and narrowly scoped software client
 	// settings enter the bundle. Never include administrator or job credentials.
 	// Configuration, CA and download capability are immutable for this server's
 	// lifetime. Cache successful builds, but allow a missing archive to be added.
-	s.manualBundleMu.Lock()
-	defer s.manualBundleMu.Unlock()
 	if s.manualBundle != nil {
-		return s.manualBundle, nil
+		return nil
 	}
 	file, err := os.Open(filepath.Join(s.config.PackageDir, e610ArchiveName))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer file.Close()
 	archive, err := io.ReadAll(io.LimitReader(file, e610ArchiveMaxSize+1))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if len(archive) > e610ArchiveMaxSize {
-		return nil, fmt.Errorf("E610 driver archive exceeds size limit")
+		return fmt.Errorf("E610 driver archive exceeds size limit")
 	}
 	files, err := manualSetupFiles(archive)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	s.addSoftwareClient(files)
 	for name, value := range s.supportSettings() {
@@ -185,13 +186,115 @@ func (s *Server) manualSetupBundle() ([]byte, error) {
 	}
 	bundle, err := packManualSetup(files)
 	if err != nil {
+		return err
+	}
+	s.manualFiles = files
+	s.manualBundle = bundle
+	return nil
+}
+
+func unpackManualSetupBundle(bundle []byte) (map[string][]byte, error) {
+	z, err := gzip.NewReader(bytes.NewReader(bundle))
+	if err != nil {
 		return nil, err
 	}
-	s.manualBundle = bundle
-	return bundle, nil
+	defer z.Close()
+	t := tar.NewReader(z)
+	files := map[string][]byte{}
+	for {
+		h, err := t.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if h.Typeflag != tar.TypeReg {
+			continue
+		}
+		rel := strings.TrimPrefix(h.Name, "ventoy-manual-setup/")
+		if rel == "SHA256SUMS" {
+			continue
+		}
+		data, err := io.ReadAll(t)
+		if err != nil {
+			return nil, err
+		}
+		files[rel] = data
+	}
+	return files, nil
+}
+
+func (s *Server) manualSetupBundle() ([]byte, error) {
+	s.manualBundleMu.Lock()
+	defer s.manualBundleMu.Unlock()
+	if err := s.ensureManualSetupLocked(); err != nil {
+		return nil, err
+	}
+	return s.manualBundle, nil
+}
+
+func (s *Server) manualSetupPackage(format string) ([]byte, error) {
+	s.manualBundleMu.Lock()
+	defer s.manualBundleMu.Unlock()
+	if err := s.ensureManualSetupLocked(); err != nil {
+		return nil, err
+	}
+	if s.manualFiles == nil {
+		files, err := unpackManualSetupBundle(s.manualBundle)
+		if err != nil {
+			return nil, err
+		}
+		s.manualFiles = files
+	}
+	switch format {
+	case "deb":
+		if s.manualDeb == nil {
+			pkg, err := buildManualSetupDEB(s.manualFiles, Version)
+			if err != nil {
+				return nil, err
+			}
+			s.manualDeb = pkg
+		}
+		return s.manualDeb, nil
+	case "rpm":
+		if s.manualRpm == nil {
+			pkg, err := buildManualSetupRPM(s.manualFiles, Version)
+			if err != nil {
+				return nil, err
+			}
+			s.manualRpm = pkg
+		}
+		return s.manualRpm, nil
+	default:
+		return nil, fmt.Errorf("unsupported package format: %s", format)
+	}
 }
 
 func (s *Server) linuxManualSetup(w http.ResponseWriter, r *http.Request) {
+	format := r.URL.Query().Get("format")
+	if format == "deb" || format == "rpm" {
+		pkg, err := s.manualSetupPackage(format)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				http.Error(w, "完整配置包尚未准备好：服务器缺少已校验的 E610 驱动包", http.StatusConflict)
+			} else {
+				http.Error(w, "Manual setup package build failed", 500)
+			}
+			return
+		}
+		if format == "deb" {
+			w.Header().Set("Content-Type", "application/vnd.debian.binary-package")
+			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, manualSetupDebFilename(Version)))
+		} else {
+			w.Header().Set("Content-Type", "application/x-rpm")
+			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, manualSetupRpmFilename(Version)))
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-SHA256", fmt.Sprintf("%x", sha256.Sum256(pkg)))
+		w.Write(pkg)
+		return
+	}
 	bundle, err := s.manualSetupBundle()
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -201,7 +304,7 @@ func (s *Server) linuxManualSetup(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if r.URL.Query().Get("format") == "injection" {
+	if format == "injection" {
 		bundle, err = manualPreloadInjection(manualSetupLauncher(bundle), s.supportSettings())
 		if err != nil {
 			http.Error(w, "Cannot build installer preload hooks", 500)
@@ -219,7 +322,7 @@ func (s *Server) linuxManualSetup(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-	} else if r.URL.Query().Get("format") == "run" {
+	} else if format == "run" {
 		bundle = manualSetupLauncher(bundle)
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", `attachment; filename="ventoy-linux-setup.run"`)

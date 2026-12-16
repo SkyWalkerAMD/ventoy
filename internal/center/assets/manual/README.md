@@ -19,6 +19,19 @@ If a file transfer removed executable permission, invoke the updater with
 ## Run setup
 
 Both manual and PXE automatic installations preload `/root/ventoy-linux-setup.run`.
+Alternatively, install the offline native `.deb` or `.rpm` package on a booted host and invoke `sudo ventoy-linux-setup`:
+
+```bash
+# Ubuntu 20-26 / Debian 10-13 (offline; depends only on bash)
+sudo dpkg -i ventoy-linux-setup_*.deb
+sudo ventoy-linux-setup
+
+# CentOS / Rocky / AlmaLinux / RHEL 7-10 (offline; depends only on /bin/bash and /bin/sh)
+sudo rpm -Uvh ventoy-linux-setup-*.rpm
+sudo ventoy-linux-setup
+```
+
+Installing or upgrading the `.deb`/`.rpm` package only installs files under `/usr/bin/ventoy-linux-setup` and `/usr/lib/ventoy-linux-setup` without modifying hostname, SSH, accounts, network, kernel locks, or business software. Direct `dpkg -r`/`rpm -e` removes only the setup package and unmodified setup units (`ventoy-package-update.*`, `ventoy-manual-init.service`); full managed cleanup uses `sudo ventoy-linux-setup --uninstall [--dry-run]`.
 
 Optional Ubuntu/Debian ordinary-user login:
 

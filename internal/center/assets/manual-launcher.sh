@@ -4,7 +4,7 @@ set -Eeuo pipefail
 # Keep setup and child-tool diagnostics in English without changing the caller.
 setup_locale_set=${LC_ALL+x}
 setup_user_locale=${LC_ALL-}
-export LC_ALL=C
+export LC_ALL=C PYTHONDONTWRITEBYTECODE=1
 restore_user_locale() {
     if [[ $setup_locale_set == x ]]; then export LC_ALL="$setup_user_locale"; else unset LC_ALL; fi
 }
@@ -161,7 +161,7 @@ case "${1:-}" in
         trap - EXIT
         echo 'SETUP_UPGRADE: applying the verified center runner; existing configured account passwords are retained.'
         restore_user_locale
-        exec /bin/bash "$runner" --apply "${upgrade_args[@]}";;
+        exec /bin/bash "$runner" --apply ${upgrade_args[@]+"${upgrade_args[@]}"};;
 esac
 VENTOY_SETUP_RUNNER_IDENTITY="$runner_identity" bash "$stage/ventoy-manual-setup/install.sh" "$@" || setup_rc=$?
 case "${1:-}" in --restore-user-login|--check-login|--install-fyhoct) exit "$setup_rc";; esac

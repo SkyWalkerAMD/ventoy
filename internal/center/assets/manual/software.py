@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.dont_write_bytecode = True
 try:
     from urllib.request import Request, build_opener, HTTPSHandler, HTTPRedirectHandler
     from urllib.parse import urlencode, urlsplit
@@ -161,7 +162,7 @@ class Client(object):
     def get(self, endpoint, params):
         request = Request(self.origin + '/software/v1/' + endpoint + '?' + urlencode(params),
                           headers={'Authorization': 'Bearer ' + self.token})
-        return self.opener.open(request, timeout=1200 if endpoint in ('manifest', 'package') else 60)
+        return self.opener.open(request, timeout=1200 if endpoint in ('manifest', 'package', 'setup-release/download') else 60)
 
     def manifest(self, wanted):
         response = self.get('manifest', wanted)
@@ -198,10 +199,12 @@ class Client(object):
 
 
 def copy_name(name):
+    lower = name.lower()
     return (bool(COPY_NAME.match(name)) and not ARCHIVE_NAME.match(name) and
-            not name.lower().startswith('ventoy-linux-setup.run') and
-            not name.lower().endswith(('.deb', '.rpm', '.part', '.partial', '.tmp',
-                                       '.download', '.crdownload', '.swp', '.bak', '~')))
+            lower != 'ventoy-linux-setup' and
+            not lower.startswith(('ventoy-linux-setup.', 'ventoy-linux-setup_', 'ventoy-linux-setup-')) and
+            not lower.endswith(('.deb', '.rpm', '.part', '.partial', '.tmp',
+                                '.download', '.crdownload', '.swp', '.bak', '~')))
 
 
 def validate_manifest(manifest, wanted):
@@ -403,7 +406,7 @@ def record_rpm_scriptlet_errors(output, before=None):
         match = re.search(r'%[a-z]+\(([^)]+)\).*scriptlet.*failed', line, re.I)
         if match:
             labels.append(match.group(1))
-        match = re.search(r'scriptlet in rpm package ([A-Za-z0-9.+_-]+)', line)
+        match = re.search(r'scriptlet in rpm package ([A-Za-z0-9.+~_-]+)', line)
         if match:
             labels.append(match.group(1))
     matched = set()
@@ -890,12 +893,57 @@ def inspect_group(group, family, wanted):
     return select_latest(candidates, family, wanted['arch']), copies
 
 
+def load_setup_release_module():
+    path = os.path.join(HERE, 'setup-release.py')
+    if not os.path.isfile(path):
+        return None
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ventoy_setup_release', path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except ImportError:
+        import imp
+        return imp.load_source('ventoy_setup_release', path)
+
+
+def auto_update_setup_package(client, wanted, family, current, errors):
+    setup_pkg_key = 'ventoy-linux-setup:' + ('all' if family == 'deb' else 'noarch')
+    if setup_pkg_key not in current:
+        return 0
+    mod = load_setup_release_module()
+    if mod is None:
+        return 0
+    try:
+        return 1 if mod.update_package(client, wanted, family, check_only=False) else 0
+    except RuntimeError as exc:
+        msg = 'ventoy-linux-setup package upgrade deferred: %s' % error_text(exc)
+        print('AUTO_UPDATE_DEFERRED: ' + msg)
+        errors.append(msg)
+        return 0
+
+
 def auto_update(client, group, wanted, family):
     # Never turn a changed center group into a new installation. The previous
     # verified report is the allowlist, and locally removed packages stay absent.
     last = read_state('last-result.json', {})
     if (not group or last.get('status') != 'verified' or last.get('target') != wanted or
             last.get('copy_only_policy') != list(COPY_ONLY_PACKAGES) or not last.get('packages')):
+        setup_source = '/var/lib/ventoy-center/manual-init/setup-source'
+        if os.path.isfile(setup_source):
+            try:
+                with open(setup_source) as f:
+                    is_pkg = f.read(32).strip() == 'package'
+            except IOError:
+                is_pkg = False
+            if is_pkg:
+                errors = []
+                upgraded = auto_update_setup_package(client, wanted, family, installed(family), errors)
+                if errors:
+                    raise RuntimeError('; '.join(errors))
+                print('AUTO_UPDATE_VERIFIED: %d package upgrade(s).' % upgraded)
+                return
         print('AUTO_UPDATE_SKIPPED: no matching verified installation.')
         return
     files = group['files']
@@ -968,6 +1016,7 @@ def auto_update(client, group, wanted, family):
     last['copy_only_packages'] = [dict((k, v) for k, v in p.items() if k != 'file') for p in copies]
     last['auto_update_group'] = group
     save_report(last)
+    completed += auto_update_setup_package(client, wanted, family, after, errors)
     if errors:
         raise RuntimeError('; '.join(errors))
     print('AUTO_UPDATE_VERIFIED: %d package upgrade(s).' % completed)

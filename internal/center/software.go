@@ -31,6 +31,14 @@ var softwareCopyRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._+~-]{0,247}$`)
 var softwareHashRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var softwareELRE = regexp.MustCompile(`\.el([0-9]+)([._-]|$)`)
 
+func isManualSetupArtifact(name string) bool {
+	lower := strings.ToLower(name)
+	return lower == "ventoy-linux-setup" ||
+		strings.HasPrefix(lower, "ventoy-linux-setup.") ||
+		strings.HasPrefix(lower, "ventoy-linux-setup_") ||
+		strings.HasPrefix(lower, "ventoy-linux-setup-")
+}
+
 // The tools root is a distribution directory. Non-package files are copied
 // without execution. Keep upload scratch files and the generated setup out.
 func softwareCopyName(name string) bool {
@@ -38,7 +46,7 @@ func softwareCopyName(name string) bool {
 		return false
 	}
 	lower := strings.ToLower(name)
-	if strings.HasPrefix(lower, "ventoy-linux-setup.run") {
+	if isManualSetupArtifact(name) {
 		return false
 	}
 	for _, suffix := range []string{".deb", ".rpm", ".part", ".partial", ".tmp", ".download", ".crdownload", ".swp", ".bak", "~"} {
@@ -53,7 +61,7 @@ func softwareCopyName(name string) bool {
 // independently checked on the node before installation; extensions alone do
 // not establish installability or dependency compatibility.
 func (s *Server) softwareFlatMatch(name, id, version, arch string) bool {
-	if !softwareFileRE.MatchString(name) {
+	if !softwareFileRE.MatchString(name) || isManualSetupArtifact(name) {
 		return false
 	}
 	if softwareFamily(id) == "deb" {
@@ -195,6 +203,10 @@ func (s *Server) softwareGroups() ([]SoftwareGroup, []string, error) {
 		if len(parts) == 1 && softwareFileRE.MatchString(rel) {
 			return nil
 		}
+		if isManualSetupArtifact(d.Name()) {
+			warnings = append(warnings, "已忽略内置配置包文件："+rel)
+			return nil
+		}
 		info, err := d.Info()
 		if err != nil {
 			return err
@@ -261,13 +273,17 @@ func (s *Server) softwareOverview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) flatSoftware() ([]SoftwareFile, error) {
-	return s.softwareRootFiles(softwareFileRE.MatchString)
+	return s.softwareRootFiles(func(name string) bool {
+		return softwareFileRE.MatchString(name) && !isManualSetupArtifact(name)
+	})
 }
 
 // Root-level tar.gz, tgz and zip files are distributed unchanged to every supported Linux
 // target. They are not installable packages and are never extracted/executed.
 func (s *Server) softwareArchives() ([]SoftwareFile, error) {
-	return s.softwareRootFiles(softwareArchiveRE.MatchString)
+	return s.softwareRootFiles(func(name string) bool {
+		return softwareArchiveRE.MatchString(name) && !isManualSetupArtifact(name)
+	})
 }
 
 func (s *Server) softwareCopies() ([]SoftwareFile, error) {
@@ -470,8 +486,8 @@ func (s *Server) softwareManifest(w http.ResponseWriter, r *http.Request) {
 func (s *Server) softwarePackage(w http.ResponseWriter, r *http.Request) {
 	name, expected := r.URL.Query().Get("path"), r.URL.Query().Get("sha256")
 	parts := strings.Split(name, "/")
-	flat := len(parts) == 1 && (softwareFileRE.MatchString(name) || softwareArchiveRE.MatchString(name) || softwareCopyName(name))
-	nested := len(parts) == 5 && parts[3] == "default" && softwareTarget(parts[0], parts[1], parts[2]) && softwareFileRE.MatchString(parts[4]) && filepath.Ext(name) == "."+softwareFamily(parts[0])
+	flat := len(parts) == 1 && !isManualSetupArtifact(name) && (softwareFileRE.MatchString(name) || softwareArchiveRE.MatchString(name) || softwareCopyName(name))
+	nested := len(parts) == 5 && parts[3] == "default" && softwareTarget(parts[0], parts[1], parts[2]) && softwareFileRE.MatchString(parts[4]) && !isManualSetupArtifact(parts[4]) && filepath.Ext(name) == "."+softwareFamily(parts[0])
 	if (!flat && !nested) || !softwareHashRE.MatchString(expected) {
 		fail(w, 400, "Invalid software package request")
 		return

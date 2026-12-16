@@ -269,6 +269,38 @@ class Lifecycle(unittest.TestCase):
         self.assertFalse(any('stop' in c for c in self.calls))
         self.assertEqual(self.binary.read_bytes(), b'new binary')
 
+    def test_setup_packages_first_publish_and_rollback(self):
+        deb = self.root/'tools/ventoy-linux-setup.deb'
+        rpm = self.root/'tools/ventoy-linux-setup.rpm'
+        (self.r.dir/'ventoy-linux-setup.deb').write_bytes(b'new deb package')
+        (self.r.dir/'ventoy-linux-setup.rpm').write_bytes(b'new rpm package')
+        self.manifest['files']['ventoy-linux-setup.deb'] = release.digest(self.r.dir/'ventoy-linux-setup.deb')
+        self.manifest['files']['ventoy-linux-setup.rpm'] = release.digest(self.r.dir/'ventoy-linux-setup.rpm')
+        release.save(self.r.dir/'manifest.json', self.manifest)
+        # First upgrade where tools/ does not yet have .deb/.rpm
+        self.assertFalse(deb.exists() or rpm.exists())
+        self.r.activate()
+        self.assertEqual(deb.read_bytes(), b'new deb package')
+        self.assertEqual(rpm.read_bytes(), b'new rpm package')
+        self.assertEqual(deb.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(rpm.stat().st_mode & 0o777, 0o640)
+        status = release.read(self.data/'release-status.json')
+        self.assertEqual(status['deb_sha256'], self.manifest['files']['ventoy-linux-setup.deb'])
+        self.assertEqual(status['rpm_sha256'], self.manifest['files']['ventoy-linux-setup.rpm'])
+        # Rollback back to predecessor without .deb/.rpm unlinks the new files cleanly
+        self.r.rollback()
+        self.assertFalse(deb.exists())
+        self.assertFalse(rpm.exists())
+        # Second upgrade where old .deb/.rpm already exist restores old bytes/mode on rollback
+        deb.write_bytes(b'old deb'); deb.chmod(0o640)
+        rpm.write_bytes(b'old rpm'); rpm.chmod(0o640)
+        self.r.activate()
+        self.assertEqual(deb.read_bytes(), b'new deb package')
+        self.assertEqual(rpm.read_bytes(), b'new rpm package')
+        self.r.rollback()
+        self.assertEqual(deb.read_bytes(), b'old deb')
+        self.assertEqual(rpm.read_bytes(), b'old rpm')
+
     def test_legacy_rollback_checks_entry_hash_against_actual_backup(self):
         self.r.activate()
         status = release.read(self.data/'release-status.json')

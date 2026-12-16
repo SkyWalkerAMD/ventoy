@@ -46,7 +46,11 @@ emit release "$(cat "$state/install-release" 2>/dev/null || echo unknown)"
 emit cpu_vendor "$(sed -n 's/^vendor_id[[:space:]]*: //p' /proc/cpuinfo | head -n 1)"
 emit rootfs "$(findmnt -n -o FSTYPE / 2>/dev/null || true)"
 emit raid "$(if grep -q '^md' /proc/mdstat; then echo present; else echo absent; fi)"
-actual=$(sha256sum /root/ventoy-linux-setup.run 2>/dev/null | cut -d ' ' -f 1)
+runner=/root/ventoy-linux-setup.run
+if [ -f "$state/manual-init/setup-source" ] && [ "$(cat "$state/manual-init/setup-source" 2>/dev/null || true)" = package ] && [ -f /usr/bin/ventoy-linux-setup ]; then
+    runner=/usr/bin/ventoy-linux-setup
+fi
+actual=$(sha256sum "$runner" 2>/dev/null | cut -d ' ' -f 1)
 emit setup_sha256 "$actual"
 emit setup_expected_sha256 "$(cut -d ' ' -f 1 /root/ventoy-linux-setup.run.sha256 2>/dev/null || true)"
 setup_fields "$state/manual-init" "$actual" | sed 's/^setup=/setup_status=/;s/^/VC_META /'

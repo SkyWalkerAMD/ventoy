@@ -177,8 +177,31 @@ function openArm(job){armId=job.id;$('#arm-form').reset();$('#arm-target').textC
 $('#arm-form').addEventListener('submit',event=>{event.preventDefault();const f=event.target;submit(f,async()=>{await post(`/api/jobs/${armId}/arm`,{name:f.elements.name.value,disk_serial:f.elements.disk_serial.value,erase:f.elements.erase.checked});notify('已授权；下载并配置安装包后，从目标机器网卡启动');});});
 async function downloadBundle(job){const response=await api(`/api/jobs/${job.id}/bundle`);const url=URL.createObjectURL(await response.blob());const a=el('a');a.href=url;a.download=`ventoy-${job.machine.name}-${job.id}.zip`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);notify('安装包已下载，请按包内 README 配置 iVentoy');}
 $('#download-linux-policy').addEventListener('click',async event=>{const b=event.currentTarget;b.disabled=true;try{const response=await api('/api/linux-update-policy');const url=URL.createObjectURL(await response.blob());const a=el('a');a.href=url;a.download='linux-update-policy.sh';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);notify('脚本已下载，请在手动安装完成的新系统中执行');}catch(error){notify(error.message);}finally{b.disabled=false;}});
-$('#download-linux-manual').addEventListener('click',async event=>{const b=event.currentTarget;b.disabled=true;try{const response=await api('/api/linux-manual-setup?format=run');const url=URL.createObjectURL(await response.blob());const a=el('a');a.href=url;a.download='ventoy-linux-setup.run';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);notify('完整配置包已下载；赋予执行权限后运行 sudo ./ventoy-linux-setup.run，即完成完整配置和软件安装');}catch(error){notify(error.message);}finally{b.disabled=false;}});
-$('#download-software-setup').addEventListener('click',()=>$('#download-linux-manual').click());
+async function downloadSetupArtifact(buttonEl, format, fallbackName, notice) {
+  buttonEl.disabled = true;
+  try {
+    const response = await api(`/api/linux-manual-setup?format=${format}`);
+    const disposition = response.headers?.get?.('Content-Disposition') || '';
+    const match = disposition.match(/filename="([^"]+)"/);
+    const url = URL.createObjectURL(await response.blob());
+    const a = el('a');
+    a.href = url;
+    a.download = match ? match[1] : fallbackName;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    notify(notice);
+  } catch (error) {
+    notify(error.message);
+  } finally {
+    buttonEl.disabled = false;
+  }
+}
+$('#download-linux-manual').addEventListener('click', event => downloadSetupArtifact(event.currentTarget, 'run', 'ventoy-linux-setup.run', '完整配置包已下载；赋予执行权限后运行 sudo ./ventoy-linux-setup.run，即完成完整配置和软件安装'));
+$('#download-linux-manual-deb').addEventListener('click', event => downloadSetupArtifact(event.currentTarget, 'deb', 'ventoy-linux-setup.deb', 'DEB 配置包已下载；离线执行 sudo dpkg -i ventoy-linux-setup_*.deb 安装，随后运行 sudo ventoy-linux-setup'));
+$('#download-linux-manual-rpm').addEventListener('click', event => downloadSetupArtifact(event.currentTarget, 'rpm', 'ventoy-linux-setup.rpm', 'RPM 配置包已下载；离线执行 sudo rpm -Uvh ventoy-linux-setup-*.rpm 安装，随后运行 sudo ventoy-linux-setup'));
+$('#download-software-setup').addEventListener('click', () => $('#download-linux-manual').click());
+$('#download-software-setup-deb').addEventListener('click', () => $('#download-linux-manual-deb').click());
+$('#download-software-setup-rpm').addEventListener('click', () => $('#download-linux-manual-rpm').click());
 $('#software-refresh').addEventListener('click',refreshSoftware);
 async function refreshSoftware(){
   try{
@@ -340,7 +363,7 @@ $('#audit-release').addEventListener('click',async event=>{
   const b=event.currentTarget, results=$('#release-audit-entries'), status=$('#release-audit-status');
   b.disabled=true;
   status.textContent='正在校验预置包和全部入口文件…';
-  try{const a=await(await post('/api/operations/audit')).json();const failed=a.entries.filter(e=>!e.passed);$('#release-audit').textContent=`${new Date().toLocaleString('zh-CN')} 校验管理端 ${a.version}：${a.entries.length-failed.length}/${a.entries.length} 个入口通过；tools 中的 setup ${a.tools_setup_matches?'一致':(a.tools_setup_error||'内容不一致')}。`;
+  try{const a=await(await post('/api/operations/audit')).json();const failed=a.entries.filter(e=>!e.passed);const pkgSummary=a.tools_deb_matches!==undefined?`；DEB ${a.tools_deb_matches?'一致':(a.tools_deb_error||'不一致')}；RPM ${a.tools_rpm_matches?'一致':(a.tools_rpm_error||'不一致')}`:'';$('#release-audit').textContent=`${new Date().toLocaleString('zh-CN')} 校验管理端 ${a.version}：${a.entries.length-failed.length}/${a.entries.length} 个入口通过；tools 中的 setup ${a.tools_setup_matches?'一致':(a.tools_setup_error||'内容不一致')}${pkgSummary}。`;
     table(results,['系统入口','文件校验','详情'],a.entries.map(e=>[e.iso,e.passed?'通过':'未通过',e.problems.join('；')||'版本和校验值一致']));
     results.hidden=false;
     status.textContent='';

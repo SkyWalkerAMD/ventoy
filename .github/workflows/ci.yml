@@ -67,7 +67,7 @@ jobs:
           "$RUNNER_TEMP/template-validator/bin/python" scripts/validate_bmc_display.py
           "$RUNNER_TEMP/template-validator/bin/python" scripts/validate_install_support.py "$RUNNER_TEMP/ventoy-template-fixtures"
           for f in internal/center/assets/install-support/*.sh; do sh -n "$f"; done
-          for f in internal/center/assets/manual/*.sh; do bash -n "$f"; done
+          for f in internal/center/assets/manual/*.sh internal/center/assets/manual-launcher.sh internal/center/assets/manual-cli.sh; do bash -n "$f"; done
           for f in tools/p95-priority-helper/*.sh; do bash -n "$f"; done
           bash -n tools/p95-priority-setup.sh
           exit "$failed"
@@ -96,6 +96,8 @@ jobs:
           go test -count=1 -run '^TestManualSetupDownload$' ./internal/center
           test -s "$VENTOY_MANUAL_OUTPUT"
           test -s "${VENTOY_MANUAL_OUTPUT%.tar.gz}.run"
+          test -s "${VENTOY_MANUAL_OUTPUT%.tar.gz}.deb"
+          test -s "${VENTOY_MANUAL_OUTPUT%.tar.gz}.rpm"
           test -s "${VENTOY_MANUAL_OUTPUT%.tar.gz}-injection.tar.gz"
       - name: Build portable binaries
         run: |
@@ -164,6 +166,10 @@ jobs:
       - run: go test ./internal/center -run TestEveryProfileProducesInstallationBundle
         env:
           VENTOY_TEST_OUTPUT: ${{ runner.temp }}/policy-fixtures
+      - name: Export native DEB/RPM setup packages for bare-container verification
+        run: go test -count=1 ./internal/center -run '^TestManualSetupExportNativePackages$'
+        env:
+          VENTOY_PKG_TEST_OUTPUT: ${{ runner.temp }}/native-packages
       - name: Exercise real package managers in disposable containers
         env:
           TARGET_IMAGE: ${{ matrix.image }}
@@ -172,7 +178,24 @@ jobs:
             -v "$PWD/internal/center/assets/manual/software.py:/software.py:ro" \
             -v "$PWD/internal/center/assets/manual/login-mode.py:/login-mode.py:ro" \
             -v "$RUNNER_TEMP/policy-fixtures/ubuntu-22.04/uefi/linux-update-policy.sh:/policy.sh:ro" \
+            -v "$RUNNER_TEMP/native-packages:/pkg:ro" \
             "$TARGET_IMAGE" sh -ec '
+              # Verify zero-dependency offline install BEFORE installing python3 or any extra packages.
+              if command -v dpkg >/dev/null; then
+                dpkg -i /pkg/ventoy-linux-setup-v2.deb
+                dpkg --verify ventoy-linux-setup
+                ventoy-linux-setup --version
+                ventoy-linux-setup --help >/dev/null
+                dpkg --purge ventoy-linux-setup
+              else
+                rpm -Kv /pkg/ventoy-linux-setup-v2.rpm
+                rpm -Uvh --test /pkg/ventoy-linux-setup-v2.rpm
+                rpm -Uvh /pkg/ventoy-linux-setup-v2.rpm
+                rpm -V ventoy-linux-setup
+                ventoy-linux-setup --version
+                ventoy-linux-setup --help >/dev/null
+                rpm -e ventoy-linux-setup
+              fi
               if command -v apt-get >/dev/null; then
                 apt-get update -qq
                 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 systemd openssh-server openssh-client sudo
@@ -182,6 +205,7 @@ jobs:
               fi
               mkdir -p /run
               touch /run/ventoy-policy-disposable-root
+              python3 /tests/validate_native_packages.py /pkg
               sh /tests/seed_policy_test_kernel.sh
               python3 /tests/validate_update_policy.py /policy.sh
               python3 /tests/validate_software.py --native /software.py
@@ -202,11 +226,30 @@ jobs:
           go-version: '1.25.x'
           cache: false
       - run: CGO_ENABLED=0 go build -trimpath -o dist/ventoy-center ./cmd/ventoy-center
-      - name: Verify binary startup in target userland
+      - name: Export native DEB/RPM setup packages for multi-distro offline install check
+        run: go test -count=1 ./internal/center -run '^TestManualSetupExportNativePackages$'
+        env:
+          VENTOY_PKG_TEST_OUTPUT: ${{ runner.temp }}/native-packages
+      - name: Verify binary startup and offline package install in target userland
         env:
           TARGET_IMAGE: ${{ matrix.image }}
         run: |
-          docker run --rm -v "$PWD/dist:/app:ro" "$TARGET_IMAGE" sh -ec '
+          docker run --rm -v "$PWD/dist:/app:ro" -v "$RUNNER_TEMP/native-packages:/pkg:ro" "$TARGET_IMAGE" sh -ec '
+            if command -v dpkg >/dev/null; then
+              dpkg -i /pkg/ventoy-linux-setup-v2.deb
+              dpkg --verify ventoy-linux-setup
+              ventoy-linux-setup --version
+              ventoy-linux-setup --help >/dev/null
+              dpkg --purge ventoy-linux-setup
+            else
+              rpm -Kv /pkg/ventoy-linux-setup-v2.rpm
+              rpm -Uvh --test /pkg/ventoy-linux-setup-v2.rpm
+              rpm -Uvh /pkg/ventoy-linux-setup-v2.rpm
+              rpm -V ventoy-linux-setup
+              ventoy-linux-setup --version
+              ventoy-linux-setup --help >/dev/null
+              rpm -e ventoy-linux-setup
+            fi
             /app/ventoy-center version
             /app/ventoy-center init --dir /tmp/ventoy-test
             /app/ventoy-center serve --config /tmp/ventoy-test/config.json &

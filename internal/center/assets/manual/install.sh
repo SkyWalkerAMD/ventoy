@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Ventoy Center manual-install setup. Run after booting the installed OS.
 set -Eeuo pipefail
-export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C SYSTEMD_PAGER=cat
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C SYSTEMD_PAGER=cat PYTHONDONTWRITEBYTECODE=1
 umask 077
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 state=/var/lib/ventoy-center/manual-init
@@ -29,6 +29,7 @@ case "$mode" in
     --apply|--resume|--check|--auto-update|--software|--list-software|--check-software|--install-fyhoct|--uninstall|--restore-user-login|--check-login) ;;
     --help|-h)
         cat <<'HELP'
+sudo ventoy-linux-setup [--hostname NAME] [--offline] [--keep-passwords]
 sudo ./ventoy-linux-setup.run [--hostname NAME] [--offline] [--keep-passwords]
 sudo bash install.sh [--hostname NAME] [--offline] [--keep-passwords]
 sudo bash /opt/ventoy-manual/current/install.sh --check
@@ -286,6 +287,11 @@ if [[ $mode == --apply ]]; then
     # A boot retry may finish later. Only reuse this identity for the exact
     # manifest extracted from the runner that requested application.
     write_setup_status "$state/runner-request" "$payload_sha256 $runner_sha256"
+    if [[ ${VENTOY_SETUP_PACKAGED:-0} == 1 ]]; then
+        write_setup_status "$state/setup-source" "package"
+    else
+        write_setup_status "$state/setup-source" "runner"
+    fi
     ln -sfn "$dest" /opt/ventoy-manual/current.new
     mv -Tf /opt/ventoy-manual/current.new /opt/ventoy-manual/current
     rm -f -- "$state/uninstalling"
@@ -338,15 +344,28 @@ if [[ $mode == --apply ]]; then
             rm -- "$old"
         fi
     fi
-    for hook in /usr/share/ventoy-setup/ventoy-setup-completion.bash \
-                /etc/profile.d/ventoy-setup-completion.sh; do
-        [[ ! -L ${hook%/*} ]] || continue
-        if [[ ! -e $hook && ! -L $hook ]]; then
-            install -D -m 0644 "$dest/${hook##*/}" "$hook"
-        elif [[ -L $hook ]] || ! cmp -s "$dest/${hook##*/}" "$hook"; then
-            echo "Bash integration: existing $hook retained." >&2
-        fi
-    done
+    if [[ ${VENTOY_SETUP_PACKAGED:-0} == 1 ]]; then
+        # Remove unmodified legacy .run completion drop-ins so they do not shadow
+        # the packaged completion shipped in /etc/profile.d/ventoy-linux-setup-completion.sh.
+        for hook in /etc/profile.d/ventoy-setup-completion.sh \
+                    /usr/share/ventoy-setup/ventoy-setup-completion.bash; do
+            [[ ! -L ${hook%/*} && -f $hook && ! -L $hook ]] || continue
+            if cmp -s "$dest/${hook##*/}" "$hook"; then
+                rm -f -- "$hook"
+            fi
+        done
+        rmdir /usr/share/ventoy-setup 2>/dev/null || true
+    else
+        for hook in /usr/share/ventoy-setup/ventoy-setup-completion.bash \
+                    /etc/profile.d/ventoy-setup-completion.sh; do
+            [[ ! -L ${hook%/*} ]] || continue
+            if [[ ! -e $hook && ! -L $hook ]]; then
+                install -D -m 0644 "$dest/${hook##*/}" "$hook"
+            elif [[ -L $hook ]] || ! cmp -s "$dest/${hook##*/}" "$hook"; then
+                echo "Bash integration: existing $hook retained." >&2
+            fi
+        done
+    fi
     install -m 0644 "$dest/ventoy-manual-init.service" /etc/systemd/system/ventoy-manual-init.service
     for unit in ventoy-package-update.service ventoy-package-update.timer; do
         target=/etc/systemd/system/$unit

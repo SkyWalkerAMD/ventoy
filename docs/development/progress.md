@@ -1,5 +1,12 @@
 # Ventoy Center 当前进度
 
+## 2026-12-16 · alpha.77 本地构建与验证就绪（待推送与发布）
+
+- **纯 Go 原生 `.deb`/`.rpm` 打包**：`internal/center/manual_packages.go` 动态生成标准 `ventoy-linux-setup_<ver>-1_all.deb` 与 `ventoy-linux-setup-<ver>-1.noarch.rpm`（与 `.run` 同源、含 `E610-MultiOS-6.4.5-r4` 离线驱动、约 45 MB，零外部打包工具依赖）。DEB 仅依赖 `bash`，RPM 仅依赖 `/bin/bash`、`/bin/sh` 及基础 `rpmlib(...)`（`gzip` 载荷 + SHA-256 摘要 + `SOURCERPM` + `%config(noreplace)`），支持装机完成后离线直接 `dpkg -i` / `rpm -Uvh` 安装。
+- **策略 3A / 4A 与 `.run` 平滑并存**：保留 `.run` 及全部 54 个 PXE 预置入口不变；安装/升级软件包仅更新 `/usr/bin/ventoy-linux-setup` 与 `/usr/lib/ventoy-linux-setup/`，已应用配置快照继续隔离在 `/opt/ventoy-manual/<hash>`，重启绝不静默迁移；直接 `dpkg -r`/`rpm -e` 仅移除配置包自身及未改动的 setup 单元，完整清理则使用 `sudo ventoy-linux-setup --uninstall [--dry-run]`（末尾自清理软件包）。
+- **管理端、Web UI、发布工具与诊断适配**：新增 `/api/linux-manual-setup?format=deb|rpm`、`/software/v1/setup-release` 软件包元数据与下载接口、Web 管理端 DEB/RPM 下载按钮、`deploy/release.py` 对 `tools/ventoy-linux-setup.{deb,rpm}` 的首次新增发布与无残留回滚、`/api/operations/audit` 同步校验、`software.go` 全路径过滤避免混入普通软件分发，以及 `support-report.sh`/`support-metadata.sh`/`acceptance.sh` 的打包模式校验适配。
+- **验证与独立红队审计**：在 Rocky 9.8 与 Windows 环境完成 `go vet`、`go test -count=1 ./...`、真实 45 MB E610 `.deb`/`.rpm` 构建与 `rpm -Kv`/`rpm -Uvh --test`/`rpm --root` 隔离生命周期/`ar x`+`md5sum` 校验、51 项发布回滚测试、16 项卸载测试、9 项升级测试、安装支持诊断测试、前端无头浏览器 DOM 契约测试及 3 项核心突变验证；独立只读红队审计发现的 1 P0 + 4 P1 + 4 P2 问题已全部修复并通过回归。Ubuntu/Debian/Rocky 容器原生 `dpkg -i`/`rpm -Uvh`（7 发行版矩阵）待推送后由 GitHub Actions CI 运行验证。
+
 ## 2026-12-16 · alpha.76 已发布
 
 生产中心 `192.168.1.2` 已更新至 `0.3.0-alpha.76`（提交 [`c246ea4`](https://github.com/SkyWalkerAMD/ventoy/commit/c246ea40e95f439aadab15009dd068af36827fc9)，发布名 `alpha76-setup-20261216`）。`ventoy-center.service` 与 `iventoy.service` 均为 `active`，54/54 个启用 PXE 入口全部通过原生绑定复核。通过在线接口下载的 `ventoy-linux-setup.run` 与中心 `tools/` 目录及发布清单一致，共 `46,957,277` 字节，SHA-256 为 `92a62f03af64b90320408490867e7e890b917d9bf66617dbee4241f09282f595`；运行中的 `ventoy-center` 摘要为 `5f0de95383749fc48d301e1b677583b611f8176e9981660188c14d42a8d75ab5`。上一版本 `0.3.0-alpha.75` 可随时回滚。交接与细节见 [alpha.76 交接文档](handoff-alpha76-2026-12-16.md)。

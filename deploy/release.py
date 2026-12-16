@@ -304,6 +304,10 @@ class Release:
         entries = audit.get('entries', [])
         if not audit.get('tools_setup_matches') or len(entries) != count or not all(e.get('passed') for e in entries):
             raise RuntimeError('Published setup or entry audit failed')
+        if 'tools_deb_matches' in audit and not audit.get('tools_deb_matches'):
+            raise RuntimeError('Published setup DEB audit failed')
+        if 'tools_rpm_matches' in audit and not audit.get('tools_rpm_matches'):
+            raise RuntimeError('Published setup RPM audit failed')
 
     def native(self, method, **values):
         url = self.cfg.get('iventoy_url', 'http://127.0.0.1:26000').rstrip('/')
@@ -502,8 +506,8 @@ class Release:
             directory = Path(prep['script_path']).parent
             previous_size += sum(child(self.root, str(directory/name)).stat().st_size for name in prep['files'])
         # ISO files are hard-linked. The bytes here are for regenerated
-        # scripts, a setup copy, and growth over the previous bundle.
-        require_resources([(self.base, previous_size * 2 + real(self.args.candidate).stat().st_size)], 2 << 30)
+        # scripts, setup copies (.run/.deb/.rpm), and growth over the previous bundle.
+        require_resources([(self.base, previous_size * 2 + real(self.args.candidate).stat().st_size + (200 << 20))], 2 << 30)
         self.dir.mkdir(mode=0o700)
         (self.dir/'.release-owned').write_text('ventoy-center release schema 1\n')
         stage = self.dir / 'stage'
@@ -542,6 +546,10 @@ class Release:
                     raise RuntimeError('Staging controller did not become ready')
                 setup = self.api('/api/linux-manual-setup?format=run', port=self.args.port)
                 replace(self.dir/'ventoy-linux-setup.run', setup, 0o700)
+                setup_deb = self.api('/api/linux-manual-setup?format=deb', port=self.args.port)
+                replace(self.dir/'ventoy-linux-setup.deb', setup_deb, 0o600)
+                setup_rpm = self.api('/api/linux-manual-setup?format=rpm', port=self.args.port)
+                replace(self.dir/'ventoy-linux-setup.rpm', setup_rpm, 0o600)
                 for i, e in enumerate(state['pxe_entries']):
                     self.api('/api/pxe/entries/'+e['id']+'/prepare', {}, self.args.port)
                     print('Prepared %d/%d' % (i+1, len(state['pxe_entries'])), flush=True)
@@ -553,7 +561,12 @@ class Release:
                     proc.kill()
                     proc.wait()
         entries = read(stage/'data/state.json').get('pxe_entries') or []
-        files = {'ventoy-center': digest(self.dir/'ventoy-center'), 'ventoy-linux-setup.run': digest(self.dir/'ventoy-linux-setup.run')}
+        files = {
+            'ventoy-center': digest(self.dir/'ventoy-center'),
+            'ventoy-linux-setup.run': digest(self.dir/'ventoy-linux-setup.run'),
+            'ventoy-linux-setup.deb': digest(self.dir/'ventoy-linux-setup.deb'),
+            'ventoy-linux-setup.rpm': digest(self.dir/'ventoy-linux-setup.rpm'),
+        }
         for e in entries:
             prep = e['preparation']
             old = next(x for x in original['pxe_entries'] if x['id'] == e['id'])
@@ -610,11 +623,17 @@ class Release:
 
     def mappings(self, m):
         result = [(self.dir/'ventoy-center', self.binary), (self.dir/'ventoy-linux-setup.run', real(Path(self.cfg['software_dir'])/'ventoy-linux-setup.run'))]
+        for pkg in ('ventoy-linux-setup.deb', 'ventoy-linux-setup.rpm'):
+            if pkg in m.get('files', {}):
+                result.append((self.dir/pkg, real(Path(self.cfg['software_dir'])/pkg)))
         for e in m['entries']:
             folder = Path(e['preparation']['script_path']).parent
             for name in e['preparation']['files']:
                 result.append((child(self.dir/'stage/iventoy', str(folder/name)), child(self.root, str(folder/name))))
         return result
+
+    def optional_package_targets(self):
+        return {str(real(Path(self.cfg['software_dir'])/pkg)) for pkg in ('ventoy-linux-setup.deb', 'ventoy-linux-setup.rpm')}
 
     def activate(self):
         self.check_pending()
@@ -626,7 +645,8 @@ class Release:
         if m['previous_version'] != baseline['version'] or m.get('baseline', baseline) != baseline:
             raise ValueError('Production release differs from the staged predecessor; restage')
         targets = self.mappings(m)
-        current = [dst.stat().st_size for _, dst in targets]
+        optional_new = self.optional_package_targets()
+        current = [dst.stat().st_size if dst.exists() else 0 for _, dst in targets]
         native_size = (self.root/'data/config.dat').stat().st_size
         state_size = self.state.stat().st_size
         # Back up each live file, then leave room for temporary replacements
@@ -657,6 +677,11 @@ class Release:
         records = []
         for i, (_, target) in enumerate(targets):
             real(target)
+            if not target.exists():
+                if str(target) not in optional_new:
+                    raise FileNotFoundError(str(target))
+                records.append(dict(target=str(target), existed=False))
+                continue
             with target.open('rb') as source, (backup/str(i)).open('xb') as saved:
                 shutil.copyfileobj(source, saved)
                 saved.flush()
@@ -700,12 +725,19 @@ class Release:
             self.restore_native_file()
             for src, target in targets:
                 replace(target, src.read_bytes())
-            # The manager hashes the actual tools copy as its service account.
+            # The manager hashes the actual tools copies as its service account.
             # Retain root ownership; grant only its state-file group read access.
             # Original owner/mode are recorded above and restored on rollback.
             setup = real(Path(self.cfg['software_dir'])/'ventoy-linux-setup.run')
-            os.chown(setup, setup.stat().st_uid, self.state.stat().st_gid)
+            setup_uid = setup.stat().st_uid
+            state_gid = self.state.stat().st_gid
+            os.chown(setup, setup_uid, state_gid)
             os.chmod(setup, 0o740)
+            for pkg in ('ventoy-linux-setup.deb', 'ventoy-linux-setup.rpm'):
+                if pkg in m.get('files', {}):
+                    pkg_path = real(Path(self.cfg['software_dir'])/pkg)
+                    os.chown(pkg_path, setup_uid, state_gid)
+                    os.chmod(pkg_path, 0o640)
             staged = {e['id']: e for e in m['entries']}
             for e in state.get('pxe_entries') or []:
                 e['preparation'] = staged[e['id']]['preparation']
@@ -716,6 +748,10 @@ class Release:
                           source_commit=m['source_commit'], published=datetime.datetime.utcnow().isoformat()+'Z',
                           setup_sha256=m['files']['ventoy-linux-setup.run'], binary_sha256=m['files']['ventoy-center'],
                           entry_count=m['entry_count'], rollback_available=True, physical_acceptance='pending')
+            if 'ventoy-linux-setup.deb' in m['files']:
+                public['deb_sha256'] = m['files']['ventoy-linux-setup.deb']
+            if 'ventoy-linux-setup.rpm' in m['files']:
+                public['rpm_sha256'] = m['files']['ventoy-linux-setup.rpm']
             transaction['phase'] = 'validating'
             save(transaction_path, transaction)
             # Complete all controller and file checks before allowing new
@@ -752,10 +788,15 @@ class Release:
                 raise ValueError('Backup metadata integrity check failed')
         records = read(backup/'files.json')
         allowed = {str(dst) for _, dst in self.mappings(m)}
-        saved_hashes = {r['target']: r['sha256'] for r in records}
+        optional_new = self.optional_package_targets()
+        saved_hashes = {r['target']: r.get('sha256') for r in records}
         if len(records) != len(allowed) or set(saved_hashes) != allowed:
             raise ValueError('Backup destinations differ from managed release')
         for r in records:
+            if r.get('existed', True) is False:
+                if r['target'] not in optional_new or 'saved' in r or 'sha256' in r:
+                    raise ValueError('Invalid non-existent backup target')
+                continue
             if digest(child(backup, r['saved'])) != r['sha256']:
                 raise ValueError('Backup integrity check failed')
             if not (0 <= r['mode'] <= 0o777 and r['uid'] >= 0 and r['gid'] >= 0):
@@ -850,7 +891,18 @@ class Release:
             self.restore_network(network)
             raise
         for r in records:
-            target = Path(r['target'])
+            target = real(Path(r['target']))
+            if r.get('existed', True) is False:
+                try:
+                    target.unlink()
+                except FileNotFoundError:
+                    pass
+                directory = os.open(str(target.parent), os.O_DIRECTORY | os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+                continue
             replace(target, (self.dir/'backup'/r['saved']).read_bytes())
             os.chown(target, r['uid'], r['gid'])
             os.chmod(target, r['mode'])

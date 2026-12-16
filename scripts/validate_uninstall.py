@@ -50,7 +50,10 @@ class Removal(unittest.TestCase):
     def run_command(self, cmd, echo=False):
         self.log.append(cmd)
         if cmd[:2] == ['dpkg', '--purge']:
-            self.packages.clear()
+            for spec in cmd[2:]:
+                for key in list(self.packages):
+                    if key == spec or key == spec + ':all':
+                        self.packages.pop(key, None)
         return ''
 
     def put(self, rel, data=b'fixture'):
@@ -319,6 +322,39 @@ class Removal(unittest.TestCase):
         self.assertTrue(conn.exists())
         self.assertIn('(node package retained)', self.out.getvalue())
         self.assertFalse(any(cmd[0] in ('systemctl', 'dpkg', 'rpm') or 'fyhocsys-node' in ' '.join(cmd) for cmd in self.log))
+
+    def test_packaged_self_purge_runs_last_and_removes_current_symlink(self):
+        (self.state/'configured').touch()
+        (self.state/'e610-installed').write_text('6.8.0-1\n')
+        self.packages = {'sckoc:amd64': '1.6.100-1', 'ventoy-linux-setup:all': '0.3.0~alpha.77-1'}
+        software.save_json({'sckoc:amd64': '1.6.100-1'}, 'installed-by-setup.json')
+        pkg_dir = self.root / 'usr/lib/ventoy-linux-setup'
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        opt_dir = self.root / 'opt/ventoy-manual'
+        opt_dir.mkdir(parents=True, exist_ok=True)
+        (opt_dir / 'current').symlink_to(pkg_dir)
+        self.u['product_commands'] = lambda: [['/usr/bin/sckoc', 'mode', 'ro']] if 'sckoc:amd64' in self.packages else []
+        with patch.dict(os.environ, {'VENTOY_SETUP_PACKAGED': '1'}):
+            self.args.dry_run = True
+            self.remove(self.args)
+            self.assertIn('PURGE: ventoy-linux-setup:all', self.out.getvalue())
+            self.assertIn('ventoy-linux-setup:all', self.packages)
+            self.args.dry_run = False
+            self.remove(self.args)
+        self.assertFalse(self.packages)
+        self.assertFalse((opt_dir / 'current').exists())
+        self.assertFalse((self.state / 'uninstalling').exists())
+        # Verify E610 rollback and safe-server-init removal ran BEFORE purging ventoy-linux-setup.
+        rollback_idx = next(i for i, c in enumerate(self.log) if c[-1] == '--rollback')
+        self_purge_idx = next(i for i, c in enumerate(self.log) if c == ['dpkg', '--purge', 'ventoy-linux-setup'])
+        self.assertLess(rollback_idx, self_purge_idx)
+
+    def test_packaged_sync_only_uninstall_purges_setup_package(self):
+        self.packages = {'ventoy-linux-setup:all': '0.3.0~alpha.77-1'}
+        with patch.dict(os.environ, {'VENTOY_SETUP_PACKAGED': '1'}):
+            self.remove(self.args)
+        self.assertFalse(self.packages)
+        self.assertIn(['dpkg', '--purge', 'ventoy-linux-setup'], self.log)
 
 
 if __name__ == '__main__':

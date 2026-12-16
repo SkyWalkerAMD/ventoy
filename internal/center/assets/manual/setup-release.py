@@ -1,14 +1,56 @@
 #!/usr/bin/env python
 from __future__ import print_function
+import contextlib
 import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import sys
 import tempfile
+sys.dont_write_bytecode = True
+import software
 from software import Client, HERE
 from software import DownloadProgress
+
+MAX_SETUP_BYTES = 128 * 1024 * 1024
+MANUAL_STATE = '/var/lib/ventoy-center/manual-init'
+
+
+def valid_byte_size(value):
+    max_file = getattr(software, 'MAX_FILE', MAX_SETUP_BYTES)
+    int_types = (int,) if type(max_file) is int else (int, type(max_file))
+    return type(value) in int_types and 0 < value <= MAX_SETUP_BYTES
+
+
+@contextlib.contextmanager
+def cli_locks(action):
+    if action not in ('--sync-package', '--update-package'):
+        yield
+        return
+    import fcntl
+    paths = []
+    if action == '--update-package':
+        paths.append(MANUAL_STATE)
+    paths.append(software.STATE)
+    handles = []
+    try:
+        for directory in paths:
+            if not os.path.isdir(directory):
+                os.makedirs(directory, 0o700)
+            if os.path.realpath(directory) != directory:
+                raise RuntimeError('Unsafe setup state directory: ' + directory)
+            lock_path = os.path.join(directory, 'lock')
+            if os.path.islink(lock_path):
+                raise RuntimeError('Unsafe setup lock: ' + lock_path)
+            handle = open(lock_path, 'a')
+            handles.append(handle)
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        for handle in reversed(handles):
+            handle.close()
 
 
 def checksum_target(destination):
@@ -34,24 +76,194 @@ def save_checksum(destination, digest):
             os.unlink(temporary)
 
 
-def execute(action, destination):
-    if action not in ('--check-version', '--update-setup'):
-        raise ValueError('Unknown setup release action')
+def fetch_release(client):
+    response = client.get('setup-release', {})
+    try:
+        raw = response.read(32769)
+    finally:
+        response.close()
+    if len(raw) > 32768:
+        raise RuntimeError('Release metadata too large')
+    release = json.loads(raw.decode('utf-8'))
+    if not re.match(r'^[a-f0-9]{64}\Z', release.get('sha256', '')) or not valid_byte_size(release.get('bytes')):
+        raise RuntimeError('Invalid setup release metadata')
+    return release
+
+
+def load_client():
     with open(os.path.join(HERE, 'software-client.json')) as f:
         config = json.load(f)
     if not config.get('enabled'):
         raise RuntimeError('Central setup distribution is not configured')
-    client = Client(config)
-    response = client.get('setup-release', {})
+    return Client(config)
+
+
+def package_release_info(release, family):
+    packages = release.get('packages')
+    if not isinstance(packages, dict) or not isinstance(packages.get(family), dict):
+        raise RuntimeError('Center does not publish native %s setup packages' % family)
+    pkg = packages[family]
+    filename = pkg.get('filename', '')
+    version = pkg.get('version', '')
+    sha = pkg.get('sha256', '')
+    size = pkg.get('bytes', 0)
+    ext = '.' + family
+    if (not software.FILENAME.match(filename) or '/' in filename or not filename.endswith(ext) or
+            not filename.startswith('ventoy-linux-setup') or not re.match(r'^[A-Za-z0-9:._+~^-]+\Z', version) or
+            not re.match(r'^[a-f0-9]{64}\Z', sha) or not valid_byte_size(size)):
+        raise RuntimeError('Invalid setup package metadata')
+    return pkg
+
+
+def download_package(client, family, pkg, dest_path):
+    digest, size = hashlib.sha256(), 0
+    progress = DownloadProgress(pkg['filename'], pkg['bytes'])
+    response = client.get('setup-release/download', {'format': family})
     try:
-        raw = response.read(16385)
+        with open(dest_path, 'wb') as f:
+            while True:
+                block = response.read(1024*1024)
+                if not block:
+                    break
+                size += len(block)
+                if size > pkg['bytes']:
+                    raise RuntimeError('Setup package size changed during download')
+                digest.update(block)
+                f.write(block)
+                progress.update(size)
+            f.flush()
+            os.fsync(f.fileno())
     finally:
         response.close()
-    if len(raw) > 16384:
-        raise RuntimeError('Release metadata too large')
-    release = json.loads(raw.decode('utf-8'))
-    if not re.match(r'^[a-f0-9]{64}$', release['sha256']) or not 0 < release['bytes'] <= 64*1024*1024:
-        raise RuntimeError('Invalid setup release metadata')
+    if size != pkg['bytes'] or digest.hexdigest() != pkg['sha256']:
+        raise RuntimeError('Setup package checksum mismatch')
+
+
+def sync_package(client, wanted, family):
+    release = fetch_release(client)
+    pkg = package_release_info(release, family)
+    software.archive_directory()
+    name = pkg['filename']
+    item = dict(path=name, size=pkg['bytes'], sha256=pkg['sha256'])
+    dest = os.path.join(software.ARCHIVES, name)
+    records = software.read_state('archive-state.json', {})
+    previous = software.archive_record(records.get(name, {}), dest)
+    owned = software.owns_archive(previous, dest)
+    file_id = previous.get('file_id')
+    if software.archive_matches(item):
+        owned = owned and previous.get('sha256') == item['sha256']
+        print('FILE_VERIFIED: %s (unchanged; no download)' % dest)
+    else:
+        if os.path.lexists(dest) and (not owned or not software.archive_matches(previous)):
+            raise RuntimeError('Archive destination was modified or is unmanaged; move the existing file aside to receive the new copy: ' + dest)
+        space = os.statvfs(software.ARCHIVES)
+        if space.f_bavail * space.f_frsize < item['size'] + 128*1024**2:
+            raise RuntimeError('Insufficient free space for setup package: ' + name)
+        fd, temp = tempfile.mkstemp(prefix='.download-', dir=software.ARCHIVES)
+        os.close(fd)
+        pending_saved = published = False
+        try:
+            download_package(client, family, pkg, temp)
+            os.chmod(temp, 0o600)
+            pending = dict(item, managed=True, file_id=software.archive_identity(temp))
+            records[name] = dict(previous or dict(item, managed=False), pending=pending)
+            software.save_json(records, 'archive-state.json')
+            pending_saved = True
+            if os.path.lexists(dest):
+                if not software.owns_archive(previous, dest) or not software.archive_matches(previous):
+                    raise RuntimeError('Archive destination changed during download; preserved: ' + dest)
+                software.atomic_replace(temp, dest)
+            else:
+                os.link(temp, dest)
+            published = True
+            software.sync_directory(software.ARCHIVES)
+            owned = True
+            file_id = pending['file_id']
+        except Exception:
+            if pending_saved and not published:
+                if previous:
+                    records[name] = previous
+                else:
+                    records.pop(name, None)
+                software.save_json(records, 'archive-state.json')
+            raise
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+        print('FILE_SAVED: %s (SHA-256 verified; setup package not installed)' % dest)
+    record = dict(item, managed=owned)
+    if owned:
+        record['file_id'] = file_id
+    if records.get(name) != record:
+        records[name] = record
+        software.save_json(records, 'archive-state.json')
+
+
+def update_package(client, wanted, family, check_only=False):
+    release = fetch_release(client)
+    pkg = package_release_info(release, family)
+    with open(os.path.join(HERE, 'VERSION')) as f:
+        current_ver = f.read().strip()
+    pkg_arch = 'all' if family == 'deb' else 'noarch'
+    current = software.installed(family)
+    installed_ver = software.current_version(
+        current, dict(name='ventoy-linux-setup', arch=pkg_arch, target_arch=wanted['arch']), family)
+    print('SETUP_VERSION: local=%s center=%s' % (current_ver, release['version']))
+    print('SETUP_PACKAGE: format=%s installed=%s center=%s file=%s' % (
+        family, installed_ver or 'not-installed', pkg['version'], pkg['filename']))
+    applied = '/var/lib/ventoy-center/manual-init/applied-version'
+    if os.path.isfile(applied):
+        with open(applied) as f:
+            print('SETUP_APPLIED_VERSION: %s (last checked system configuration)' % f.read(128).strip())
+    else:
+        print('SETUP_APPLIED_VERSION: not recorded; installing the package alone does not apply configuration')
+    if check_only:
+        print('Use --upgrade to update and apply; --update-setup updates the package only, without applying configuration.')
+        return False
+    if installed_ver is not None and software.compare_versions(installed_ver, pkg['version'], family) >= 0:
+        print('SETUP_CURRENT: ventoy-linux-setup %s is already at or newer than center %s' % (
+            installed_ver, pkg['version']))
+        return False
+    work = tempfile.mkdtemp(prefix='ventoy-setup-pkg-', dir=software.STAGING)
+    try:
+        pkg_path = os.path.join(work, pkg['filename'])
+        download_package(client, family, pkg, pkg_path)
+        meta = software.metadata(pkg_path, family, wanted['arch'])
+        if meta['name'] != 'ventoy-linux-setup' or meta['arch'] != pkg_arch or meta['version'] != pkg['version']:
+            raise RuntimeError('Downloaded setup package metadata mismatch: %s %s %s' % (
+                meta['name'], meta['version'], meta['arch']))
+        if family == 'deb':
+            software.run(['dpkg', '--no-act', '-i', pkg_path], echo=True)
+            software.run(['dpkg', '-i', '--force-confold', pkg_path], echo=True)
+        else:
+            software.run(['rpm', '-U', '--test', pkg_path], echo=True)
+            software.run_rpm_transaction(['rpm', '-Uv', '--percent', pkg_path], before=current)
+        after = software.installed(family)
+        new_ver = software.current_version(
+            after, dict(name='ventoy-linux-setup', arch=pkg_arch, target_arch=wanted['arch']), family)
+        if new_ver is None or software.compare_versions(new_ver, pkg['version'], family) < 0:
+            raise RuntimeError('Setup package installation verification failed')
+        print('SETUP_UPDATED: ventoy-linux-setup %s (%s); run ventoy-linux-setup when ready.' % (
+            release['version'], pkg['version']))
+        return True
+    finally:
+        shutil.rmtree(work)
+
+
+def execute(action, destination=None):
+    if action in ('--check-version-package', '--update-package', '--sync-package'):
+        wanted = software.target()
+        family = 'deb' if wanted['os'] in ('ubuntu', 'debian') else 'rpm'
+        client = load_client()
+        if action == '--sync-package':
+            sync_package(client, wanted, family)
+            return
+        update_package(client, wanted, family, check_only=(action == '--check-version-package'))
+        return
+    if action not in ('--check-version', '--update-setup'):
+        raise ValueError('Unknown setup release action')
+    client = load_client()
+    release = fetch_release(client)
     with open(os.path.join(HERE, 'VERSION')) as f:
         current = f.read().strip()
     print('SETUP_VERSION: local=%s center=%s' % (current, release['version']))
@@ -72,8 +284,8 @@ def execute(action, destination):
         raise RuntimeError('Setup file must be root-owned and not writable by other users')
     checksum_target(destination)
     with open(destination, 'rb') as f:
-        original = f.read(64*1024*1024+1)
-    if len(original) > 64*1024*1024:
+        original = f.read(MAX_SETUP_BYTES+1)
+    if len(original) > MAX_SETUP_BYTES:
         raise RuntimeError('Original runner exceeds size limit')
     if hashlib.sha256(original).hexdigest() == release['sha256']:
         # File-transfer clients commonly save a runner as 0600. Invoking it
@@ -123,7 +335,7 @@ def execute(action, destination):
             if os.path.islink(backup) or not os.path.isfile(backup) or os.stat(backup).st_uid != 0:
                 raise RuntimeError('Unsafe previous-runner backup')
             with open(backup, 'rb') as f:
-                if f.read(64*1024*1024+1) != original:
+                if f.read(MAX_SETUP_BYTES+1) != original:
                     raise RuntimeError('Previous-runner backup differs from original')
         os.chmod(temporary, 0o700)
         os.rename(temporary, destination)
@@ -136,7 +348,11 @@ def execute(action, destination):
 
 if __name__ == '__main__':
     try:
-        execute(sys.argv[1], sys.argv[2])
+        action = sys.argv[1]
+        destination = sys.argv[2] if len(sys.argv) > 2 else None
+        with cli_locks(action):
+            execute(action, destination)
     except Exception as e:
-        print('SETUP_UPDATE_FAILED: '+str(e), file=sys.stderr)
+        fmt = getattr(software, 'error_text', str)
+        print('SETUP_UPDATE_FAILED: ' + fmt(e), file=sys.stderr)
         sys.exit(1)

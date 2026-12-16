@@ -40,6 +40,9 @@ type Server struct {
 	preparationMu  sync.Mutex
 	manualBundleMu sync.Mutex
 	manualBundle   []byte
+	manualFiles    map[string][]byte
+	manualDeb      []byte
+	manualRpm      []byte
 	reportMu       sync.Mutex
 	lastReport     time.Time
 	reportRefs     map[string]bool // Protected by reportMu, initialized at first rotation.

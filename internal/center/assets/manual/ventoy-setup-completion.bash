@@ -23,3 +23,4 @@ _ventoy_setup_complete() {
     mapfile -t COMPREPLY < <(compgen -W "$options" -- "$current")
 }
 complete -F _ventoy_setup_complete ventoy-linux-setup.run
+complete -F _ventoy_setup_complete ventoy-linux-setup

@@ -10,6 +10,7 @@ import re
 import stat
 import sys
 
+sys.dont_write_bytecode = True
 import software
 
 
@@ -391,7 +392,12 @@ def uninstall(args):
     software_only = any(regular(os.path.join(software.STATE, n)) for n in
                         ('installed-by-setup.json', 'last-result.json', 'fyhoct-components.json'))
     active = full or software_only
-    current = software.installed(family) if active else {}
+    packaged = (os.environ.get('VENTOY_SETUP_PACKAGED') == '1' or
+                os.path.realpath(software.HERE) == '/usr/lib/ventoy-linux-setup')
+    current = software.installed(family) if (active or packaged) else {}
+    setup_pkg_arch = 'all' if family == 'deb' else 'noarch'
+    setup_pkg_key = 'ventoy-linux-setup:' + setup_pkg_arch
+    setup_pkg = ('ventoy-linux-setup', setup_pkg_arch) if (full or packaged) and setup_pkg_key in current else None
     packages = package_targets(current, wanted, args.include_legacy_packages) if active else []
     if full:
         for key in current:
@@ -445,6 +451,8 @@ def uninstall(args):
         print('COMMAND: ' + ' '.join(cmd))
     for name, arch in packages:
         print('PURGE: %s:%s' % (name, arch))
+    if setup_pkg:
+        print('PURGE: %s:%s' % setup_pkg)
     for item in archives:
         print('REMOVE_TOOL: ' + item['path'])
     for path in sorted(files):
@@ -456,6 +464,8 @@ def uninstall(args):
         print('PRESERVED_FILE: %s (modified or unverified)' % path)
     if packages:
         software.run(removal_commands(family, packages)[0], echo=True)
+    if setup_pkg:
+        software.run(removal_commands(family, [setup_pkg])[0], echo=True)
     if getattr(args, 'dry_run', False):
         print('UNINSTALL_PREVIEW: no changes made.')
         return
@@ -468,8 +478,9 @@ def uninstall(args):
         return
     if full and driver_commands() != drivers:
         raise RuntimeError('E610 installation record changed during confirmation')
-    if active and (software.installed(family) != current or (products and product_commands() != commands) or
-                   node_commands(managed_names, leftovers, resume_programs=resume_nodes)[0] != node_cmds):
+    if (active or packaged) and (software.installed(family) != current or
+                                 (active and ((products and product_commands() != commands) or
+                                              node_commands(managed_names, leftovers, resume_programs=resume_nodes)[0] != node_cmds))):
         raise RuntimeError('Installed software changed during confirmation. Retry uninstall.')
     for program in native_node_purges:
         conn_path = NODE_CONNECTIONS[program]
@@ -541,7 +552,8 @@ def uninstall(args):
     remove_empty(software.ARCHIVES)
     if full and os.path.realpath(PAYLOAD) == PAYLOAD:
         link = os.path.join(PAYLOAD, 'current')
-        if os.path.islink(link) and os.path.realpath(link) in folders:
+        if os.path.islink(link) and (os.path.realpath(link) in folders or
+                                     os.path.realpath(link) == '/usr/lib/ventoy-linux-setup'):
             unlink(link)
     # Keep manifests and the invoking runner until the rest has succeeded.
     runner_path = os.path.abspath(args.runner or '.')
@@ -573,8 +585,8 @@ def uninstall(args):
                 unlink(path)
         for name in ('configured', 'configuration-release', 'applied-version', 'system-check-status',
                      'software-request', 'root-password-pending', 'hostname-pending', 'hostname-before-request',
-                     'hostname-request', 'hostname', 'runner-request', 'offline', 'keep-passwords',
-                     'e610-installed', 'status', 'uninstalling'):
+                     'hostname-request', 'hostname', 'runner-request', 'setup-source', 'offline', 'keep-passwords',
+                     'e610-installed', 'status'):
             unlink(os.path.join(STATE, name))
     records = ['archive-state.json']
     if active:
@@ -582,6 +594,21 @@ def uninstall(args):
                         'setup-files.json', 'setup-dependencies.json', 'rpm-scriptlet-failures.json'])
     for name in records:
         unlink(os.path.join(software.STATE, name))
+    # Purge the packaged ventoy-linux-setup last so helper scripts (e610 rollback,
+    # safe-server-init removal) stay available until every managed item is cleaned.
+    if setup_pkg:
+        remaining = software.installed(family)
+        if setup_pkg_key in remaining:
+            if remaining[setup_pkg_key] != current[setup_pkg_key]:
+                raise RuntimeError('Package changed: ' + setup_pkg_key)
+            check, remove = removal_commands(family, [setup_pkg])
+            software.run(check, echo=True)
+            software.run(remove, echo=True)
+        if setup_pkg_key in software.installed(family):
+            raise RuntimeError('Setup package removal verification failed')
+    if full:
+        unlink(os.path.join(STATE, 'uninstalling'))
+        remove_empty(PAYLOAD)
     for folder in (software.ARCHIVES, PAYLOAD if full else None, SUPPORT if full else None):
         if folder and os.path.isdir(folder) and os.path.realpath(folder) == folder:
             leftovers.extend(os.path.join(folder, n) for n in os.listdir(folder))
@@ -600,8 +627,9 @@ def uninstall(args):
     removed = sum(not os.path.lexists(path) for path in files)
     removed += sum(not os.path.lexists(os.path.join(software.ARCHIVES, item['path'].rsplit('/', 1)[-1]))
                    for item in archives)
+    pkg_count = len(packages) + (1 if setup_pkg else 0)
     print('UNINSTALL_COMPLETE: %d planned files absent, %d packages removed. Preserved entries: %d.' %
-          (removed, len(packages), len(set(leftovers))))
+          (removed, pkg_count, len(set(leftovers))))
 
 
 def main():

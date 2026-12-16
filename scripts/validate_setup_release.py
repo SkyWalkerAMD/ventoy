@@ -107,5 +107,63 @@ class SetupRelease(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'not configured'):self.mod.execute('--update-setup',str(self.target))
         with self.assertRaisesRegex(ValueError,'Unknown'):self.mod.execute('--anything',str(self.target))
 
+    def test_package_check_sync_and_update(self):
+        import re as _re
+        pkg_bytes = b'fake deb payload bytes'
+        pkg_sha = hashlib.sha256(pkg_bytes).hexdigest()
+        pkg_name = 'ventoy-linux-setup_0.3.0~alpha.77-1_all.deb'
+        self.manifest['packages'] = {
+            'deb': dict(filename=pkg_name, version='0.3.0~alpha.77-1', sha256=pkg_sha, bytes=len(pkg_bytes)),
+            'rpm': dict(filename='ventoy-linux-setup-0.3.0~alpha.77-1.noarch.rpm', version='0:0.3.0~alpha.77-1', sha256=pkg_sha, bytes=len(pkg_bytes)),
+        }
+        self.data = pkg_bytes
+        tools_dir = self.root / 'ventoy-tools'
+        state_dir = self.root / 'sw-state'
+        state_dir.mkdir()
+        sw = sys.modules['software']
+        installed_state = {'ventoy-linux-setup:all': '0.3.0~alpha.76-1'}
+        commands = []
+        sw.ARCHIVES = str(tools_dir)
+        sw.STAGING = str(self.root)
+        sw.STATE = str(state_dir)
+        sw.FILENAME = _re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._+~-]{0,240}\.(deb|rpm)\Z')
+        sw.target = lambda: dict(os='ubuntu', version='22.04', arch='amd64')
+        sw.installed = lambda family: dict(installed_state)
+        sw.current_version = lambda cur, pkg, fam: cur.get(pkg['name'] + ':' + pkg['arch'])
+        sw.compare_versions = lambda a, b, fam: (0 if a == b else (-1 if a < b else 1))
+        sw.metadata = lambda path, fam, arch: dict(name='ventoy-linux-setup', version='0.3.0~alpha.77-1', arch='all', target_arch=arch, file=path)
+        def fake_run(cmd, echo=False):
+            commands.append(cmd)
+            if cmd[:2] == ['dpkg', '-i']:
+                installed_state['ventoy-linux-setup:all'] = '0.3.0~alpha.77-1'
+            return ''
+        sw.run = fake_run
+        sw.archive_directory = lambda: tools_dir.mkdir(exist_ok=True)
+        sw.read_state = lambda name, default: json.loads((state_dir/name).read_text()) if (state_dir/name).exists() else default
+        sw.save_json = lambda data, name: (state_dir/name).write_text(json.dumps(data))
+        sw.archive_record = lambda item, dest: item
+        sw.owns_archive = lambda item, dest: item.get('managed') is True
+        sw.archive_matches = lambda item: (tools_dir/item['path']).exists() and hashlib.sha256((tools_dir/item['path']).read_bytes()).hexdigest() == item['sha256']
+        sw.archive_identity = lambda p: [1, 2]
+        sw.atomic_replace = os.replace
+        sw.sync_directory = lambda d: None
+        # Check version only hits setup-release
+        self.mod.execute('--check-version-package')
+        self.assertEqual(self.calls, ['setup-release'])
+        self.assertEqual(commands, [])
+        # Sync package downloads into tools_dir and records in archive-state.json without installing
+        self.mod.execute('--sync-package')
+        self.assertEqual((tools_dir/pkg_name).read_bytes(), pkg_bytes)
+        self.assertIn(pkg_name, json.loads((state_dir/'archive-state.json').read_text()))
+        self.assertEqual(commands, [])
+        # Update package verifies metadata and runs dpkg --no-act + dpkg -i
+        self.mod.execute('--update-package')
+        self.assertTrue(any(c[:2] == ['dpkg', '--no-act'] for c in commands))
+        self.assertTrue(any(c[:2] == ['dpkg', '-i'] for c in commands))
+        # Repeat update is a no-op because installed version is current
+        commands.clear()
+        self.mod.execute('--update-package')
+        self.assertEqual(commands, [])
+
 
 if __name__=='__main__':unittest.main()

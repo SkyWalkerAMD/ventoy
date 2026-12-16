@@ -252,6 +252,29 @@ func TestManualSetupDownload(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		for _, pkg := range []struct {
+			format, ext, contentType string
+		}{
+			{"deb", ".deb", "application/vnd.debian.binary-package"},
+			{"rpm", ".rpm", "application/x-rpm"},
+		} {
+			pw := request(s, "GET", "/api/linux-manual-setup?format="+pkg.format, s.admin, nil)
+			mustCode(t, pw, http.StatusOK)
+			if pw.Header().Get("Content-Type") != pkg.contentType || !strings.Contains(pw.Header().Get("Content-Disposition"), pkg.ext) {
+				t.Fatalf("%s download headers invalid: %v", pkg.format, pw.Header())
+			}
+			if pw.Header().Get("X-Content-SHA256") != fmt.Sprintf("%x", sha256.Sum256(pw.Body.Bytes())) {
+				t.Fatalf("%s download checksum mismatch", pkg.format)
+			}
+			if bytes.Contains(pw.Body.Bytes(), []byte(s.admin)) {
+				t.Fatalf("administrator token leaked in %s package", pkg.format)
+			}
+			if out := os.Getenv("VENTOY_MANUAL_OUTPUT"); out != "" {
+				if err := os.WriteFile(strings.TrimSuffix(out, ".tar.gz")+pkg.ext, pw.Body.Bytes(), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
 	}
 }
 

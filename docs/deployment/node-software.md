@@ -43,6 +43,30 @@ Linux 中心在 ext 系列、XFS、Btrfs、tmpfs 上按文件身份、大小、�
 
 2026-10-29 未发布改动：匹配组内的 DEB/RPM 也以原文件名保存在 `/root/ventoy-tools/`（`0600`），安装直接复用已校验的副本。专属目录的软件包在目标机按文件名保存；只保留本机匹配组，不把其他系统的软件包下载过来。软件已装好但旧 setup 已清理包文件的，第一次运行新版会补传；之后校验一致就跳过下载。安装或节点接入失败时仍保留文件供重试，`--check-software` 会检查副本丢失或变化。依赖解析从系统源额外获取的依赖包仍由系统包管理器管理。
 
+## 原生 RPM / DEB 安装包（alpha.77）
+
+从 alpha.77 起，管理端除保留原有的 `ventoy-linux-setup.run` 及全部 PXE 预置入口外，还使用纯 Go 内置构建器动态生成原生 `.deb` 与 `.rpm` 安装包（内置当前中心地址、TLS CA、`0600` 只读下载凭据及 `E610-MultiOS-6.4.5-r4` 离线驱动包，约 45 MB）：
+
+- **离线零额外依赖**：DEB 仅依赖 Essential `bash`；RPM 仅依赖 `/bin/bash`、`/bin/sh` 及基础 `rpmlib(...)`（采用 `gzip` CPIO 载荷与 SHA-256 摘要，兼容 CentOS 7 RPM 4.11 至 Rocky/RHEL 10 RPM 4.19）。装机完成后无需联网或配置仓库即可直接离线安装：
+  ```bash
+  # Ubuntu 20-26 / Debian 10-13
+  sudo dpkg -i ventoy-linux-setup_*.deb
+  sudo ventoy-linux-setup
+
+  # CentOS / Rocky / AlmaLinux / RHEL 7-10
+  sudo rpm -Uvh ventoy-linux-setup-*.rpm
+  sudo ventoy-linux-setup
+  ```
+- **下载入口**：
+  - 管理端页面（“镜像管理”与“软件分发”页）提供 `.run` / DEB / RPM 下载按钮；
+  - 管理接口：`GET /api/linux-manual-setup?format=deb|rpm`；
+  - 节点只读接口：`GET /software/v1/setup-release`（返回 `packages.deb` / `packages.rpm` 元数据与校验值）与 `GET /software/v1/setup-release/download?format=deb|rpm`；
+  - 中心 `tools/` 目录由 `deploy/release.py` 自动同步 `ventoy-linux-setup.deb` 与 `ventoy-linux-setup.rpm`（不会混入普通软件分发清单）。
+- **安装/升级不改动系统（策略 3A）**：执行 `dpkg -i`、`rpm -Uvh`、`sudo ventoy-linux-setup --update-setup` 或每日 `--auto-update` 仅更新 `/usr/bin/ventoy-linux-setup` 与 `/usr/lib/ventoy-linux-setup/`，绝不改动主机名、SSH、账户、网络、内核策略或业务软件；已应用的配置快照固定在 `/opt/ventoy-manual/<hash>`，不会在重启时静默触发迁移，仅在管理员显式运行 `sudo ventoy-linux-setup` 或 `--upgrade` 时应用新版配置。
+- **卸载分层策略（策略 4A）**：
+  - `sudo ventoy-linux-setup --uninstall [--dry-run]`：完整清理受管业务软件、节点服务、E610 驱动回退、下载工具与运行状态，并在最后自动清理 `ventoy-linux-setup` 软件包自身；
+  - 直接执行 `sudo dpkg -r` / `dpkg --purge` / `rpm -e ventoy-linux-setup`：仅移除 `ventoy-linux-setup` 软件包自身及未改动的 setup 定时/恢复单元（`ventoy-package-update.*`、`ventoy-manual-init.service`），保留所有已装业务软件、人工修改的单元、`ventoy-install-report.*`、SSH、账户、网络、内核策略、主机名及 `/etc/tmpfiles.d/20-systemd-osc-context.conf`。
+
 ## 节点执行
 
 运行 `bash ./ventoy-linux-setup.run --help` 查看完整命令、选项和示例。`-h` 和 `help` 也可使用。
