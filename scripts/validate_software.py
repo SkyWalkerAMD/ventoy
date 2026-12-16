@@ -597,6 +597,168 @@ class Boundaries(unittest.TestCase):
                     self.assertEqual(txn.call_count, 1)
                     self.assertEqual(client.read_state('last-result.json', {})['packages'][0]['version'], '2')
 
+    def test_auto_update_node_bridge_and_isolation(self):
+        def ver_cmp(a, b, family):
+            def key(v):
+                core = v.split(':', 1)[-1].split('-', 1)[0]
+                return tuple(int(x) for x in core.split('.'))
+            return (key(a) > key(b)) - (key(a) < key(b))
+
+        for family, wanted in [('deb', dict(os='ubuntu', version='24.04', arch='amd64')),
+                               ('rpm', dict(os='rocky', version='9', arch='x86_64'))]:
+            arch = wanted['arch']
+            fmt = lambda v: ('0:' + v + '-1') if family == 'rpm' else (v + '-1')
+            pkg = lambda n, v: dict(name=n, version=fmt(v), arch=arch, target_arch=arch, file='/tmp/' + n + '-' + v)
+            # 1) Missing 0.9.15 bridge: normal package upgrades and persists, node is deferred cleanly.
+            with self.subTest(case='missing-bridge', family=family), tempfile.TemporaryDirectory() as tmp:
+                current = {'fyhoc:' + arch: fmt('1.1.32'), 'fyhocsys-node:' + arch: fmt('0.8.5')}
+                last = dict(status='verified', target=wanted, copy_only_policy=list(client.COPY_ONLY_PACKAGES),
+                            packages=[pkg('fyhoc', '1.1.32'), pkg('fyhocsys-node', '0.8.5')])
+                items = [dict(path='fyhoc_1.2.0.' + family, sha256='a' * 64),
+                         dict(path='fyhocsys-node_1.0.2.' + family, sha256='b' * 64)]
+                meta = {'fyhoc_1.2.0.' + family: pkg('fyhoc', '1.2.0'),
+                        'fyhocsys-node_1.0.2.' + family: pkg('fyhocsys-node', '1.0.2')}
+                seen = []
+                def install(packages, kind, work):
+                    seen.append([(p['name'], p['version']) for p in packages])
+                    for p in packages:
+                        current[p['name'] + ':' + arch] = p['version']
+                    return len(packages)
+                with patch.object(client, 'STATE', tmp), patch.object(client, 'sync_archives'), \
+                     patch.object(client, 'verify_archives'), patch.object(client, 'installed', side_effect=lambda f: dict(current)), \
+                     patch.object(client, 'metadata', side_effect=lambda f, *a: dict(meta[Path(f).name])), \
+                     patch.object(client, 'compare_versions', side_effect=ver_cmp), \
+                     patch.object(client, 'tracked_transaction', side_effect=install):
+                    client.save_report(last)
+                    with self.assertRaisesRegex(RuntimeError, 'bridge version 0.9.15'):
+                        client.auto_update(None, dict(files=items), wanted, family)
+                    self.assertEqual(seen, [[('fyhoc', fmt('1.2.0'))]])
+                    saved = dict((p['name'], p['version']) for p in client.read_state('last-result.json', {})['packages'])
+                    self.assertEqual(saved, {'fyhoc': fmt('1.2.0'), 'fyhocsys-node': fmt('0.8.5')})
+                    self.assertNotIn('file', client.read_state('last-result.json', {})['packages'][0])
+
+            # 2) Bridge 0.9.15 present alongside 1.0.2: auto_update steps 0.8.5 -> 0.9.15 -> 1.0.2.
+            with self.subTest(case='two-step-bridge', family=family), tempfile.TemporaryDirectory() as tmp:
+                current = {'fyhoc:' + arch: fmt('1.2.0'), 'fyhocsys-node:' + arch: fmt('0.8.5')}
+                last = dict(status='verified', target=wanted, copy_only_policy=list(client.COPY_ONLY_PACKAGES),
+                            packages=[pkg('fyhoc', '1.2.0'), pkg('fyhocsys-node', '0.8.5')])
+                items = [dict(path='fyhoc_1.2.0.' + family, sha256='a' * 64),
+                         dict(path='fyhocsys-node_0.9.15.' + family, sha256='c' * 64),
+                         dict(path='fyhocsys-node_1.0.2.' + family, sha256='b' * 64)]
+                meta = {'fyhoc_1.2.0.' + family: pkg('fyhoc', '1.2.0'),
+                        'fyhocsys-node_0.9.15.' + family: pkg('fyhocsys-node', '0.9.15'),
+                        'fyhocsys-node_1.0.2.' + family: pkg('fyhocsys-node', '1.0.2')}
+                seen = []
+                def install(packages, kind, work):
+                    seen.append([(p['name'], p['version']) for p in packages])
+                    for p in packages:
+                        current[p['name'] + ':' + arch] = p['version']
+                    return len(packages)
+                with patch.object(client, 'STATE', tmp), patch.object(client, 'sync_archives'), \
+                     patch.object(client, 'verify_archives'), patch.object(client, 'installed', side_effect=lambda f: dict(current)), \
+                     patch.object(client, 'metadata', side_effect=lambda f, *a: dict(meta[Path(f).name])), \
+                     patch.object(client, 'compare_versions', side_effect=ver_cmp), \
+                     patch.object(client, 'tracked_transaction', side_effect=install):
+                    client.save_report(last)
+                    client.auto_update(None, dict(files=items), wanted, family)
+                    self.assertEqual(seen, [[('fyhocsys-node', fmt('0.9.15'))], [('fyhocsys-node', fmt('1.0.2'))]])
+                    saved = dict((p['name'], p['version']) for p in client.read_state('last-result.json', {})['packages'])
+                    self.assertEqual(saved['fyhocsys-node'], fmt('1.0.2'))
+
+            # 3) Busy node failure during 1.0.1 -> 1.0.2 does not block fyhoc upgrade.
+            with self.subTest(case='busy-node-isolated', family=family), tempfile.TemporaryDirectory() as tmp:
+                current = {'fyhoc:' + arch: fmt('1.1.32'), 'sckocstp-node:' + arch: fmt('1.0.1')}
+                last = dict(status='verified', target=wanted, copy_only_policy=list(client.COPY_ONLY_PACKAGES),
+                            packages=[pkg('fyhoc', '1.1.32'), pkg('sckocstp-node', '1.0.1')])
+                items = [dict(path='fyhoc_1.2.0.' + family, sha256='a' * 64),
+                         dict(path='sckocstp-node_1.0.2.' + family, sha256='b' * 64)]
+                meta = {'fyhoc_1.2.0.' + family: pkg('fyhoc', '1.2.0'),
+                        'sckocstp-node_1.0.2.' + family: pkg('sckocstp-node', '1.0.2')}
+                def install(packages, kind, work):
+                    if packages[0]['name'] == 'sckocstp-node':
+                        raise RuntimeError('node is busy with active batch')
+                    for p in packages:
+                        current[p['name'] + ':' + arch] = p['version']
+                    return len(packages)
+                with patch.object(client, 'STATE', tmp), patch.object(client, 'sync_archives'), \
+                     patch.object(client, 'verify_archives'), patch.object(client, 'installed', side_effect=lambda f: dict(current)), \
+                     patch.object(client, 'metadata', side_effect=lambda f, *a: dict(meta[Path(f).name])), \
+                     patch.object(client, 'compare_versions', side_effect=ver_cmp), \
+                     patch.object(client, 'tracked_transaction', side_effect=install):
+                    client.save_report(last)
+                    with self.assertRaisesRegex(RuntimeError, 'busy with active batch'):
+                        client.auto_update(None, dict(files=items), wanted, family)
+                    saved = dict((p['name'], p['version']) for p in client.read_state('last-result.json', {})['packages'])
+                    self.assertEqual(saved, {'fyhoc': fmt('1.2.0'), 'sckocstp-node': fmt('1.0.1')})
+
+        # 4) --software fresh install goes straight to 1.0.2 even when 0.9.15 is present;
+        #    upgrade from 0.8.5 steps through 0.9.15 first.
+        wanted = dict(os='ubuntu', version='24.04', arch='amd64')
+        items = [dict(path='fyhocsys-node_0.9.15-1_amd64.deb', size=10, sha256='c' * 64),
+                 dict(path='fyhocsys-node_1.0.2-1_amd64.deb', size=10, sha256='b' * 64)]
+        group = dict(id='auto/ubuntu/24.04/amd64/default', files=items, **wanted)
+        manifest = dict(schema=1, target=wanted, group=group)
+        meta = {'fyhocsys-node_0.9.15-1_amd64.deb': dict(name='fyhocsys-node', version='0.9.15-1', arch='amd64', target_arch='amd64', file='/tmp/0915'),
+                'fyhocsys-node_1.0.2-1_amd64.deb': dict(name='fyhocsys-node', version='1.0.2-1', arch='amd64', target_arch='amd64', file='/tmp/102')}
+        for initial, expected_steps in [({}, [[('fyhocsys-node', '1.0.2-1')]]),
+                                        ({'fyhocsys-node:amd64': '0.8.5-1'}, [[('fyhocsys-node', '0.9.15-1')], [('fyhocsys-node', '1.0.2-1')]])]:
+            with self.subTest(software_initial=bool(initial)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'software-client.json').write_text('{"enabled":true}')
+                current = dict(initial)
+                seen = []
+                class FakeClient:
+                    def __init__(self, config): pass
+                    def manifest(self, target): return manifest
+                def install(packages, kind, work):
+                    seen.append([(p['name'], p['version']) for p in packages])
+                    for p in packages:
+                        current[p['name'] + ':amd64'] = p['version']
+                    return len(packages)
+                with patch.object(client, 'HERE', str(root)), patch.object(client, 'STATE', str(root / 'state')), \
+                     patch.object(client, 'ARCHIVES', str(root / 'files')), patch.object(client, 'Client', FakeClient), \
+                     patch.object(client, 'target', return_value=wanted), patch.object(client, 'sync_archives'), \
+                     patch.object(client, 'verify_archives'), patch.object(client, 'installed', side_effect=lambda f: dict(current)), \
+                     patch.object(client, 'metadata', side_effect=lambda f, *a: dict(meta[Path(f).name])), \
+                     patch.object(client, 'compare_versions', side_effect=ver_cmp), \
+                     patch.object(client, 'tracked_transaction', side_effect=install):
+                    client.execute('--software')
+                    self.assertEqual(seen, expected_steps)
+        # 5) --software upgrade from 0.8.5 without 0.9.15 bridge fails cleanly before transaction.
+        no_bridge_manifest = dict(schema=1, target=wanted, group=dict(id='auto/ubuntu/24.04/amd64/default', files=[items[1]], **wanted))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'software-client.json').write_text('{"enabled":true}')
+            class FakeNoBridge:
+                def __init__(self, config): pass
+                def manifest(self, target): return no_bridge_manifest
+            with patch.object(client, 'HERE', str(root)), patch.object(client, 'STATE', str(root / 'state')), \
+                 patch.object(client, 'ARCHIVES', str(root / 'files')), patch.object(client, 'Client', FakeNoBridge), \
+                 patch.object(client, 'target', return_value=wanted), patch.object(client, 'sync_archives'), \
+                 patch.object(client, 'verify_archives'), patch.object(client, 'installed', return_value={'fyhocsys-node:amd64': '0.8.5-1'}), \
+                 patch.object(client, 'metadata', side_effect=lambda f, *a: dict(meta[Path(f).name])), \
+                 patch.object(client, 'compare_versions', side_effect=ver_cmp), \
+                 patch.object(client, 'tracked_transaction', side_effect=AssertionError('must not invoke transaction without bridge')):
+                with self.assertRaisesRegex(RuntimeError, 'requires bridge version 0.9.15'):
+                    client.execute('--software')
+
+        # 6) Version info edge cases (+hotfix, ~rc1, epoch) and RPM %prein clean abort.
+        self.assertFalse(client.needs_node_bridge('fyhocsys-node', '1.0.1+hotfix1-1', '1.0.2-1'))
+        self.assertFalse(client.needs_node_bridge('fyhocsys-node', '1.0.0~rc1-1', '1.0.2-1'))
+        self.assertTrue(client.needs_node_bridge('fyhocsys-node', '0.8.5-1', '1:1.0.2-1'))
+        self.assertTrue(client.needs_node_bridge('fyhocsys-node', '1:0.8.5-1', '1.0.2-1'))
+        before_rpm = {'fyhocsys-node:x86_64': '0:1.0.1-1'}
+        for pre_err in ('error: %prein(fyhocsys-node-1.0.2-1.x86_64) scriptlet failed, exit status 1',
+                        'Error in PREIN scriptlet in rpm package fyhocsys-node'):
+            with self.subTest(pre_err=pre_err), tempfile.TemporaryDirectory() as tmp, \
+                 patch.object(client, 'STATE', tmp), patch.object(client, 'installed', return_value=before_rpm):
+                err = RuntimeError('rpm failed'); err.output = pre_err
+                with patch.object(client, 'run', side_effect=err):
+                    with self.assertRaisesRegex(RuntimeError, 'pre-install script rejected'):
+                        client.run_rpm_transaction(['rpm', '-Uv', 'fyhocsys-node-1.0.2-1.x86_64.rpm'], before=before_rpm)
+                self.assertFalse((Path(tmp) / 'rpm-scriptlet-failures.json').exists())
+                client.check_rpm_scriptlets(before_rpm)
+
     def test_sync_tools_only(self):
         wanted = dict(os='ubuntu', version='22.04', arch='amd64')
         items = [dict(path=name, size=1, sha256='a'*64) for name in

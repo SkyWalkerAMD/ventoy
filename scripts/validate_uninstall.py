@@ -201,6 +201,125 @@ class Removal(unittest.TestCase):
             self.remove(self.args)
         self.assertEqual(self.log, [])
 
+    def test_node_native_uninstall_purge_and_guard(self):
+        (self.state/'configured').touch()
+        self.packages = {'fyhocsys-node:amd64': '1.0.2-1', 'fyhoc:amd64': '1.2.0-1'}
+        software.save_json({'fyhocsys-node:amd64': '1.0.2-1', 'fyhoc:amd64': '1.2.0-1'}, 'installed-by-setup.json')
+        node_bin = self.put('usr/bin/fyhocsys-node')
+        conn = self.put('etc/fyhocsys/node/connection.json')
+        software.remember_files([str(conn)])
+        service_active = [True]
+        def fake_run(cmd, echo=False):
+            self.log.append(cmd)
+            if cmd == [str(node_bin), 'uninstall', '--help']:
+                return 'usage: fyhocsys-node uninstall [--purge] [--dry-run] [--yes]\n'
+            if cmd == [str(node_bin), 'uninstall', '--purge', '--yes']:
+                service_active[0] = False
+                self.packages.pop('fyhocsys-node:amd64', None)
+                node_bin.unlink()
+                conn.unlink()
+                return 'fyhocsys node package, configured data and selected backups removed.\n'
+            if cmd[:2] == ['dpkg', '--purge']:
+                if 'fyhocsys-node:amd64' in cmd and service_active[0]:
+                    raise RuntimeError('Stop this fyhocsys service before changing its package; data retained.')
+                for spec in cmd[2:]:
+                    self.packages.pop(spec, None)
+            return ''
+        with patch.object(software, 'run', fake_run), \
+             patch.dict(sys.modules, {'fyhoc_unlock': SimpleNamespace(trusted_binary=lambda name: str(self.root/'usr/bin'/name))}):
+            self.args.dry_run = True
+            self.remove(self.args)
+            self.assertIn('COMMAND: ' + str(node_bin) + ' uninstall --purge --yes', self.out.getvalue())
+            self.assertTrue(service_active[0] and node_bin.exists())
+            self.args.dry_run = False
+            self.remove(self.args)
+        self.assertFalse(service_active[0] or node_bin.exists() or conn.exists() or self.packages)
+        self.assertIn([str(node_bin), 'uninstall', '--purge', '--yes'], self.log)
+        self.assertNotIn(['dpkg', '--purge', 'fyhoc:amd64', 'fyhocsys-node:amd64'], self.log)
+        self.assertIn(['dpkg', '--purge', 'fyhoc:amd64'], self.log)
+
+    def test_node_legacy_stop_before_purge_and_edited_config_protection(self):
+        (self.state/'configured').touch()
+        self.packages = {'fyhocsys-node:amd64': '0.8.5-1', 'sckocstp-node:amd64': '1.0.2-1'}
+        software.save_json(dict(self.packages), 'installed-by-setup.json')
+        legacy_bin = self.put('usr/bin/fyhocsys-node')
+        modern_bin = self.put('usr/bin/sckocstp-node')
+        self.put('usr/lib/systemd/system/fyhocsys-node.service')
+        self.put('usr/lib/systemd/system/sckocstp-node.service')
+        legacy_conn = self.put('etc/fyhocsys/node/connection.json')
+        edited_conn = self.put('etc/sckocstp/node/connection.json')
+        software.remember_files([str(legacy_conn), str(edited_conn)])
+        edited_conn.write_bytes(b'operator-edited')
+        active = {'fyhocsys-node.service': True, 'sckocstp-node.service': True}
+        def fake_run(cmd, echo=False):
+            self.log.append(cmd)
+            if cmd == [str(legacy_bin), 'uninstall', '--help']:
+                raise RuntimeError('unknown command')
+            if cmd == [str(modern_bin), 'uninstall', '--help']:
+                return 'usage: sckocstp-node uninstall [--purge] [--dry-run] [--yes]\n'
+            if cmd[:2] == ['systemctl', 'stop'] and cmd[2] in active:
+                active[cmd[2]] = False
+            if cmd[:2] == ['dpkg', '--purge']:
+                for pkg in ('fyhocsys-node', 'sckocstp-node'):
+                    if pkg + ':amd64' in cmd and active[pkg + '.service']:
+                        raise RuntimeError('Stop this service before changing its package')
+                self.packages.clear()
+            return ''
+        with patch.object(software, 'run', fake_run), \
+             patch.dict(sys.modules, {'fyhoc_unlock': SimpleNamespace(trusted_binary=lambda name: str(self.root/'usr/bin'/name))}):
+            self.remove(self.args)
+        self.assertIn(['systemctl', 'stop', 'fyhocsys-node.service'], self.log)
+        self.assertIn(['systemctl', 'stop', 'sckocstp-node.service'], self.log)
+        self.assertNotIn([str(modern_bin), 'uninstall', '--purge', '--yes'], self.log)
+        self.assertFalse(legacy_conn.exists())
+        self.assertTrue(edited_conn.exists())
+
+    def test_node_resume_unfinished_plan(self):
+        # Resume must work even when the DEB/RPM package is already absent from
+        # the package database after an interrupted native uninstall.
+        (self.state/'configured').touch()
+        self.packages = {}
+        software.save_json({'fyhocsys-node:amd64': '1.0.2-1'}, 'installed-by-setup.json')
+        plan = self.put('var/lib/fyhocsys-uninstall/node/plan.json', b'{"phase":"purging-data"}')
+        resume_bin = self.put('var/lib/fyhocsys-uninstall/node/resume-bin')
+        def fake_run(cmd, echo=False):
+            self.log.append(cmd)
+            if cmd == [str(resume_bin), 'uninstall', '--resume', '--yes']:
+                plan.unlink()
+            return ''
+        with patch.object(software, 'run', fake_run), \
+             patch.dict(self.u, {'trusted_file': lambda p: p}):
+            self.remove(self.args)
+        self.assertIn([str(resume_bin), 'uninstall', '--resume', '--yes'], self.log)
+        self.assertFalse(plan.exists())
+
+    def test_node_fallback_skips_absent_systemd_unit(self):
+        (self.state/'configured').touch()
+        self.packages = {'fyhocsys-node:amd64': '0.8.5-1'}
+        software.save_json(dict(self.packages), 'installed-by-setup.json')
+        def fake_run(cmd, echo=False):
+            self.log.append(cmd)
+            if cmd[:3] == ['systemctl', 'show', '-p']:
+                return 'LoadState=not-found\n'
+            if cmd[:2] == ['dpkg', '--purge']:
+                self.packages.clear()
+            return ''
+        with patch.object(software, 'run', fake_run):
+            self.remove(self.args)
+        self.assertNotIn(['systemctl', 'stop', 'fyhocsys-node.service'], self.log)
+        self.assertFalse(self.packages)
+
+    def test_retained_node_preserves_connection(self):
+        (self.state/'configured').touch()
+        self.packages = {'fyhocsys-node:amd64': '1.0.2-1'}
+        software.save_json({'fyhocsys-node:amd64': '1.0.1-1'}, 'installed-by-setup.json')
+        conn = self.put('etc/fyhocsys/node/connection.json')
+        software.remember_files([str(conn)])
+        self.remove(self.args)
+        self.assertTrue(conn.exists())
+        self.assertIn('(node package retained)', self.out.getvalue())
+        self.assertFalse(any(cmd[0] in ('systemctl', 'dpkg', 'rpm') or 'fyhocsys-node' in ' '.join(cmd) for cmd in self.log))
+
 
 if __name__ == '__main__':
     unittest.main()

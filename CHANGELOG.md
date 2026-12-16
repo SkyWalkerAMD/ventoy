@@ -1,5 +1,12 @@
 # 开发记录
 
+## 0.3.0-alpha.76 — 2026-12-16
+
+- Uninstalling setup-managed `fyhocsys-node` / `sckocstp-node` packages now invokes each node's official `uninstall --purge --yes` (or `resume-bin uninstall --resume --yes` when resuming an interrupted removal, even after the package entry is already gone), preventing active-service `prerm`/`%preun` guard failures and preventing residual orphan state from blocking `1.0.x` reinstalls. Older node versions or operator-modified `connection.json` files stop/disable the unit before package removal when present, and retained/externally-upgraded node packages keep their connection files intact.
+- Preserve mixed-case administrator persistent hostnames in `/etc/hostname` when only the runtime name differs (such as after `hostnamectl set-hostname --static NAME`), aligning the transient hostname via `hostnamectl --transient set-hostname` without lowercasing or rewriting `/etc/hostname`, rejecting multi-line/invalid `/etc/hostname`, and showing both runtime and static names on `--check` failure.
+- Apply the official systemd OSC 3008 tmpfiles mask (`/etc/tmpfiles.d/20-systemd-osc-context.conf -> /dev/null`) across all automatic PXE Linux installation templates (`user-data`, `kickstart.cfg`, `debian-late.sh` / Ubiquity) as well as manual setup, ensuring `/etc/tmpfiles.d` is created with mode `0755` and checking both `/usr/lib/tmpfiles.d` and `/lib/tmpfiles.d`.
+- Isolate `fyhocsys-node` / `sckocstp-node` upgrades in daily `--auto-update` so busy workloads, hostname mismatches or a missing `0.9.15` bridge package never block unrelated packages from upgrading; automatically step `< 0.9.15 -> 0.9.15 -> 1.0.x` when `0.9.15` is present in center tools; avoid poisoning `rpm-scriptlet-failures.json` on clean `%pre`/`%prein` aborts that leave the RPM database unchanged.
+
 ## 0.3.0-alpha.75 — 2026-12-16
 
 - Disable the systemd OSC 3008 profile through its tmpfiles mask and retire the unmodified alpha.74 workaround.

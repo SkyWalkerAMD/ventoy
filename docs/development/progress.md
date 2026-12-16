@@ -1,5 +1,13 @@
 # Ventoy Center 当前进度
 
+## 2026-12-16 · alpha.76
+
+- **节点卸载与 1.0.x 兼容**：`uninstall.py` 接入 `fyhocsys-node` / `sckocstp-node` 官方 `uninstall --purge --yes`（含中断后包已删场景的 `resume-bin uninstall --resume --yes` 恢复），解决活跃节点服务触发包 `prerm`/`%preun` 守卫失败及残留孤儿状态阻断 `1.0.x` 重装的问题；旧版节点或人工改过的 `connection.json` 仅在单元存在时先停服再卸包；外部升级保留的节点包不再误删其 `connection.json`。
+- **主机名 `--static` 与大小写保留**：`install.sh` 在仅运行名与 `/etc/hostname` 不一致时通过 `hostnamectl --transient set-hostname` 对齐并原样保留管理员大小写，拒绝多行/非法 `/etc/hostname`，并在 `--check` 失败时同时输出 `runtime` 与 `static`。
+- **PXE 自动装机 OSC 3008 官方屏蔽**：`user-data`、`kickstart.cfg`、`debian-late.sh`（及 Ubiquity）同步补齐 `/etc/tmpfiles.d/20-systemd-osc-context.conf -> /dev/null` 官方屏蔽，修复 `umask 077` 下 `/etc/tmpfiles.d` 目录权限为 `0755`，并同时检查 `/usr/lib/tmpfiles.d` 与 `/lib/tmpfiles.d`。注：systemd `pam_systemd.so` 在 `sudo`/`su` TTY 会话时的 `type=session` 序列不受 tmpfiles 规则控制，需客户端升级（如 SecureCRT ≥ 9.7 或换 Windows Terminal）。
+- **每日自动更新与 0.9.15 过渡桥接**：`software.py` 将 `fyhocsys-node`/`sckocstp-node` 升级与普通包隔离，支持 `< 0.9.15 -> 0.9.15 -> 1.0.x` 两段式自动桥接，修复 RPM `%pre`/`%prein` 干净拒升误写 `rpm-scriptlet-failures.json` 及 Python 2.7 `LC_ALL=C` 非 ASCII 编码异常。
+- **验证**：Linux 隔离环境通过 `go vet`、`go test -count=1 ./...`、软件 25 项、卸载 14 项、升级 20 项、操作 50 项、节点接入 11 项、主机名/预载/安装支持及 500 份渲染模板检查，7 项新增守卫变异验证全部通过，独立只读红队审计问题已清零。
+
 ## 2026-12-16 · alpha.75
 
 在线完整配置后启用每日软件检查，首次在定时器启动 30 分钟后运行。仅升级已验证且仍安装的中心 RPM、DEB，不恢复被管理员移除的软件。旧节点需执行一次 `sudo bash /root/ventoy-linux-setup.run --upgrade --keep-passwords`。仅下载脚本不会安装定时器。已改为屏蔽 systemd 生成 OSC 3008 链接的规则，迁移未改动的旧兼容脚本。

@@ -198,8 +198,10 @@ esac''',
             '/opt/ventoy-manual': str(self.root / 'opt/ventoy-manual'),
             '/usr/share/ventoy-setup': str(self.root / 'share/ventoy-setup'),
             '/usr/lib/tmpfiles.d': str(self.root / 'vendor-tmpfiles'),
+            '/lib/tmpfiles.d': str(self.root / 'vendor-lib-tmpfiles'),
             '/etc/tmpfiles.d': str(self.root / 'tmpfiles'),
             '/usr/lib*/systemd/profile.d': str(self.root / 'vendor-profile'),
+            '/lib*/systemd/profile.d': str(self.root / 'vendor-lib-profile'),
             '/etc/profile.d': str(self.root / 'profile.d'),
             '/etc/systemd/system': str(self.root / 'systemd'),
         }.items():
@@ -281,12 +283,22 @@ esac
             self.assertFalse(link.is_symlink() or old.exists())
             self.assertEqual(vendor.read_text(), 'vendor')
             self.assertEqual(os.readlink(self.root/'tmpfiles/20-systemd-osc-context.conf'), '/dev/null')
+            self.assertEqual((self.root/'tmpfiles').stat().st_mode & 0o777, 0o755)
         link.write_text('local')
         old.write_text('custom')
         result = self.resume('--apply', '--offline')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(link.read_text(), 'local')
         self.assertEqual(old.read_text(), 'custom')
+        # Also detect non-usrmerge /lib/tmpfiles.d vendor file when symlink is absent.
+        (self.root/'tmpfiles/20-systemd-osc-context.conf').unlink()
+        link.unlink()
+        lib_vendor = self.root/'vendor-lib-tmpfiles/20-systemd-osc-context.conf'
+        lib_vendor.parent.mkdir(parents=True, exist_ok=True)
+        lib_vendor.write_text('L /etc/profile.d/80-systemd-osc-context.sh\n')
+        result = self.resume('--apply', '--offline')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(os.readlink(self.root/'tmpfiles/20-systemd-osc-context.conf'), '/dev/null')
 
     def test_full_apply_replaces_installed_payload_and_service_retaining_passwords(self):
         for version in ('new', 'next'):

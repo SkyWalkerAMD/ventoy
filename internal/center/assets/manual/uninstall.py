@@ -96,6 +96,15 @@ TUNERS = ('sckoct', 'sckoctp', 'fyhoct')
 PRODUCTS = set(MONITORS + TUNERS + (
     'sckoc-pub', 'sckoc-fyh', 'sckoct-pub', 'sckoct-pub-suite',
     'sckoct-fyh', 'sckoct-suite', 'sckoct-fyh-suite'))
+NODE_PROGRAMS = ('fyhocsys', 'sckocstp')
+NODE_CONNECTIONS = {
+    'fyhocsys': '/etc/fyhocsys/node/connection.json',
+    'sckocstp': '/etc/sckocstp/node/connection.json',
+}
+NODE_UNINSTALL_DIRS = {
+    'fyhocsys': '/var/lib/fyhocsys-uninstall/node',
+    'sckocstp': '/var/lib/sckocstp-uninstall/node',
+}
 # OSC compatibility is a persistent terminal preference, independent of setup.
 OSC_PROFILE = '/etc/tmpfiles.d/20-systemd-osc-context.conf'
 HOOKS = ('/etc/profile.d/ventoy-setup-completion.sh',
@@ -189,7 +198,7 @@ def runner_files(runner):
     return files
 
 
-def managed_files(full, runner, active=True):
+def managed_files(full, runner, active=True, retained_nodes=()):
     files, folders, known = payload_files() if full else ({}, set(), {})
     files.update(runner_files(runner))
     if not active:
@@ -197,7 +206,8 @@ def managed_files(full, runner, active=True):
     receipts = software.read_state('setup-files.json', {})
     candidates = [UNITS + 'ventoy-fyhoc-unlock.service', '/etc/ventoy-center/fyhoc-unlock.key',
                   '/usr/local/lib/ventoy-center/fyhoc_unlock.py',
-                  '/etc/fyhocsys/node/connection.json', '/etc/sckocstp/node/connection.json']
+                  NODE_CONNECTIONS['fyhocsys'], NODE_CONNECTIONS['sckocstp']]
+    retained_connections = set(NODE_CONNECTIONS[p] for p in retained_nodes if p in NODE_CONNECTIONS)
     report = software.read_state('last-result.json', {})
     if report.get('fyhoc_unlock') and regular(candidates[0]) and regular(candidates[1]):
         # Legacy releases wrote no receipts. Require the exact generated unit
@@ -252,6 +262,10 @@ def managed_files(full, runner, active=True):
     for path in candidates:
         if not os.path.lexists(path):
             continue
+        if path in retained_connections:
+            print('PRESERVED_FILE: %s (node package retained)' % path)
+            leftovers.append(path)
+            continue
         name = os.path.basename(path)
         src = os.path.join(software.HERE, name)
         if regular(path):
@@ -275,6 +289,87 @@ def product_commands():
             else:
                 result.append([binary, 'uninstall', '--purge'])
     return result
+
+
+def trusted_file(path):
+    real = os.path.realpath(path)
+    if real != path:
+        raise RuntimeError('Untrusted symlink executable: ' + path)
+    st = os.stat(real)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022 or not os.access(real, os.X_OK):
+        raise RuntimeError('Executable is not root-owned and protected: ' + path)
+    directory = os.path.dirname(real)
+    while directory != '/':
+        st = os.stat(directory)
+        if st.st_uid != 0 or st.st_mode & 0o022:
+            raise RuntimeError('Executable directory is not protected: ' + directory)
+        directory = os.path.dirname(directory)
+    return real
+
+
+def node_supports_native_uninstall(binary):
+    try:
+        help_text = software.run([binary, 'uninstall', '--help'])
+    except (RuntimeError, OSError):
+        return False
+    return '--purge' in help_text and '--yes' in help_text
+
+
+def node_unit_present(unit):
+    for directory in ('/etc/systemd/system', '/usr/lib/systemd/system', '/lib/systemd/system', '/run/systemd/system'):
+        if os.path.lexists(os.path.join(directory, unit)):
+            return True
+    try:
+        output = software.run(['systemctl', 'show', '-p', 'LoadState', unit])
+    except (RuntimeError, OSError):
+        return False
+    return bool(output) and 'LoadState=not-found' not in output
+
+
+def owned_node_programs(wanted, include_legacy, retained_nodes):
+    owned = software.read_state('installed-by-setup.json', {})
+    names = set(k.split(':', 1)[0] for k in owned)
+    if include_legacy:
+        report = software.read_state('last-result.json', {})
+        if report.get('target') == wanted:
+            names.update(p['name'] for p in report.get('packages', []))
+    return set(p for p in NODE_PROGRAMS if (p + '-node') in names and p not in retained_nodes)
+
+
+def node_commands(managed_names, leftovers, resume_programs=()):
+    commands, native_purges = [], []
+    leftover_set = set(leftovers)
+    resume_set = set(resume_programs)
+    for program in NODE_PROGRAMS:
+        pkg = program + '-node'
+        conn_preserved = NODE_CONNECTIONS[program] in leftover_set
+        uninstall_dir = NODE_UNINSTALL_DIRS[program]
+        plan_path = os.path.join(uninstall_dir, 'plan.json')
+        resume_path = os.path.join(uninstall_dir, 'resume-bin')
+        if (pkg in managed_names or program in resume_set) and not conn_preserved and os.path.lexists(plan_path):
+            if not os.path.lexists(resume_path):
+                raise RuntimeError('Unfinished node uninstall plan without resume-bin: ' + plan_path)
+            commands.append([trusted_file(resume_path), 'uninstall', '--resume', '--yes'])
+            native_purges.append(program)
+            continue
+        if pkg not in managed_names:
+            continue
+        if not conn_preserved and any(os.path.exists(os.path.join(d, pkg))
+                                      for d in ('/usr/bin', '/usr/local/bin', '/usr/sbin', '/usr/local/sbin')):
+            from fyhoc_unlock import trusted_binary
+            binary = trusted_binary(pkg)
+            if node_supports_native_uninstall(binary):
+                commands.append([binary, 'uninstall', '--purge', '--yes'])
+                native_purges.append(program)
+                continue
+        # Older node packages without native uninstall, or hosts with an
+        # operator-edited connection.json, still require stopping the service
+        # before dpkg/rpm removal so the package guard does not abort.
+        unit = pkg + '.service'
+        if node_unit_present(unit):
+            commands.append(['systemctl', 'stop', unit])
+            commands.append(['systemctl', 'disable', unit])
+    return commands, native_purges
 
 
 def driver_commands():
@@ -323,10 +418,16 @@ def uninstall(args):
             else:
                 packages.append((name, arch))
     archives = managed_archives()
-    files, folders, leftovers = managed_files(full, args.runner, active)
     managed_names = set(name for name, arch in packages)
+    retained_nodes = set(
+        program for program in NODE_PROGRAMS
+        if any(k.split(':', 1)[0] == program + '-node' for k in current)
+        and (program + '-node') not in managed_names)
+    files, folders, leftovers = managed_files(full, args.runner, active, retained_nodes=retained_nodes)
     products = full or bool(managed_names.intersection(PRODUCTS))
     commands = product_commands() if products else []
+    resume_nodes = owned_node_programs(wanted, args.include_legacy_packages, retained_nodes) if active else set()
+    node_cmds, native_node_purges = node_commands(managed_names, leftovers, resume_programs=resume_nodes) if active else ([], [])
     drivers = driver_commands() if full else []
     print('Scope: ' + ('full setup' if full else 'software' if active else 'downloads only'))
     print('Preserve SSH, accounts, network, kernel policy, hostname and /etc/hosts.')
@@ -340,7 +441,7 @@ def uninstall(args):
         print('WARNING: E610 rollback may remove connectivity after reboot. Confirm console or alternate NIC access.')
     elif full and os.path.isdir('/var/lib/e610-ixgbe'):
         print('PRESERVED_DRIVER: no setup receipt for existing E610 driver. Verify ownership before rollback.')
-    for cmd in commands + drivers:
+    for cmd in commands + node_cmds + drivers:
         print('COMMAND: ' + ' '.join(cmd))
     for name, arch in packages:
         print('PURGE: %s:%s' % (name, arch))
@@ -367,13 +468,18 @@ def uninstall(args):
         return
     if full and driver_commands() != drivers:
         raise RuntimeError('E610 installation record changed during confirmation')
-    if active and (software.installed(family) != current or (products and product_commands() != commands)):
+    if active and (software.installed(family) != current or (products and product_commands() != commands) or
+                   node_commands(managed_names, leftovers, resume_programs=resume_nodes)[0] != node_cmds):
         raise RuntimeError('Installed software changed during confirmation. Retry uninstall.')
+    for program in native_node_purges:
+        conn_path = NODE_CONNECTIONS[program]
+        if conn_path not in files and os.path.lexists(conn_path):
+            raise RuntimeError('Node configuration appeared during confirmation. Retry uninstall: ' + conn_path)
     for path, sha in files.items():
         if not regular(path) or digest(path) != sha:
             raise RuntimeError('File changed during confirmation: ' + path)
     # Complete the fallible product/package phase before deleting recovery data.
-    # Suite uninstallers can remove their own package; recompute remaining specs.
+    # Suite and node uninstallers can remove their own package; recompute remaining specs.
     if full:
         marker = os.path.join(STATE, 'uninstalling')
         if not regular(marker):
@@ -381,6 +487,9 @@ def uninstall(args):
     for cmd in commands:
         software.run(cmd, echo=True)
         print('PRODUCT_ACTION_VERIFIED: ' + ' '.join(cmd))
+    for cmd in node_cmds:
+        software.run(cmd, echo=True)
+        print('NODE_ACTION_VERIFIED: ' + ' '.join(cmd))
     if packages:
         remaining = software.installed(family)
         todo = []
@@ -401,6 +510,13 @@ def uninstall(args):
         remaining = product_commands()
         if remaining:
             raise RuntimeError('Unmanaged product binaries remain: ' + ', '.join(c[0] for c in remaining))
+    for program in native_node_purges:
+        pkg = program + '-node'
+        if any(os.path.exists(os.path.join(d, pkg)) for d in ('/usr/bin', '/usr/local/bin', '/usr/sbin', '/usr/local/sbin')):
+            raise RuntimeError('Node binary remains after native uninstall: ' + pkg)
+        plan_path = os.path.join(NODE_UNINSTALL_DIRS[program], 'plan.json')
+        if os.path.lexists(plan_path):
+            raise RuntimeError('Unfinished node uninstall plan remains: ' + plan_path)
     for cmd in drivers:
         software.run(cmd, echo=True)
         print('E610_ROLLED_BACK: reboot required. No live module was unloaded.')

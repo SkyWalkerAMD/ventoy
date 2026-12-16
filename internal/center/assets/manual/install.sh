@@ -303,7 +303,7 @@ if [[ $mode == --apply ]]; then
     if [[ -n "$name" ]]; then
         # Only retry this request while the original static name is still current.
         rm -f -- "$state/hostname-pending"
-        cat /etc/hostname > "$state/hostname-before-request"
+        { tr -d '\r' < /etc/hostname > "$state/hostname-before-request"; } 2>/dev/null || : > "$state/hostname-before-request"
         printf '%s\n' "$name" > "$state/hostname-pending"
     else
         # A new invocation choosing to keep the name cancels an unfinished
@@ -318,14 +318,16 @@ if [[ $mode == --apply ]]; then
     mask=/etc/tmpfiles.d/20-systemd-osc-context.conf
     old=/etc/profile.d/90-ventoy-osc-context.sh
     if [[ ! -L ${osc%/*} && ! -L ${mask%/*} ]]; then
-        if [[ -L $osc || -f /usr/lib/tmpfiles.d/20-systemd-osc-context.conf ]]; then
+        if [[ -L $osc || -f /usr/lib/tmpfiles.d/20-systemd-osc-context.conf || -f /lib/tmpfiles.d/20-systemd-osc-context.conf ]]; then
             if [[ ! -e $mask && ! -L $mask ]]; then
-                mkdir -p "${mask%/*}"
+                [[ -d ${mask%/*} ]] || install -d -m 0755 "${mask%/*}"
                 ln -s /dev/null "$mask"
             fi
-            if [[ -L $osc && $(readlink -f "$mask") == /dev/null &&
-                  $(readlink -f "$osc") == /usr/lib*/systemd/profile.d/80-systemd-osc-context.sh ]]; then
-                rm -- "$osc"
+            if [[ -L $osc && $(readlink -f "$mask") == /dev/null ]]; then
+                case "$(readlink -f "$osc")" in
+                    /usr/lib*/systemd/profile.d/80-systemd-osc-context.sh|/lib*/systemd/profile.d/80-systemd-osc-context.sh)
+                        rm -- "$osc" ;;
+                esac
             fi
             if [[ -e $osc || -L $osc || $(readlink -f "$mask") != /dev/null ]]; then
                 echo "OSC: existing local profile or tmpfiles override retained; inspect $osc and $mask." >&2
@@ -443,25 +445,41 @@ if [[ $mode == --resume ]]; then
     # hostname is an observation only; setup and boot recovery must not undo a
     # later hostnamectl/safe-server-init change, even after an earlier failure.
     setup_stage 'hostname and persistence'
-    name=$(cat /etc/hostname)
+    name=$({ tr -d '\r' < /etc/hostname; } 2>/dev/null || true)
+    explicit_hostname=0
     if [[ -f "$state/hostname-pending" ]]; then
-        requested=$(cat "$state/hostname-pending")
-        if [[ -f "$state/hostname-before-request" && "$name" != "$(cat "$state/hostname-before-request")" &&
+        requested=$({ tr -d '\r' < "$state/hostname-pending"; } 2>/dev/null || true)
+        if [[ -f "$state/hostname-before-request" && "$name" != "$({ tr -d '\r' < "$state/hostname-before-request"; } 2>/dev/null || true)" &&
               "${name,,}" != "${requested,,}" ]]; then
             echo 'Static hostname changed since setup was requested. Keeping the administrator change.'
             rm -f -- "$state/hostname-pending" "$state/hostname-before-request"
         else
             name=$requested
+            explicit_hostname=1
         fi
     fi
-    case "${name,,}" in ''|localhost|localhost.localdomain) name=linux-$(cut -c1-8 /etc/machine-id);; esac
-    if [[ -f "$state/hostname-pending" || $(cat /etc/hostname) != "$name" || $(hostname) != "$name" ]]; then
+    case "${name,,}" in ''|localhost|localhost.localdomain)
+        name=linux-$(cut -c1-8 /etc/machine-id)
+        explicit_hostname=1;;
+    esac
+    if ((explicit_hostname)) || [[ $({ tr -d '\r' < /etc/hostname; } 2>/dev/null || true) != "$name" ]]; then
         name=${name,,}
         bash "$here/safe-server-init.sh" hostname "$name" --update-hosts
-        [[ $(hostname) == "$name" && $(cat /etc/hostname) == "$name" ]] || die 'Requested hostname was not applied; node enrollment cannot run.'
+        [[ $(hostname) == "$name" && $({ tr -d '\r' < /etc/hostname; } 2>/dev/null || true) == "$name" ]] || die 'Requested hostname was not applied; node enrollment cannot run.'
+    elif [[ $(hostname) != "$name" ]]; then
+        # Preserve the administrator's exact persistent hostname (including case)
+        # when only the runtime name differs (for example after `hostnamectl set-hostname --static`).
+        [[ -n $name && $name != *$'\n'* && ${#name} -le 64 && $name != .* && $name != *. && $name != *..* && ! $name =~ ^[0-9.]+$ ]] || die "Invalid persistent hostname in /etc/hostname: $name"
+        IFS=. read -r -a _vc_labels <<< "$name"
+        for _vc_label in "${_vc_labels[@]}"; do
+            [[ ${#_vc_label} -le 63 && $_vc_label =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]] || die "Invalid persistent hostname in /etc/hostname: $name"
+        done
+        hostnamectl --transient set-hostname "$name" || die "Failed to align runtime hostname with /etc/hostname: $name"
+        [[ $(hostname) == "$name" && $({ tr -d '\r' < /etc/hostname; } 2>/dev/null || true) == "$name" ]] || die 'Runtime hostname could not be aligned with /etc/hostname; node enrollment cannot run.'
+        printf 'Runtime hostname aligned with persistent /etc/hostname: %s\n' "$name"
     fi
-    [[ $(hostname) == "$(cat /etc/hostname)" ]] || die 'Hostname verification failed.'
-    cat /etc/hostname > "$state/hostname"
+    [[ $(hostname) == "$({ tr -d '\r' < /etc/hostname; } 2>/dev/null || true)" ]] || die 'Hostname verification failed.'
+    printf '%s\n' "$name" > "$state/hostname"
     # Consume only after the name was applied and verified. Retire the legacy
     # sticky request as well, without using it as a source for a new name.
     rm -f -- "$state/hostname-pending" "$state/hostname-before-request" "$state/hostname-request"
@@ -516,7 +534,7 @@ fi
 setup_stage 'system verification'
 write_setup_status "$state/system-check-status" "running $(date -Is)"
 [[ -f "$state/configured" ]] || die 'Initial configuration has not completed.'
-[[ -s /etc/hostname && $(hostname) == "$(cat /etc/hostname)" ]] || die 'Hostname verification failed.'
+[[ -s /etc/hostname && $(hostname) == "$({ tr -d '\r' < /etc/hostname; } 2>/dev/null || true)" ]] || die "Hostname verification failed (runtime=$(hostname 2>/dev/null || echo unknown), static=$({ tr -d '\r' < /etc/hostname; } 2>/dev/null || echo missing); run hostnamectl set-hostname without --static or reboot)."
 sh "$here/linux-update-policy.sh" --check
 bash "$here/manual-ssh.sh" --check "$keep_passwords"
 rc=0; bash "$here/manual-network.sh" --check || rc=$?

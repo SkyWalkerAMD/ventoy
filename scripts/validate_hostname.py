@@ -49,6 +49,11 @@ printf '%s\\n' "$name" > "$scratch/runtime"
     prefix = '''set -Eeuo pipefail
 die() { echo "$*" >&2; exit 1; }
 hostname() { cat "$scratch/runtime"; }
+hostnamectl() {
+    printf '%s\\n' "$*" >> "$scratch/hostnamectl-calls"
+    [[ $1 == --transient && $2 == set-hostname && $# -eq 3 ]] || exit 97
+    printf '%s\\n' "$3" > "$scratch/runtime"
+}
 '''
     prefix += next(line for line in source.splitlines() if line.startswith('setup_stage() {')) + '\n'
     start = source.index('write_setup_status() {')
@@ -74,6 +79,10 @@ hostname() { cat "$scratch/runtime"; }
 
     def calls():
         path = root / 'calls'
+        return path.read_text().splitlines() if path.exists() else []
+
+    def hostnamectl_calls():
+        path = root / 'hostnamectl-calls'
         return path.read_text().splitlines() if path.exists() else []
 
     # Upgrade from a sticky old --hostname request, stale snapshot and a prior
@@ -109,11 +118,38 @@ hostname() { cat "$scratch/runtime"; }
     verify('Existing-Name')
     assert len(calls()) == 1
 
-    # A hostname command alone is transient: the persistent value wins on boot.
+    # A hostname command or `hostnamectl set-hostname --static` alone leaves
+    # runtime != /etc/hostname. Read-only check reports both names; resume
+    # aligns runtime to the exact persistent case without calling safe-server-init.
     (root / 'runtime').write_text('transient-only\n')
-    run(check, 1)
+    failed_check = run(check, 1)
+    assert 'runtime=transient-only, static=Existing-Name' in failed_check.stderr, failed_check.stderr
     run(transaction)
-    verify('existing-name')
+    verify('Existing-Name')
+    assert len(calls()) == 1
+    assert hostnamectl_calls() == ['--transient set-hostname Existing-Name']
+
+    # Administrator runs `hostnamectl set-hostname --static MIXED-Node-01`
+    # after an interrupted setup: exact case survives without lowercasing.
+    rename('initial-host')
+    run('export fixture_skip_hostname=1\nname=setup-retry\n' + request + '\n' + transaction, 1)
+    (etc / 'hostname').write_text('MIXED-Node-01\n')
+    failed_static = run(check, 1)
+    assert 'runtime=initial-host, static=MIXED-Node-01' in failed_static.stderr, failed_static.stderr
+    calls_before = calls()
+    run(transaction)
+    verify('MIXED-Node-01')
+    assert calls() == calls_before
+    assert hostnamectl_calls()[-1] == '--transient set-hostname MIXED-Node-01'
+    assert not (state / 'hostname-pending').exists()
+    assert not (state / 'hostname-before-request').exists()
+
+    # Invalid or multi-line persistent /etc/hostname is rejected when aligning runtime.
+    for bad in ('bad_name', '-leading', '127.0.0.1', 'line1\nline2'):
+        (etc / 'hostname').write_text(bad + '\n')
+        (root / 'runtime').write_text('initial-host\n')
+        res = run(transaction, 1)
+        assert 'Invalid persistent hostname' in res.stderr, res.stderr
 
     # First installation still supplies a useful name when there is none.
     for name in ('', 'localhost', 'localhost.localdomain'):

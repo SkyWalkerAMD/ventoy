@@ -36,6 +36,10 @@ RPM_IDS = ('centos', 'rocky', 'almalinux', 'rhel', 'ol', 'scientific', 'anolis')
 # Deliver these packages for an operator to install separately. Match the native
 # package identity, not the downloaded filename (which can be renamed).
 COPY_ONLY_PACKAGES = ('sckoct-fyh', 'sckoct-pub', 'sckoct-pub-suite')
+# sckocstp-node and fyhocsys-node 1.0.0+ reject direct upgrades from < 0.9.15
+# and require stepping through 0.9.15 first.
+NODE_BRIDGE_PACKAGES = ('fyhocsys-node', 'sckocstp-node')
+NODE_BRIDGE_VERSION = (0, 9, 15)
 HASH = re.compile(r'^[0-9a-f]{64}$')
 NAME = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9.+_-]*$')
 FILENAME = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._+~-]{0,240}\.(deb|rpm)\Z')
@@ -378,7 +382,7 @@ def rpm_scriptlet_failures():
         raise
 
 
-def record_rpm_scriptlet_errors(output):
+def record_rpm_scriptlet_errors(output, before=None):
     # RPM 4 / DNF can return zero after a failed %post. Package presence alone
     # does not prove success. LC_ALL=C makes their diagnostics predictable.
     errors = [line.strip() for line in output.splitlines() if
@@ -386,6 +390,13 @@ def record_rpm_scriptlet_errors(output):
     if not errors:
         return
     current = installed('rpm')
+    # A clean %pre/%prein abort leaves the RPM database unchanged (for example,
+    # fyhocsys-node/sckocstp-node refusing an upgrade while a batch is active).
+    # Do not permanently poison rpm-scriptlet-failures.json when rpmdb did not change.
+    if (before is not None and current == before and
+            all(re.search(r'(?i)(?:%pre(?:in)?\([^)]*\).*scriptlet.*failed|error in prein scriptlet)', line)
+                for line in errors)):
+        raise RuntimeError('RPM pre-install script rejected the package; existing installation unchanged:\n' + '\n'.join(errors))
     failure = rpm_scriptlet_failures()
     labels = []
     for line in errors:
@@ -415,13 +426,13 @@ def record_rpm_scriptlet_errors(output):
                        'but software installation is incomplete:\n' + '\n'.join(errors))
 
 
-def run_rpm_transaction(args):
+def run_rpm_transaction(args, before=None):
     try:
         output = run(args, echo=True)
     except RuntimeError as error:
-        record_rpm_scriptlet_errors(getattr(error, 'output', str(error)))
+        record_rpm_scriptlet_errors(getattr(error, 'output', str(error)), before=before)
         raise
-    record_rpm_scriptlet_errors(output)
+    record_rpm_scriptlet_errors(output, before=before)
 
 
 def check_rpm_scriptlets(current, policy=COPY_ONLY_PACKAGES):
@@ -524,9 +535,9 @@ def transaction(packages, family, work, allow_dependencies=True, policy=COPY_ONL
                         fields = line.split()
                         if len(fields) >= 4 and fields[1] in ('noarch', 'x86_64', 'aarch64', 'i686'):
                             dependency_names.add(fields[0])
-                run_rpm_transaction(args + ['install'] + files)
+                run_rpm_transaction(args + ['install'] + files, before=before)
             else:
-                run_rpm_transaction(['rpm', '-Uv', '--percent'] + files)
+                run_rpm_transaction(['rpm', '-Uv', '--percent'] + files, before=before)
     verify(packages, family, before, policy)
     return len(pending)
 
@@ -804,7 +815,58 @@ def install_fyhoct(client, config, manifest, wanted, family):
     print('FYHOCT_VERIFIED: engine and dependencies installed; kernel package set preserved.')
 
 
-def inspect_group(group, family, wanted):
+def error_text(exc):
+    if sys.version_info[0] < 3:
+        text = exc.args[0] if getattr(exc, 'args', None) else u''
+        if not isinstance(text, type(u'')):
+            text = str(exc).decode('utf-8', 'replace')
+        return text.encode('ascii', 'replace')
+    return str(exc)
+
+
+def node_version_info(version):
+    if not version:
+        return None
+    parts = version.split(':', 1)
+    epoch = 0
+    if len(parts) == 2:
+        if not parts[0].isdigit():
+            return None
+        epoch = int(parts[0])
+    upstream = parts[-1].split('-', 1)[0]
+    match = re.match(r'^([0-9]+)\.([0-9]+)\.([0-9]+)(~[^+]*)?(?:\+.*)?\Z', upstream)
+    if not match:
+        return None
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    return (epoch, major, minor, patch, 0 if match.group(4) else 1)
+
+
+def needs_node_bridge(name, installed_version, target_version):
+    if name not in NODE_BRIDGE_PACKAGES or installed_version is None:
+        return False
+    target = node_version_info(target_version)
+    if target is None or (target[0] == 0 and target[1:4] < (1, 0, 0)):
+        return False
+    current = node_version_info(installed_version)
+    if current is None or current[0] != 0:
+        return True
+    return (current[1], current[2], current[3], current[4]) < (NODE_BRIDGE_VERSION[0], NODE_BRIDGE_VERSION[1], NODE_BRIDGE_VERSION[2], 1)
+
+
+def find_node_bridge(raw_candidates, name, family, arch):
+    bridges = []
+    for p in raw_candidates:
+        if p['name'] != name:
+            continue
+        info = node_version_info(p['version'])
+        if info is not None and info[0] == 0 and info[1:4] == NODE_BRIDGE_VERSION and info[4] == 1:
+            bridges.append(p)
+    if not bridges:
+        return None
+    return select_latest(bridges, family, arch)[0]
+
+
+def collect_group(group, family, wanted):
     candidates, copies = [], []
     for item in group['files'] if group else []:
         dest = os.path.join(ARCHIVES, item['path'].split('/')[-1])
@@ -820,6 +882,11 @@ def inspect_group(group, family, wanted):
                 if not isinstance(floor, int) or int(tag.group(1)) < floor or int(wanted['version'].split('.')[0]) < int(tag.group(1)):
                     raise RuntimeError('RPM Enterprise Linux release does not match this host: ' + p['name'])
         candidates.append(p)
+    return candidates, copies
+
+
+def inspect_group(group, family, wanted):
+    candidates, copies = collect_group(group, family, wanted)
     return select_latest(candidates, family, wanted['arch']), copies
 
 
@@ -834,7 +901,8 @@ def auto_update(client, group, wanted, family):
     files = group['files']
     sync_archives(client, files, packages=True)
     verify_archives(files)
-    candidates, copies = inspect_group(group, family, wanted)
+    raw_candidates, copies = collect_group(group, family, wanted)
+    candidates = select_latest(raw_candidates, family, wanted['arch'])
     prior = dict((p['name'], p) for p in last['packages'])
     current = installed(family)
     upgrades = []
@@ -846,12 +914,45 @@ def auto_update(client, group, wanted, family):
                 compare_versions(p['version'], prior[p['name']]['version'], family) >= 0):
             print('AUTO_UPGRADE: %s %s -> %s' % (p['name'], version, p['version']))
             upgrades.append(p)
-    if upgrades:
+    # Isolate node packages so a busy batch, hostname mismatch or missing 0.9.15
+    # bridge never blocks unrelated packages (such as fyhoc/hwbox) from upgrading.
+    normal_upgrades = [p for p in upgrades if p['name'] not in NODE_BRIDGE_PACKAGES]
+    node_upgrades = [p for p in upgrades if p['name'] in NODE_BRIDGE_PACKAGES]
+    completed = 0
+    errors = []
+    if normal_upgrades:
         work = tempfile.mkdtemp(prefix='ventoy-update-', dir=STAGING)
         try:
-            tracked_transaction(upgrades, family, work)
+            tracked_transaction(normal_upgrades, family, work)
+            completed += len(normal_upgrades)
         finally:
             shutil.rmtree(work)
+    for p in node_upgrades:
+        cur = current_version(installed(family), p, family)
+        if cur is None or compare_versions(cur, p['version'], family) >= 0:
+            continue
+        try:
+            steps = [p]
+            if needs_node_bridge(p['name'], cur, p['version']):
+                bridge = find_node_bridge(raw_candidates, p['name'], family, wanted['arch'])
+                if bridge is None:
+                    msg = '%s %s -> %s requires bridge version 0.9.15 in center tools' % (p['name'], cur, p['version'])
+                    print('AUTO_UPDATE_DEFERRED: ' + msg)
+                    errors.append(msg)
+                    continue
+                print('NODE_UPGRADE_BRIDGE: %s %s -> %s -> %s' % (p['name'], cur, bridge['version'], p['version']))
+                steps = [bridge, p]
+            for step in steps:
+                work = tempfile.mkdtemp(prefix='ventoy-update-', dir=STAGING)
+                try:
+                    tracked_transaction([step], family, work)
+                finally:
+                    shutil.rmtree(work)
+            completed += 1
+        except RuntimeError as exc:
+            msg = '%s upgrade deferred: %s' % (p['name'], error_text(exc))
+            print('AUTO_UPDATE_DEFERRED: ' + msg)
+            errors.append(msg)
     # Recover after a successful package transaction interrupted before saving.
     # Leave the full-install manifest untouched so a subsequent --software
     # still discovers newly published packages and runs enrollment checks.
@@ -861,13 +962,15 @@ def auto_update(client, group, wanted, family):
         version = current_version(after, p, family)
         if (old and version is not None and compare_versions(version, p['version'], family) >= 0 and
                 compare_versions(p['version'], old['version'], family) >= 0):
-            prior[p['name']] = p
+            prior[p['name']] = dict((k, v) for k, v in p.items() if k != 'file')
     last['packages'] = [prior[p['name']] for p in last['packages']]
     last['package_files'] = files
-    last['copy_only_packages'] = copies
+    last['copy_only_packages'] = [dict((k, v) for k, v in p.items() if k != 'file') for p in copies]
     last['auto_update_group'] = group
     save_report(last)
-    print('AUTO_UPDATE_VERIFIED: %d package upgrade(s).' % len(upgrades))
+    if errors:
+        raise RuntimeError('; '.join(errors))
+    print('AUTO_UPDATE_VERIFIED: %d package upgrade(s).' % completed)
 
 
 def execute(mode):
@@ -961,15 +1064,36 @@ def execute(mode):
         # Also retain packages whose installed versions already satisfy the
         # group. Old setups discarded them; the first new run backfills copies.
         sync_archives(client, files, packages=True)
+        raw_candidates = []
         if unchanged is None:
-            report['packages'], report['copy_only_packages'] = inspect_group(group, family, wanted)
+            raw_candidates, report['copy_only_packages'] = collect_group(group, family, wanted)
+            report['packages'] = select_latest(raw_candidates, family, wanted['arch'])
         else:
             report['packages'] = unchanged
         if unchanged is not None:
             report['copy_only_packages'] = last.get('copy_only_packages', [])
         for p in report['copy_only_packages']:
             print('COPY_ONLY: %s %s; retained, not installed or upgraded.' % (p['name'], p['version']))
-        changed = tracked_transaction(report['packages'], family, work) if report['packages'] and unchanged is None else 0
+        changed = 0
+        if report['packages'] and unchanged is None:
+            before_sw = installed(family)
+            planned_bridges = []
+            for p in report['packages']:
+                cur = current_version(before_sw, p, family)
+                if needs_node_bridge(p['name'], cur, p['version']):
+                    bridge = find_node_bridge(raw_candidates, p['name'], family, wanted['arch'])
+                    if bridge is None:
+                        raise RuntimeError('%s upgrade from %s to %s requires bridge version 0.9.15 in center tools first' %
+                                           (p['name'], cur, p['version']))
+                    planned_bridges.append((p, cur, bridge))
+            for p, cur, bridge in planned_bridges:
+                print('NODE_UPGRADE_BRIDGE: %s %s -> %s -> %s' % (p['name'], cur, bridge['version'], p['version']))
+                bridge_work = tempfile.mkdtemp(prefix='ventoy-bridge-', dir=STAGING)
+                try:
+                    changed += tracked_transaction([bridge], family, bridge_work)
+                finally:
+                    shutil.rmtree(bridge_work)
+            changed += tracked_transaction(report['packages'], family, work)
         if not report['packages']:
             verify([], family)
         verify_archives(archives)

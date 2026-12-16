@@ -38,6 +38,19 @@ chmod 0755 /usr/local/sbin/safe-server-init
 printf '%s' {{sh (b64 .UpdatePolicy)}} | base64 -d > /usr/local/sbin/ventoy-center-update-policy
 chmod 0700 /usr/local/sbin/ventoy-center-update-policy
 /bin/sh /usr/local/sbin/ventoy-center-update-policy --apply --offline
+vc_osc=/etc/profile.d/80-systemd-osc-context.sh
+vc_mask=/etc/tmpfiles.d/20-systemd-osc-context.conf
+if [ ! -L /etc/profile.d ] && [ ! -L /etc/tmpfiles.d ] && { [ -L "$vc_osc" ] || [ -f /usr/lib/tmpfiles.d/20-systemd-osc-context.conf ] || [ -f /lib/tmpfiles.d/20-systemd-osc-context.conf ]; }; then
+    [ -d /etc/tmpfiles.d ] || install -d -m 0755 /etc/tmpfiles.d
+    if [ ! -e "$vc_mask" ] && [ ! -L "$vc_mask" ]; then
+        ln -s /dev/null "$vc_mask"
+    fi
+    if [ -L "$vc_osc" ] && [ "$(readlink -f "$vc_mask")" = /dev/null ]; then
+        case "$(readlink -f "$vc_osc")" in
+            /usr/lib*/systemd/profile.d/80-systemd-osc-context.sh|/lib*/systemd/profile.d/80-systemd-osc-context.sh) rm -f -- "$vc_osc" ;;
+        esac
+    fi
+fi
 systemctl set-default multi-user.target
 printf '%s' {{sh (b64 .Bootstrap)}} | base64 -d > /usr/local/sbin/ventoy-center-bootstrap
 chmod 0700 /usr/local/sbin/ventoy-center-bootstrap
