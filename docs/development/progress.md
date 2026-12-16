@@ -1,12 +1,16 @@
 # Ventoy Center 当前进度
 
-## 2026-12-16 · alpha.79 待发布
+## 2026-12-16 · alpha.79 已发布
 
-按“手动 PXE 极简原版 + 自动 PXE 保留原生预装与首启汇报 + 中心全面退役 `.run`”策略完成改造（尚未推送 GitHub 及上线 `192.168.1.2`）：
+生产中心 `192.168.1.2` 已更新至 `0.3.0-alpha.79`（发布提交 [`ceb8931`](https://github.com/SkyWalkerAMD/ventoy/commit/ceb8931f8cf16b07d7c0590a4bf1630f36baa37f)，发布名 `alpha79-setup-20261216`）。`ventoy-center.service` 与 `iventoy.service` 均为 `active`，`/healthz` 返回 `200 {"status":"ok","version":"0.3.0-alpha.79"}`，54/54 个启用 PXE 入口全部通过原生绑定复核与磁盘注入归档逐字节核验（21 份 `.deb` + 33 份 `.rpm`，权限 `0600`，零 `.run`，手动收尾钩子均为 `--manual`），旧版 `/home/ventoy-center/iventoy/tools/ventoy-linux-setup.run` 已由发布流程自动备份并移除，`/api/linux-manual-setup?format=run` 返回 `400`，`/api/operations/audit` 54/54 入口及 DEB/RPM 全部通过（不再包含 `tools_setup_matches`），回滚至 `0.3.0-alpha.78` 只读预检已验证就绪。运行中的 `ventoy-center` 摘要为 `1441d3930db845be4de085a5b2925185859bbcc902cfa3d73a5dbd32220b7621`（`16,230,182` 字节）；线上接口与中心 `tools/` 目录一致：
+
+- `ventoy-linux-setup.deb`（`ventoy-linux-setup_0.3.0~alpha.79-1_all.deb`）：`47,004,924` 字节，SHA-256 `729e8669811d356dbf6e1cffe024b6e8824d8133020ca67eb196558a1ff887d8`
+- `ventoy-linux-setup.rpm`（`ventoy-linux-setup-0.3.0~alpha.79-1.noarch.rpm`）：`47,138,036` 字节，SHA-256 `8ed44ccb156e91c49e24813d3c3a5de9a121693f32244589f72dd156eafe9b87`
 
 - **手动 PXE 极简原版（1B + 2A）**：`copy-to-target.sh --manual`（默认模式，由全部手动安装收尾钩子调用）不再安装 `ventoy-linux-setup`、不写 `/root/README-ventoy-*.txt`、不安装 `/usr/local/lib/ventoy-install-support` 与 `ventoy-install-report.*`、不改写目标机 APT 源（`finish-debian-cache`、`manual-ubuntu-policy.py`、`prepare-live.sh` 与 `start-debian-watch.sh` 均按已校验自动装机标记或非空 `/ventoy/autoinstall`/`/preseed.cfg` 严格区分）。EL7–10 手动 PXE 目标盘零额外文件；Ubuntu/Debian 手动 PXE 仅写入 `/usr/local/sbin/ventoy-center-update-policy` 及其 `/var/lib/ventoy-center/kernel-policy/` 内核锁定与禁自动更新策略。
 - **自动 PXE 保持完整能力（1B）**：`user-data`、`kickstart.cfg`、`preseed.cfg`、`ubiquity-late.sh` 显式调用 `copy-to-target.sh --automatic`，继续在装机结束时离线安装对应 `.deb`/`.rpm` 并保留静默首启汇报与安装缓存；后续收尾钩子检测到 `install-mode=automatic` 时自动跳过。
 - **中心退役旧版 `.run`（3B）**：移除 Web UI `.run` 下载按钮、`/api/linux-manual-setup?format=run`（返回 400）、`/software/v1/setup-release` 旧 `.run` 字段与无参数下载（`setup-release.py` 同步适配纯 DEB/RPM 元数据；存量 `alpha.77`/`alpha.78` 打包节点需先手动 `dpkg -i`/`rpm -Uvh` 升级一次到 `alpha.79` 即可恢复在线自更新）、`/api/operations/audit` 的 `tools_setup_matches`；`deploy/release.py` 仅同步并审计 `tools/ventoy-linux-setup.{deb,rpm}`，激活时自动备份、核对并删除旧版 `tools/ventoy-linux-setup.run`（回滚至 `alpha.78` 时可逐字节还原）。
+- **验证与独立红队审计**：GitHub Actions CI [`49748725071`](https://github.com/SkyWalkerAMD/ventoy/actions/runs/49748725071) **14/14 全部通过**（含 `validate_setup_preload.py`、`validate_manual_update.py`、8 个发行版裸容器离线安装及 QEMU 存储守卫）；Rocky Linux 9.8 另通过真实 `E610-MultiOS-6.4.5-r4.tar.gz` 全套 Go 测试、8 项 Linux Python 套件（含 `validate_operations.py` 52/52、`validate_setup_release.py` 9/9）与 5 项突变验证；两轮独立只读红队审计查出的 1 P0 + 2 P1 + 3 P2 全部清零。实机装机验收为 `pending`。
 
 ## 2026-12-16 · alpha.78 已发布
 
