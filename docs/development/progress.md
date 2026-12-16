@@ -1,13 +1,17 @@
 # Ventoy Center 当前进度
 
-## 2026-12-16 · alpha.78 待发布
+## 2026-12-16 · alpha.78 已发布
 
-已完成全部 Linux PXE 装机入口（手动与自动安装，覆盖 Ubuntu 20–26、Debian 10–13、CentOS/Rocky/AlmaLinux/RHEL 7–10）向原生 `.deb`/`.rpm` 离线预装切换（本地源码已就绪并完成 Rocky Linux 9.8 回归、9 项突变验证与两轮独立红队清零，尚未推送 GitHub 及发布至 `192.168.1.2`）：
+生产中心 `192.168.1.2` 已更新至 `0.3.0-alpha.78`（发布提交 [`8f7a8bd`](https://github.com/SkyWalkerAMD/ventoy/commit/8f7a8bde0e3024b58509964443651ef07a0dc961)，发布名 `alpha78-setup-20261216`）。`ventoy-center.service` 与 `iventoy.service` 均为 `active`，`/healthz` 返回 `200 {"status":"ok","version":"0.3.0-alpha.78"}`，54/54 个启用 PXE 入口全部通过原生绑定复核与磁盘注入归档逐字节复核（21 份仅含 `.deb`、33 份仅含 `.rpm`，权限 `0600`，零 `.run`），`/api/operations/audit` 54/54 入口及 `.run`/`.deb`/`.rpm` 校验全部通过，回滚至 `0.3.0-alpha.77` 只读预检已验证就绪。运行中的 `ventoy-center` 摘要为 `7c707450e8c9c9304340c4b58e07d8daf7da16c0ebf4e858c7079055e340b53c`（`16,243,863` 字节）；线上接口与中心 `tools/` 目录一致：
+
+- `ventoy-linux-setup.deb`（`ventoy-linux-setup_0.3.0~alpha.78-1_all.deb`）：`47,004,792` 字节，SHA-256 `b8a09a6fb6aff36ddc29f867f4bf348d2a2b5ac3406c7fe29be9d2a8da53dfec`
+- `ventoy-linux-setup.rpm`（`ventoy-linux-setup-0.3.0~alpha.78-1.noarch.rpm`）：`47,131,528` 字节，SHA-256 `3373402e24cc8c3c5c648755dfae7374557286a2bd2b0563a2070ac0390b488c`
+- `ventoy-linux-setup.run`（保留兼容存量旧节点）：`46,967,796` 字节，SHA-256 `00f7754b2bdcf1c166aecf314a755693bf324e3b29956e79cc248eb177c5e1a3`
 
 - **按系统家族精简注入（零内存膨胀、`0600` 保护）**：`manualPreloadInjection()` / `addLinuxSetupPreload()` 按发行版仅内嵌对应的 `ventoy-manual-preload/ventoy-linux-setup.deb`（Ubuntu/Debian）或 `ventoy-manual-preload/ventoy-linux-setup.rpm`（EL7–10，tar 权限 `0600`），移除注入包中的 `.run`，单份注入包维持约 45 MB。
 - **装机结束离线原生安装（策略 3A 不变）**：`copy-to-target.sh` 校验 `setup.sha256`、目标 `/etc/os-release` 家族、`/usr` 等符号链接及既有预装标记后，按需绑定挂载 `/dev`/`/proc`/`/sys`（纯 POSIX `/proc/mounts` 检测，用毕与 `EXIT` 均卸载），在 `umask 022` 子 Shell 中以目标系统自身 `/usr/bin/dpkg --force-confold -i`（清理 `DEBIAN_HAS_FRONTEND`/`DEBCONF_REDIR`）或 `/usr/bin/rpm -Uvh --replacepkgs`（含 SELinux `setfiles`）离线安装，去除 BusyBox 不兼容的 `mv -fT` 与外部 `env`，复核 `/usr/bin/ventoy-linux-setup` 与 `/usr/lib/ventoy-linux-setup/SHA256SUMS`，写入 `setup-cli.sha256` 与 `manual-setup-preloaded`，清理遗留未用受管 `/root/ventoy-linux-setup.run`，装完首次开机直接运行 `sudo ventoy-linux-setup` 即可。
-- **升级、卸载与审计同步加固**：`setup-release.py` 在 `--update-setup`/`--upgrade` 时以 `umask 022` 升级包并同步刷新 `setup-cli.sha256` 与 `manual-setup-preloaded`；`install.sh` 仅在 `dpkg --verify`/`rpm -V` 输出为空且磁盘 CLI 摘要匹配时写入 `setup-cli.sha256`；`uninstall.py` 支持对未运行完整配置的 PXE 预装机彻底清理预装标记、说明文档与未改动报告定时器；`/api/operations/audit` 失败闭环按系统家族核对 `.deb`/`.rpm` 摘要；`deploy/release.py` 拒绝含 `.run`、错配包或缺失 `setup.sha256` 的注入归档；中心后端与 `tools/` 继续保留 `.run` 接口供存量旧节点平滑升级。
-- **验证与独立红队审计**：Rocky Linux 9.8 通过 `go vet`、`go test -count=1 ./...`（含真实 `E610-MultiOS-6.4.5-r4.tar.gz` 全部 28 个 Linux profile）、8 项 Linux Python 回归套件（含 `validate_operations.py` 51/51、`validate_setup_upgrade.py` 21/21、`validate_setup_release.py` 9/9）、前端 DOM 测试、隔离 `--root` 真实 RPM 幂等重复安装与 9 项突变验证；两轮独立只读红队审计查出的 2 P0 + 4 P1 + 5 P2 全部修复并复测通过。`validate_setup_preload.py` 与 8 发行版容器离线安装待推送后由 GitHub Actions CI 验证（未运行，等 CI）；实机装机验收为 `pending`。
+- **升级、卸载与审计同步加固**：`setup-release.py` 在 `--update-setup`/`--upgrade` 时以 `umask 022` 升级包并同步刷新 `setup-cli.sha256` 与 `manual-setup-preloaded`；`install.sh` 仅在 `dpkg --verify`/`rpm -V` 输出为空且磁盘 CLI 摘要匹配时写入 `setup-cli.sha256`；`uninstall.py` 支持对未运行完整配置的 PXE 预装机彻底清理预装标记、说明文档与未改动报告定时器；`/api/operations/audit` 失败闭环按系统家族核对 `.deb`/`.rpm` 摘要；`deploy/release.py` 拒绝含 `.run`、错配包或缺失 `setup.sha256` 的注入归档，并兼容发布前 `tools/ventoy-linux-setup.run` 已缺失的场景（激活补写、回滚复原）；中心后端与 `tools/` 继续保留 `.run` 接口供存量旧节点平滑升级。
+- **验证与独立红队审计**：GitHub Actions CI [`49738427588`](https://github.com/SkyWalkerAMD/ventoy/actions/runs/49738427588) **14/14 全部通过**（含 `validate_setup_preload.py`、8 个发行版裸容器离线安装及 QEMU 存储守卫）；Rocky Linux 9.8 另通过真实 `E610-MultiOS-6.4.5-r4.tar.gz` 全部 28 个 Linux profile、`validate_operations.py` 51/51、隔离 `--root` 真实 RPM 幂等重复安装与 9 项突变验证；两轮独立只读红队审计查出的 2 P0 + 4 P1 + 5 P2 全部清零。实机 PXE 装机验收仍为 `pending`。
 
 ## 2026-12-16 · alpha.77 已发布
 

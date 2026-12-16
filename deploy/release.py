@@ -656,7 +656,7 @@ class Release:
         return result
 
     def optional_package_targets(self):
-        return {str(real(Path(self.cfg['software_dir'])/pkg)) for pkg in ('ventoy-linux-setup.deb', 'ventoy-linux-setup.rpm')}
+        return {str(real(Path(self.cfg['software_dir'])/pkg)) for pkg in ('ventoy-linux-setup.run', 'ventoy-linux-setup.deb', 'ventoy-linux-setup.rpm')}
 
     def activate(self):
         self.check_pending()

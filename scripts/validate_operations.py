@@ -300,6 +300,13 @@ class Lifecycle(unittest.TestCase):
         self.r.rollback()
         self.assertEqual(deb.read_bytes(), b'old deb')
         self.assertEqual(rpm.read_bytes(), b'old rpm')
+        # Upgrade when tools/ventoy-linux-setup.run was manually removed before publish
+        self.setup.unlink()
+        self.r.activate()
+        self.assertEqual(self.setup.read_bytes(), b'new setup')
+        self.assertEqual(self.setup.stat().st_mode & 0o777, 0o740)
+        self.r.rollback()
+        self.assertFalse(self.setup.exists())
 
     def test_legacy_rollback_checks_entry_hash_against_actual_backup(self):
         self.r.activate()
