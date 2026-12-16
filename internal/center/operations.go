@@ -97,14 +97,12 @@ func (s *Server) auditRelease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer root.Close()
-	bundle, err := s.manualSetupBundle()
-	if err != nil {
+	debPkg, debErr := s.manualSetupPackage("deb")
+	rpmPkg, rpmErr := s.manualSetupPackage("rpm")
+	if debErr != nil && rpmErr != nil {
 		fail(w, 409, "完整配置包不可用")
 		return
 	}
-	expected := fmt.Sprintf("%x", sha256.Sum256(manualSetupLauncher(bundle)))
-	debPkg, debErr := s.manualSetupPackage("deb")
-	rpmPkg, rpmErr := s.manualSetupPackage("rpm")
 	expectedDeb := ""
 	if debErr == nil {
 		expectedDeb = fmt.Sprintf("%x", sha256.Sum256(debPkg))
@@ -151,38 +149,29 @@ func (s *Server) auditRelease(w http.ResponseWriter, r *http.Request) {
 		}
 		rows = append(rows, map[string]any{"iso": e.ISO, "passed": len(problems) == 0, "problems": problems})
 	}
-	diskHash, er := fileDigest(filepath.Join(s.config.SoftwareDir, "ventoy-linux-setup.run"))
-	readError := ""
-	if er != nil {
-		readError = "文件缺失或管理服务无权读取"
-	}
 	resp := map[string]any{
-		"version":             Version,
-		"setup_sha256":        expected,
-		"tools_setup_matches": er == nil && diskHash == expected,
-		"tools_setup_error":   readError,
-		"entries":             rows,
+		"version": Version,
+		"entries": rows,
 	}
 	for _, item := range []struct {
-		format, file, shaKey, matchKey, errKey string
+		file, want, shaKey, matchKey, errKey string
+		pkgErr                               error
 	}{
-		{"deb", "ventoy-linux-setup.deb", "deb_sha256", "tools_deb_matches", "tools_deb_error"},
-		{"rpm", "ventoy-linux-setup.rpm", "rpm_sha256", "tools_rpm_matches", "tools_rpm_error"},
+		{"ventoy-linux-setup.deb", expectedDeb, "deb_sha256", "tools_deb_matches", "tools_deb_error", debErr},
+		{"ventoy-linux-setup.rpm", expectedRpm, "rpm_sha256", "tools_rpm_matches", "tools_rpm_error", rpmErr},
 	} {
-		pkg, pkgErr := s.manualSetupPackage(item.format)
-		if pkgErr != nil {
+		if item.pkgErr != nil {
 			resp[item.matchKey] = false
 			resp[item.errKey] = "软件包构建失败"
 			continue
 		}
-		want := fmt.Sprintf("%x", sha256.Sum256(pkg))
-		resp[item.shaKey] = want
+		resp[item.shaKey] = item.want
 		got, fileErr := fileDigest(filepath.Join(s.config.SoftwareDir, item.file))
 		if fileErr != nil {
 			resp[item.matchKey] = false
 			resp[item.errKey] = "文件缺失或管理服务无权读取"
 		} else {
-			resp[item.matchKey] = got == want
+			resp[item.matchKey] = got == item.want
 			resp[item.errKey] = ""
 		}
 	}
@@ -225,16 +214,6 @@ func (s *Server) setupRelease(w http.ResponseWriter, r *http.Request) {
 	format := r.URL.Query().Get("format")
 	if strings.HasSuffix(r.URL.Path, "/download") {
 		switch format {
-		case "", "run":
-			b, err := s.manualSetupBundle()
-			if err != nil {
-				fail(w, 503, "配置包尚未准备")
-				return
-			}
-			run := manualSetupLauncher(b)
-			w.Header().Set("Content-Type", "application/octet-stream")
-			w.Header().Set("X-Content-SHA256", fmt.Sprintf("%x", sha256.Sum256(run)))
-			w.Write(run)
 		case "deb", "rpm":
 			pkg, err := s.manualSetupPackage(format)
 			if err != nil {
@@ -251,25 +230,19 @@ func (s *Server) setupRelease(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Content-SHA256", fmt.Sprintf("%x", sha256.Sum256(pkg)))
 			w.Write(pkg)
 		default:
-			fail(w, 400, "Unsupported setup package format")
+			fail(w, 400, "Unsupported setup package format; use format=deb or format=rpm")
 		}
 		return
 	}
-	b, err := s.manualSetupBundle()
-	if err != nil {
-		fail(w, 503, "配置包尚未准备")
-		return
-	}
-	run := manualSetupLauncher(b)
-	meta := map[string]any{
-		"version": Version,
-		"sha256":  fmt.Sprintf("%x", sha256.Sum256(run)),
-		"bytes":   len(run),
-	}
 	deb, debErr := s.manualSetupPackage("deb")
 	rpm, rpmErr := s.manualSetupPackage("rpm")
-	if debErr == nil && rpmErr == nil {
-		meta["packages"] = map[string]any{
+	if debErr != nil || rpmErr != nil {
+		fail(w, 503, "配置软件包尚未准备")
+		return
+	}
+	meta := map[string]any{
+		"version": Version,
+		"packages": map[string]any{
 			"deb": map[string]any{
 				"filename": manualSetupDebFilename(Version),
 				"version":  manualSetupDebVersion(Version),
@@ -282,7 +255,7 @@ func (s *Server) setupRelease(w http.ResponseWriter, r *http.Request) {
 				"sha256":   fmt.Sprintf("%x", sha256.Sum256(rpm)),
 				"bytes":    len(rpm),
 			},
-		}
+		},
 	}
 	respond(w, 200, meta)
 }

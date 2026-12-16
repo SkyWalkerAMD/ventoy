@@ -18,7 +18,7 @@ If a file transfer removed executable permission, invoke the updater with
 
 ## Run setup
 
-Both manual and PXE automatic installations offline-install the matching native `ventoy-linux-setup` package (`.deb` on Ubuntu/Debian, `.rpm` on CentOS/Rocky/AlmaLinux/RHEL) directly into the target OS (no `/root/ventoy-linux-setup.run` is created on new PXE installs). After booting from disk, run:
+PXE automatic installations offline-install the matching native `ventoy-linux-setup` package (`.deb` on Ubuntu/Debian, `.rpm` on CentOS/Rocky/AlmaLinux/RHEL) directly into the target OS. Manual PXE installations remain stock ISO (Ubuntu/Debian only applies kernel locking and disables automatic updates via `/usr/local/sbin/ventoy-center-update-policy`); after booting a manual PXE or non-PXE host, install the matching offline `.deb` or `.rpm` package and run:
 
 ```bash
 sudo ventoy-linux-setup
@@ -69,8 +69,6 @@ Run as root, or with sudo:
 sudo ventoy-linux-setup
 # Optionally specify the hostname:
 sudo ventoy-linux-setup --hostname server01
-# On legacy .run nodes:
-sudo /root/ventoy-linux-setup.run
 ```
 
 No arguments applies the system configuration, installs or upgrades matching default
@@ -111,8 +109,6 @@ be run with `sudo bash ventoy-manual-setup/install.sh`.
 ```bash
 sudo ventoy-linux-setup --check-version
 sudo ventoy-linux-setup --upgrade
-# On legacy .run nodes:
-sudo /root/ventoy-linux-setup.run --upgrade
 ```
 
 Since alpha.50, `--upgrade` downloads and verifies the latest setup from the

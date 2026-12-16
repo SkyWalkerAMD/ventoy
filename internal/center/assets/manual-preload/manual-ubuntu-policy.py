@@ -50,8 +50,6 @@ def prepare(path, release, packages, lock, version, cache=''):
             'conf': 'APT::Periodic::Enable "0";\n',
         },
     }
-    config['error-commands'] = [
-        '/bin/sh /usr/local/lib/ventoy-preload/support-diagnostic.sh failure "Manual installation failed" || true']
     if cache:
         from urllib.parse import urlsplit
         parsed = urlsplit(cache)
@@ -87,8 +85,7 @@ if __name__ == '__main__':
     if not any(line.startswith('linux-image-' + release + '\t') and line.endswith('\tinstalled')
                for line in packages.splitlines()):
         packages += kernel.media_kernel_metadata(release)
-    cache = subprocess.check_output(
-        ['/bin/sh', str(Path(__file__).with_name('support-cache.sh')), '--url'],
-        universal_newlines=True).strip()
-    prepare('/autoinstall.yaml', release, packages, kernel.lock_installer_kernel, ubuntu_version(), cache)
+    # Keep manual Ubuntu installations on stock official APT mirrors (no center
+    # installer-cache rewrite) while still pinning the media kernel and blocking auto-upgrades.
+    prepare('/autoinstall.yaml', release, packages, kernel.lock_installer_kernel, ubuntu_version(), '')
     print('Ventoy manual install: interactive screens retained; media kernel pinned; automatic package upgrades blocked.')

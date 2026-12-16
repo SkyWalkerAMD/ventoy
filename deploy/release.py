@@ -302,12 +302,21 @@ class Release:
     def audit_published(self, count):
         audit = json.loads(self.api('/api/operations/audit', {}))
         entries = audit.get('entries', [])
-        if not audit.get('tools_setup_matches') or len(entries) != count or not all(e.get('passed') for e in entries):
+        if len(entries) != count or not all(e.get('passed') for e in entries):
             raise RuntimeError('Published setup or entry audit failed')
-        if 'tools_deb_matches' in audit and not audit.get('tools_deb_matches'):
-            raise RuntimeError('Published setup DEB audit failed')
-        if 'tools_rpm_matches' in audit and not audit.get('tools_rpm_matches'):
-            raise RuntimeError('Published setup RPM audit failed')
+        checked_tools = False
+        if 'tools_setup_matches' in audit:
+            checked_tools = True
+            if not audit.get('tools_setup_matches'):
+                raise RuntimeError('Published setup or entry audit failed')
+        if 'tools_deb_matches' in audit or 'tools_rpm_matches' in audit:
+            checked_tools = True
+            if not audit.get('tools_deb_matches'):
+                raise RuntimeError('Published setup DEB audit failed')
+            if not audit.get('tools_rpm_matches'):
+                raise RuntimeError('Published setup RPM audit failed')
+        if not checked_tools:
+            raise RuntimeError('Published setup or entry audit failed')
 
     def native(self, method, **values):
         url = self.cfg.get('iventoy_url', 'http://127.0.0.1:26000').rstrip('/')
@@ -544,8 +553,6 @@ class Release:
                         time.sleep(.2)
                 else:
                     raise RuntimeError('Staging controller did not become ready')
-                setup = self.api('/api/linux-manual-setup?format=run', port=self.args.port)
-                replace(self.dir/'ventoy-linux-setup.run', setup, 0o700)
                 setup_deb = self.api('/api/linux-manual-setup?format=deb', port=self.args.port)
                 replace(self.dir/'ventoy-linux-setup.deb', setup_deb, 0o600)
                 setup_rpm = self.api('/api/linux-manual-setup?format=rpm', port=self.args.port)
@@ -563,7 +570,6 @@ class Release:
         entries = read(stage/'data/state.json').get('pxe_entries') or []
         files = {
             'ventoy-center': digest(self.dir/'ventoy-center'),
-            'ventoy-linux-setup.run': digest(self.dir/'ventoy-linux-setup.run'),
             'ventoy-linux-setup.deb': digest(self.dir/'ventoy-linux-setup.deb'),
             'ventoy-linux-setup.rpm': digest(self.dir/'ventoy-linux-setup.rpm'),
         }
@@ -645,8 +651,8 @@ class Release:
                 raise ValueError('ISO changed since staging')
 
     def mappings(self, m):
-        result = [(self.dir/'ventoy-center', self.binary), (self.dir/'ventoy-linux-setup.run', real(Path(self.cfg['software_dir'])/'ventoy-linux-setup.run'))]
-        for pkg in ('ventoy-linux-setup.deb', 'ventoy-linux-setup.rpm'):
+        result = [(self.dir/'ventoy-center', self.binary)]
+        for pkg in ('ventoy-linux-setup.run', 'ventoy-linux-setup.deb', 'ventoy-linux-setup.rpm'):
             if pkg in m.get('files', {}):
                 result.append((self.dir/pkg, real(Path(self.cfg['software_dir'])/pkg)))
         for e in m['entries']:
@@ -657,6 +663,11 @@ class Release:
 
     def optional_package_targets(self):
         return {str(real(Path(self.cfg['software_dir'])/pkg)) for pkg in ('ventoy-linux-setup.run', 'ventoy-linux-setup.deb', 'ventoy-linux-setup.rpm')}
+
+    def retired_legacy_targets(self, m):
+        if 'ventoy-linux-setup.run' in m.get('files', {}):
+            return []
+        return [real(Path(self.cfg['software_dir'])/'ventoy-linux-setup.run')]
 
     def activate(self):
         self.check_pending()
@@ -669,15 +680,18 @@ class Release:
             raise ValueError('Production release differs from the staged predecessor; restage')
         targets = self.mappings(m)
         optional_new = self.optional_package_targets()
+        retired_targets = self.retired_legacy_targets(m)
         current = [dst.stat().st_size if dst.exists() else 0 for _, dst in targets]
+        retired_sizes = [p.stat().st_size if p.exists() else 0 for p in retired_targets]
         native_size = (self.root/'data/config.dat').stat().st_size
         state_size = self.state.stat().st_size
         # Back up each live file, then leave room for temporary replacements
         # and for the larger of the current and candidate versions on rollback.
         replacements = [(dst.parent, max(old, src.stat().st_size)) for (src, dst), old in zip(targets, current)]
+        replacements.extend([(p.parent, sz) for p, sz in zip(retired_targets, retired_sizes) if sz])
         replacements.extend([(self.data, state_size * 2), (self.root/'data', native_size)])
-        memory = max(1 << 30, 2 * max(current + [src.stat().st_size for src, _ in targets]) + (256 << 20))
-        require_resources([(self.dir, sum(current) + native_size + state_size)] + replacements, memory)
+        memory = max(1 << 30, 2 * max(current + retired_sizes + [src.stat().st_size for src, _ in targets]) + (256 << 20))
+        require_resources([(self.dir, sum(current) + sum(retired_sizes) + native_size + state_size)] + replacements, memory)
         if not self.args.apply:
             bindings = self.native_bindings(read(self.state).get('pxe_entries') or [])
             print(json.dumps(dict(action='activate', version=m['version'], entries=m['entry_count'], native_bindings=bindings, idle=True, apply=False)))
@@ -714,6 +728,22 @@ class Release:
             if digest(target) != saved_hash:
                 raise ValueError('Managed file changed during backup')
             records.append(dict(target=str(target), saved=str(i), sha256=saved_hash, uid=st.st_uid, gid=st.st_gid, mode=st.st_mode & 0o777))
+        backed_up_retired = {}
+        for j, legacy in enumerate(retired_targets):
+            real(legacy)
+            if not legacy.exists():
+                continue
+            slot = 'retired-' + str(j)
+            with legacy.open('rb') as source, (backup/slot).open('xb') as saved:
+                shutil.copyfileobj(source, saved)
+                saved.flush()
+                os.fsync(saved.fileno())
+            st = legacy.stat()
+            saved_hash = digest(backup/slot)
+            if digest(legacy) != saved_hash:
+                raise ValueError('Managed legacy file changed during backup')
+            backed_up_retired[str(legacy)] = saved_hash
+            records.append(dict(target=str(legacy), saved=slot, sha256=saved_hash, uid=st.st_uid, gid=st.st_gid, mode=st.st_mode & 0o777, retired=True))
         save(backup/'entries.json', state.get('pxe_entries') or [])
         save(backup/'files.json', records)
         old_public = self.data/'release-status.json'
@@ -748,19 +778,27 @@ class Release:
             self.restore_native_file()
             for src, target in targets:
                 replace(target, src.read_bytes())
+            for legacy in retired_targets:
+                real(legacy)
+                if legacy.exists():
+                    expected_hash = backed_up_retired.get(str(legacy))
+                    if expected_hash is None or digest(legacy) != expected_hash:
+                        raise ValueError('Retired legacy file changed since backup: ' + str(legacy))
+                    legacy.unlink()
+                    directory = os.open(str(legacy.parent), os.O_DIRECTORY | os.O_RDONLY)
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
             # The manager hashes the actual tools copies as its service account.
             # Retain root ownership; grant only its state-file group read access.
             # Original owner/mode are recorded above and restored on rollback.
-            setup = real(Path(self.cfg['software_dir'])/'ventoy-linux-setup.run')
-            setup_uid = setup.stat().st_uid
             state_gid = self.state.stat().st_gid
-            os.chown(setup, setup_uid, state_gid)
-            os.chmod(setup, 0o740)
-            for pkg in ('ventoy-linux-setup.deb', 'ventoy-linux-setup.rpm'):
+            for pkg, mode in (('ventoy-linux-setup.run', 0o740), ('ventoy-linux-setup.deb', 0o640), ('ventoy-linux-setup.rpm', 0o640)):
                 if pkg in m.get('files', {}):
                     pkg_path = real(Path(self.cfg['software_dir'])/pkg)
-                    os.chown(pkg_path, setup_uid, state_gid)
-                    os.chmod(pkg_path, 0o640)
+                    os.chown(pkg_path, pkg_path.stat().st_uid, state_gid)
+                    os.chmod(pkg_path, mode)
             staged = {e['id']: e for e in m['entries']}
             for e in state.get('pxe_entries') or []:
                 e['preparation'] = staged[e['id']]['preparation']
@@ -769,8 +807,10 @@ class Release:
             public = dict(name=m['name'], version=m['version'], previous_version=baseline['version'],
                           transaction_id=transaction_id,
                           source_commit=m['source_commit'], published=datetime.datetime.utcnow().isoformat()+'Z',
-                          setup_sha256=m['files']['ventoy-linux-setup.run'], binary_sha256=m['files']['ventoy-center'],
+                          binary_sha256=m['files']['ventoy-center'],
                           entry_count=m['entry_count'], rollback_available=True, physical_acceptance='pending')
+            if 'ventoy-linux-setup.run' in m['files']:
+                public['setup_sha256'] = m['files']['ventoy-linux-setup.run']
             if 'ventoy-linux-setup.deb' in m['files']:
                 public['deb_sha256'] = m['files']['ventoy-linux-setup.deb']
             if 'ventoy-linux-setup.rpm' in m['files']:
@@ -785,6 +825,9 @@ class Release:
             for src, target in targets:
                 if digest(src) != digest(target):
                     raise ValueError('Published file mismatch')
+            for legacy in retired_targets:
+                if legacy.exists() or legacy.is_symlink():
+                    raise ValueError('Retired legacy file still present after publication: ' + str(legacy))
             self.audit_published(m['entry_count'])
             subprocess.run(['systemctl', 'start', 'iventoy.service'], check=True)
             self.restore_network(network)
@@ -812,12 +855,17 @@ class Release:
         records = read(backup/'files.json')
         allowed = {str(dst) for _, dst in self.mappings(m)}
         optional_new = self.optional_package_targets()
-        saved_hashes = {r['target']: r.get('sha256') for r in records}
-        if len(records) != len(allowed) or set(saved_hashes) != allowed:
+        allowed_retired = {str(p) for p in self.retired_legacy_targets(m)}
+        active_records = [r for r in records if not r.get('retired')]
+        retired_records = [r for r in records if r.get('retired')]
+        saved_hashes = {r['target']: r.get('sha256') for r in active_records}
+        if len(active_records) != len(allowed) or set(saved_hashes) != allowed:
             raise ValueError('Backup destinations differ from managed release')
+        if any(r['target'] not in allowed_retired for r in retired_records) or len({r['target'] for r in retired_records}) != len(retired_records):
+            raise ValueError('Invalid retired backup target')
         for r in records:
             if r.get('existed', True) is False:
-                if r['target'] not in optional_new or 'saved' in r or 'sha256' in r:
+                if r.get('retired') or r['target'] not in optional_new or 'saved' in r or 'sha256' in r:
                     raise ValueError('Invalid non-existent backup target')
                 continue
             if digest(child(backup, r['saved'])) != r['sha256']:

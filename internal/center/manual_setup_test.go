@@ -241,10 +241,7 @@ func TestManualSetupDownload(t *testing.T) {
 			}
 		}
 		run := request(s, "GET", "/api/linux-manual-setup?format=run", s.admin, nil)
-		mustCode(t, run, http.StatusOK)
-		if !bytes.Equal(run.Body.Bytes(), manualSetupLauncher(w.Body.Bytes())) || !strings.Contains(run.Header().Get("Content-Disposition"), ".run") {
-			t.Fatal("self-extracting download differs from verified archive")
-		}
+		mustCode(t, run, http.StatusBadRequest)
 		debW := request(s, "GET", "/api/linux-manual-setup?format=deb", s.admin, nil)
 		mustCode(t, debW, http.StatusOK)
 		rpmW := request(s, "GET", "/api/linux-manual-setup?format=rpm", s.admin, nil)

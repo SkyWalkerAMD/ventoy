@@ -94,9 +94,11 @@ Secure Boot 首次使用外部签名驱动可能需要控制台 MOK 注册；未
 
 日志：`/var/log/ventoy-manual-init.log`。账户及配置备份：`/var/lib/ventoy-center/manual-init/`；主机名备份：`/var/backups/safe-server-init/`。驱动按原包说明回退，动态构建路径为 `/var/lib/e610-ixgbe/manual-系统-内核/payload/install.sh --rollback`。
 
-管理端 API 为经过管理员认证的 `/api/linux-manual-setup?format=run`，不含控制器令牌。服务端需要在配置的 `PackageDir` 放置原始 `E610-MultiOS-6.4.5-r4.tar.gz`，固定 SHA-256 为 `35cfb7ef582d95e8f005220b518aa2a7a1acc44aac95d65c94acfbd65055f1af`；缺失或校验错误时拒绝生成。`/api/linux-manual-setup` 保留 tar.gz 下载。
+管理端 API 为经过管理员认证的 `/api/linux-manual-setup?format=deb|rpm`，不含控制器令牌（旧版 `?format=run` 已于 alpha.79 退役）。服务端需要在配置的 `PackageDir` 放置原始 `E610-MultiOS-6.4.5-r4.tar.gz`，固定 SHA-256 为 `35cfb7ef582d95e8f005220b518aa2a7a1acc44aac95d65c94acfbd65055f1af`；缺失或校验错误时拒绝生成。`/api/linux-manual-setup` 保留 tar.gz 下载。
 
-`/api/linux-manual-setup?format=injection&pkg=deb|rpm`（或传 `&iso=<ISO名>` 自动推断）生成 `ventoy-manual-preload.tar.gz`。将其绑定到普通 Linux ISO 的启动注入文件，不绑定自动安装答案。从 alpha.78 起，注入包仅包含与系统家族匹配的离线原生软件包（Ubuntu/Debian 含 `.deb`，CentOS/Rocky/AlmaLinux/RHEL 含 `.rpm`，不再内置 `.run`）、Debian d-i 的 `finish-install.d`、Anaconda 的 `post-scripts` 和 Ubuntu 的安装收尾钩子。安装结束时校验 SHA-256 与目标 `/etc/os-release` 后通过目标系统自身 `dpkg`/`rpm` 离线安装到 `/usr/bin/ventoy-linux-setup` 与 `/usr/lib/ventoy-linux-setup/`（策略 3A：仅安装程序文件，不改动主机配置）；目标系统的 `/root/README-ventoy-setup.txt` 提供操作说明。启动配置只属于安装器环境，不会在已安装系统中启用自动执行 setup 的服务。
+`/api/linux-manual-setup?format=injection&pkg=deb|rpm`（或传 `&iso=<ISO名>` 自动推断）生成 `ventoy-manual-preload.tar.gz`。从 alpha.79 起：
+- **手动 PXE**（`copy-to-target.sh --manual`）保持与原版 ISO 一致：不预装 `ventoy-linux-setup`、不写 `/root/README-ventoy-*.txt`、不安装静默首启汇报、不改写目标系统 APT 源；仅在 Ubuntu/Debian 写入 `/usr/local/sbin/ventoy-center-update-policy` 及其 `/var/lib/ventoy-center/kernel-policy/` 内核锁定与禁自动更新策略（EL7–10 目标盘零额外文件）。
+- **自动 PXE**（`copy-to-target.sh --automatic`）在装机结束时校验 SHA-256 与目标 `/etc/os-release` 后通过目标系统自身 `dpkg`/`rpm` 离线安装对应的 `.deb`/`.rpm` 到 `/usr/bin/ventoy-linux-setup` 与 `/usr/lib/ventoy-linux-setup/`（策略 3A：仅安装程序文件，不改动主机配置），并保留静默首启汇报与安装缓存。
 
 Ubuntu 20.04.3 的 Subiquity 尚无原生 postinst 目录，因此在安装器的完成阶段增加复制回调，保留原交互流程；Ubuntu 26 桌面版保留原启动参数和全部内置完成钩子，只增加预置复制。两种兼容启动包装都不传入自动安装参数，不修改原始 snap 文件。
 

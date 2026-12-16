@@ -1,5 +1,11 @@
 # 开发记录
 
+## 0.3.0-alpha.79 — 2026-12-16
+
+- Keep **manual PXE** installations stock ISO (`copy-to-target.sh --manual`, default): do not install `ventoy-linux-setup`, do not write `/root/README-ventoy-*.txt`, do not install `/usr/local/lib/ventoy-install-support` or `ventoy-install-report.{service,timer}`, and do not rewrite target APT sources to the center cache (`finish-debian-cache`, `manual-ubuntu-policy.py`, `prepare-live.sh`, `start-debian-watch.sh`, hardened against 0-byte/foreign `/ventoy/autoinstall` and supporting Debian `/preseed.cfg`). On Ubuntu/Debian manual PXE, install only `/usr/local/sbin/ventoy-center-update-policy` (and its `/var/lib/ventoy-center/kernel-policy/` + APT hold/pin/timer-mask state, with full symlink guards); on EL7–10 manual PXE, leave zero extra Ventoy files on target.
+- Keep **automatic PXE** installations (`copy-to-target.sh --automatic` invoked by `user-data`, `kickstart.cfg`, `preseed.cfg`, and `ubiquity-late.sh`) offline-installing the matching native `.deb`/`.rpm` `ventoy-linux-setup` package (Policy 3A), quiet first-boot installation report/support tools, and APT installer cache.
+- Retire legacy `.run` artifacts from center `tools/`, Web UI download buttons, `/api/linux-manual-setup?format=run` (HTTP 400), `/software/v1/setup-release` (DEB/RPM only; `/download` requires `format=deb|rpm`; `setup-release.py` updated to accept DEB/RPM-only release metadata — pre-existing `alpha.77`/`alpha.78` packaged nodes require a one-time `dpkg -i`/`rpm -Uvh` upgrade to `alpha.79` before resuming automatic self-updates), `/api/operations/audit` (validating `tools_deb_matches`, `tools_rpm_matches`, and all PXE entries), and `deploy/release.py` (automatically backing up, TOCTOU-verifying, and removing any pre-existing `tools/ventoy-linux-setup.run` on activation while preserving byte-for-byte rollback to `alpha.78`).
+
 ## 0.3.0-alpha.78 — 2026-12-16
 
 - Switch all Linux PXE preload injections (manual and automatic installations across Ubuntu 20–26, Debian 10–13, and CentOS/Rocky/AlmaLinux/RHEL 7–10) from embedding `/root/ventoy-linux-setup.run` to embedding only the matching native offline package (`ventoy-manual-preload/ventoy-linux-setup.deb` for Ubuntu/Debian, `ventoy-manual-preload/ventoy-linux-setup.rpm` for EL7–10, packed mode `0600`), keeping initramfs injection size unchanged (~45 MB).

@@ -308,6 +308,40 @@ class Lifecycle(unittest.TestCase):
         self.r.rollback()
         self.assertFalse(self.setup.exists())
 
+    def test_retire_legacy_run_on_deb_rpm_only_publish_and_restore_on_rollback(self):
+        deb = self.root/'tools/ventoy-linux-setup.deb'
+        rpm = self.root/'tools/ventoy-linux-setup.rpm'
+        deb.write_bytes(b'old deb'); deb.chmod(0o640)
+        rpm.write_bytes(b'old rpm'); rpm.chmod(0o640)
+        (self.r.dir/'ventoy-linux-setup.deb').write_bytes(b'new deb package')
+        (self.r.dir/'ventoy-linux-setup.rpm').write_bytes(b'new rpm package')
+        (self.r.dir/'ventoy-linux-setup.run').unlink()
+        del self.manifest['files']['ventoy-linux-setup.run']
+        self.manifest['files']['ventoy-linux-setup.deb'] = release.digest(self.r.dir/'ventoy-linux-setup.deb')
+        self.manifest['files']['ventoy-linux-setup.rpm'] = release.digest(self.r.dir/'ventoy-linux-setup.rpm')
+        release.save(self.r.dir/'manifest.json', self.manifest)
+        # Predecessor has legacy tools/ventoy-linux-setup.run -> activate backs up & unlinks it, rollback restores it.
+        self.setup.write_bytes(b'legacy run bytes'); self.setup.chmod(0o740)
+        self.r.activate()
+        self.assertFalse(self.setup.exists())
+        self.assertEqual(deb.read_bytes(), b'new deb package')
+        self.assertEqual(rpm.read_bytes(), b'new rpm package')
+        status = release.read(self.data/'release-status.json')
+        self.assertNotIn('setup_sha256', status)
+        self.assertEqual(status['deb_sha256'], self.manifest['files']['ventoy-linux-setup.deb'])
+        self.assertEqual(status['rpm_sha256'], self.manifest['files']['ventoy-linux-setup.rpm'])
+        self.r.rollback()
+        self.assertEqual(self.setup.read_bytes(), b'legacy run bytes')
+        self.assertEqual(self.setup.stat().st_mode & 0o777, 0o740)
+        self.assertEqual(deb.read_bytes(), b'old deb')
+        self.assertEqual(rpm.read_bytes(), b'old rpm')
+        # Subsequent upgrade where tools/ventoy-linux-setup.run is already absent succeeds cleanly.
+        self.setup.unlink()
+        self.r.activate()
+        self.assertFalse(self.setup.exists())
+        self.r.rollback()
+        self.assertFalse(self.setup.exists())
+
     def test_legacy_rollback_checks_entry_hash_against_actual_backup(self):
         self.r.activate()
         status = release.read(self.data/'release-status.json')
@@ -595,15 +629,21 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(release.read(self.r.dir/'transaction.json')['state'],'rolled-back')
 
     def test_service_file_audit_requires_setup_and_all_entries(self):
-        for report in [{'tools_setup_matches':False,'entries':[{'passed':True}]},
+        for report in [{'entries':[{'passed':True}]},
+                       {'tools_setup_matches':False,'entries':[{'passed':True}]},
                        {'tools_setup_matches':True,'entries':[]},
-                       {'tools_setup_matches':True,'entries':[{'passed':False}]}]:
+                       {'tools_setup_matches':True,'entries':[{'passed':False}]},
+                       {'tools_deb_matches':False,'tools_rpm_matches':True,'entries':[{'passed':True}]},
+                       {'tools_deb_matches':True,'tools_rpm_matches':False,'entries':[{'passed':True}]},
+                       {'tools_setup_matches':False,'tools_deb_matches':True,'tools_rpm_matches':True,'entries':[{'passed':True}]}]:
             with mock.patch.object(self.r,'api',return_value=json.dumps(report).encode()):
                 with self.assertRaisesRegex(RuntimeError,'audit failed'):
                     release.Release.audit_published(self.r,1)
-        report={'tools_setup_matches':True,'entries':[{'passed':True}]}
-        with mock.patch.object(self.r,'api',return_value=json.dumps(report).encode()):
-            release.Release.audit_published(self.r,1)
+        for report in [{'tools_setup_matches':True,'entries':[{'passed':True}]},
+                       {'tools_deb_matches':True,'tools_rpm_matches':True,'entries':[{'passed':True}]},
+                       {'tools_setup_matches':True,'tools_deb_matches':True,'tools_rpm_matches':True,'entries':[{'passed':True}]}]:
+            with mock.patch.object(self.r,'api',return_value=json.dumps(report).encode()):
+                release.Release.audit_published(self.r,1)
 
     def test_active_task_blocks_before_stop(self):
         state=release.read(self.r.state);state['jobs']=[dict(id='running',state='installing')];release.save(self.r.state,state)

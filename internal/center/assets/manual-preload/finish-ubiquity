@@ -1,3 +1,3 @@
 #!/bin/sh
 set -eu
-exec /bin/sh /usr/local/lib/ventoy-preload/copy-to-target.sh "${1:-/target}"
+exec /bin/sh /usr/local/lib/ventoy-preload/copy-to-target.sh --manual "${1:-/target}"

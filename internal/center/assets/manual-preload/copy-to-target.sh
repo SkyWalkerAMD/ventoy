@@ -1,17 +1,41 @@
 #!/bin/sh
-# Installer completion hook: offline-install the native ventoy-linux-setup
-# DEB/RPM package (Policy 3A: files only, never executes setup configuration).
+# Installer completion hook:
+# - --manual (default): keep installed OS stock ISO; apply only Ubuntu/Debian
+#   kernel lock & disable automatic updates (+ optional explicit ventoy.bmc).
+#   Never install ventoy-linux-setup, READMEs, APT cache rewrites, or report timers.
+# - --automatic: offline-install the matching native ventoy-linux-setup DEB/RPM
+#   package (Policy 3A: files only), install quiet first-boot support & APT cache.
 set -eu
 src=${0%/*}
 [ "$src" != "$0" ] || src=.
 src=$(CDPATH= cd -- "$src" && pwd)
+mode=manual
+case "${1:-}" in
+    --manual) mode=manual; shift ;;
+    --automatic) mode=automatic; shift ;;
+esac
 target=${1:-${TARGET_MOUNT_POINT:-/target}}
 [ "$target" != / ] && [ -d "$target" ] && [ -f "$target/etc/os-release" ] || {
     echo 'Ventoy preload: installed target root is missing' >&2; exit 1;
 }
 target=$(readlink -f "$target")
 [ "$target" != / ] || exit 1
-# No symlink in the destination may redirect writes outside the target.
+
+if [ "$mode" = manual ]; then
+    # If an automatic installation already completed on this target, do not alter it.
+    if [ -f "$target/var/lib/ventoy-center/install-mode" ] &&
+       [ ! -L "$target/var/lib/ventoy-center/install-mode" ] &&
+       [ "$(head -n 1 "$target/var/lib/ventoy-center/install-mode" 2>/dev/null || true)" = automatic ]; then
+        /bin/sh "$src/ubuntu-reboot.sh"
+        exit 0
+    fi
+    /bin/sh "$src/target-update-policy.sh" "$target"
+    /bin/sh "$src/bmc-display-target.sh" "$target"
+    /bin/sh "$src/ubuntu-reboot.sh"
+    exit 0
+fi
+
+# Automatic PXE path: no symlink in the destination may redirect writes outside target.
 # Note: /etc/os-release itself may legitimately be a symlink to ../usr/lib/os-release.
 for dir in \
     "$target/root" "$target/etc" "$target/var" "$target/var/lib" "$target/var/lib/ventoy-center" \
@@ -211,6 +235,11 @@ printf '%s\n' 'PRELOADED_ONLY' "format=$pkg_ext" "sha256=$digest" "cli_sha256=$c
 chmod 0600 "$tmp"
 mv -f -- "$tmp" "$status"
 tmp=
+
+mode_file=$target/var/lib/ventoy-center/install-mode
+[ ! -L "$mode_file" ] && [ ! -d "$mode_file" ] || exit 1
+printf 'automatic\n' > "$mode_file"
+
 /bin/sh "$src/target-update-policy.sh" "$target"
 /bin/sh "$src/bmc-display-target.sh" "$target"
 /bin/sh "$src/support-cache.sh" "$target"

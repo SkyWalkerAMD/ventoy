@@ -273,6 +273,10 @@ func (s *Server) manualSetupPackage(format string) ([]byte, error) {
 
 func (s *Server) linuxManualSetup(w http.ResponseWriter, r *http.Request) {
 	format := r.URL.Query().Get("format")
+	if format == "run" {
+		http.Error(w, "Legacy .run format is retired; use format=deb or format=rpm", http.StatusBadRequest)
+		return
+	}
 	if format == "deb" || format == "rpm" {
 		pkg, err := s.manualSetupPackage(format)
 		if err != nil {
@@ -359,10 +363,6 @@ func (s *Server) linuxManualSetup(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-	} else if format == "run" {
-		bundle = manualSetupLauncher(bundle)
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Disposition", `attachment; filename="ventoy-linux-setup.run"`)
 	} else {
 		w.Header().Set("Content-Type", "application/gzip")
 		w.Header().Set("Content-Disposition", `attachment; filename="ventoy-manual-setup.tar.gz"`)

@@ -112,9 +112,13 @@ class SetupRelease(unittest.TestCase):
         pkg_bytes = b'fake deb payload bytes'
         pkg_sha = hashlib.sha256(pkg_bytes).hexdigest()
         pkg_name = 'ventoy-linux-setup_0.3.0~alpha.77-1_all.deb'
-        self.manifest['packages'] = {
-            'deb': dict(filename=pkg_name, version='0.3.0~alpha.77-1', sha256=pkg_sha, bytes=len(pkg_bytes)),
-            'rpm': dict(filename='ventoy-linux-setup-0.3.0~alpha.77-1.noarch.rpm', version='0:0.3.0~alpha.77-1', sha256=pkg_sha, bytes=len(pkg_bytes)),
+        # Alpha.79+ /software/v1/setup-release omits retired top-level .run sha256/bytes.
+        self.manifest = {
+            'version': '0.3.0-alpha.79',
+            'packages': {
+                'deb': dict(filename=pkg_name, version='0.3.0~alpha.77-1', sha256=pkg_sha, bytes=len(pkg_bytes)),
+                'rpm': dict(filename='ventoy-linux-setup-0.3.0~alpha.77-1.noarch.rpm', version='0:0.3.0~alpha.77-1', sha256=pkg_sha, bytes=len(pkg_bytes)),
+            },
         }
         self.data = pkg_bytes
         tools_dir = self.root / 'ventoy-tools'

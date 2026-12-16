@@ -1,5 +1,6 @@
 #!/bin/sh
-# Native d-i pre-pkgsel hook: base system/kernel is already installed from DVD.
-# Cache official mirror dependencies before tasksel (SSH) and grub-installer.
+# Native d-i pre-pkgsel hook: apply center APT cache ONLY for automatic PXE
+# installs. Manual PXE installations keep stock official distribution sources.
 set -eu
+[ -s /ventoy/autoinstall ] || [ -s /preseed.cfg ] || [ -f /tmp/ventoy-center-guard.sh ] || exit 0
 /bin/sh /ventoy-manual-preload/support-cache.sh /target

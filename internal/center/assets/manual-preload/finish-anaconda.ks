@@ -5,5 +5,5 @@ if [ -f /mnt/sysroot/etc/os-release ]; then
 else
     target=/mnt/sysimage
 fi
-/bin/sh /usr/local/lib/ventoy-preload/copy-to-target.sh "$target"
+/bin/sh /usr/local/lib/ventoy-preload/copy-to-target.sh --manual "$target"
 %end

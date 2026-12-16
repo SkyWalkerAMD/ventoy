@@ -1,6 +1,7 @@
 package center
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -142,27 +143,37 @@ func TestSetupReleaseCapabilityAndAudit(t *testing.T) {
 	s, e := pxeFixture(t, "ubuntu-22.04")
 	s.config.SoftwareDir = t.TempDir()
 	s.manualBundle, _ = packManualSetup(map[string][]byte{"VERSION": []byte(Version), "install.sh": []byte("echo fixture")})
-	run := manualSetupLauncher(s.manualBundle)
-	expected := fmt.Sprintf("%x", sha256.Sum256(run))
+	debPkg, err := s.manualSetupPackage("deb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rpmPkg, err := s.manualSetupPackage("rpm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedDeb := fmt.Sprintf("%x", sha256.Sum256(debPkg))
+	expectedRpm := fmt.Sprintf("%x", sha256.Sum256(rpmPkg))
 	mustCode(t, request(s, "GET", "/software/v1/setup-release", "", nil), 401)
 	mustCode(t, request(s, "GET", "/software/v1/setup-release", s.admin, nil), 401)
 	mustCode(t, request(s, "GET", "/api/operations", s.softwareToken(), nil), 401)
 	w := request(s, "GET", "/software/v1/setup-release", s.softwareToken(), nil)
 	mustCode(t, w, 200)
-	if !strings.Contains(w.Body.String(), expected) {
-		t.Fatal("manifest differs from runner")
+	if !strings.Contains(w.Body.String(), expectedDeb) || !strings.Contains(w.Body.String(), expectedRpm) {
+		t.Fatal("manifest missing deb/rpm digests", w.Body.String())
 	}
-	w = request(s, "GET", "/software/v1/setup-release/download", s.softwareToken(), nil)
+	if strings.Contains(w.Body.String(), `"sha256":"`+fmt.Sprintf("%x", sha256.Sum256(manualSetupLauncher(s.manualBundle)))) {
+		t.Fatal("retired legacy .run digest leaked into setup-release")
+	}
+	// Legacy .run download (empty or format=run) is retired and must return 400
+	mustCode(t, request(s, "GET", "/software/v1/setup-release/download", s.softwareToken(), nil), 400)
+	mustCode(t, request(s, "GET", "/software/v1/setup-release/download?format=run", s.softwareToken(), nil), 400)
+	w = request(s, "GET", "/software/v1/setup-release/download?format=deb", s.softwareToken(), nil)
 	mustCode(t, w, 200)
-	if string(run) != w.Body.String() {
-		t.Fatal("download differs")
+	if !bytes.Equal(debPkg, w.Body.Bytes()) {
+		t.Fatal("deb download differs")
 	}
-	debPkg, err := s.manualSetupPackage("deb")
-	if err != nil {
-		t.Fatal(err)
-	}
-	expectedDeb := fmt.Sprintf("%x", sha256.Sum256(debPkg))
-	os.WriteFile(filepath.Join(s.config.SoftwareDir, "ventoy-linux-setup.run"), run, 0700)
+	os.WriteFile(filepath.Join(s.config.SoftwareDir, "ventoy-linux-setup.deb"), debPkg, 0640)
+	os.WriteFile(filepath.Join(s.config.SoftwareDir, "ventoy-linux-setup.rpm"), rpmPkg, 0640)
 	s.store.update(func(st *State) error {
 		p := findPXEEntry(st, e.ID).Preparation
 		p.Release = Version
@@ -177,7 +188,10 @@ func TestSetupReleaseCapabilityAndAudit(t *testing.T) {
 		return a
 	}
 	a := audit()
-	if a["tools_setup_matches"] != true || a["entries"].([]any)[0].(map[string]any)["passed"] != true {
+	if _, hasLegacy := a["tools_setup_matches"]; hasLegacy {
+		t.Fatal("retired tools_setup_matches must not appear in audit response", a)
+	}
+	if a["tools_deb_matches"] != true || a["tools_rpm_matches"] != true || a["entries"].([]any)[0].(map[string]any)["passed"] != true {
 		t.Fatal(a)
 	}
 	source := filepath.Join(s.config.ISODir, e.ISO)
@@ -207,12 +221,12 @@ func TestSetupReleaseCapabilityAndAudit(t *testing.T) {
 	if audit()["entries"].([]any)[0].(map[string]any)["passed"] != true {
 		t.Fatal("restoring the verified ISO did not restore audit status")
 	}
-	if err := os.Remove(filepath.Join(s.config.SoftwareDir, "ventoy-linux-setup.run")); err != nil {
+	if err := os.Remove(filepath.Join(s.config.SoftwareDir, "ventoy-linux-setup.deb")); err != nil {
 		t.Fatal(err)
 	}
 	missing := audit()
-	if missing["tools_setup_matches"] != false || missing["tools_setup_error"] == "" {
-		t.Fatal("missing/unreadable setup must be distinguished from a checksum mismatch", missing)
+	if missing["tools_deb_matches"] != false || missing["tools_deb_error"] == "" || missing["tools_rpm_matches"] != true {
+		t.Fatal("missing/unreadable deb setup must be distinguished from a checksum mismatch", missing)
 	}
 	os.WriteFile(filepath.Join(s.config.IVentoyRoot, e.Preparation.ScriptPath), []byte("tampered"), 0600)
 	if audit()["entries"].([]any)[0].(map[string]any)["passed"] != false {

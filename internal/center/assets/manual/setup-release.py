@@ -76,7 +76,7 @@ def save_checksum(destination, digest):
             os.unlink(temporary)
 
 
-def fetch_release(client):
+def fetch_release(client, require_legacy=False):
     response = client.get('setup-release', {})
     try:
         raw = response.read(32769)
@@ -85,8 +85,11 @@ def fetch_release(client):
     if len(raw) > 32768:
         raise RuntimeError('Release metadata too large')
     release = json.loads(raw.decode('utf-8'))
-    if not re.match(r'^[a-f0-9]{64}\Z', release.get('sha256', '')) or not valid_byte_size(release.get('bytes')):
+    if not isinstance(release, dict) or not isinstance(release.get('version'), str if sys.version_info[0] >= 3 else basestring) or not release.get('version'):
         raise RuntimeError('Invalid setup release metadata')
+    if require_legacy:
+        if not re.match(r'^[a-f0-9]{64}\Z', release.get('sha256', '')) or not valid_byte_size(release.get('bytes')):
+            raise RuntimeError('Invalid setup release metadata')
     return release
 
 
@@ -326,7 +329,7 @@ def execute(action, destination=None):
     if action not in ('--check-version', '--update-setup'):
         raise ValueError('Unknown setup release action')
     client = load_client()
-    release = fetch_release(client)
+    release = fetch_release(client, require_legacy=True)
     with open(os.path.join(HERE, 'VERSION')) as f:
         current = f.read().strip()
     print('SETUP_VERSION: local=%s center=%s' % (current, release['version']))

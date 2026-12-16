@@ -32,7 +32,7 @@ function installAPI() {
     else if (url === '/api/operations') value = {version:fixture.overview.version,entries:[{iso:entry.iso,current:true}],active_tasks:[]};
     else if (url === '/api/operations/audit') {
       ok=!fixture.rejectAudit;
-      value=ok?{version:fixture.overview.version,tools_setup_matches:true,entries:[{iso:entry.iso,passed:false,problems:['missing file: menu.cfg']}]}:{error:'fixture audit unavailable'};
+      value=ok?{version:fixture.overview.version,tools_deb_matches:true,tools_rpm_matches:true,entries:[{iso:entry.iso,passed:false,problems:['missing file: menu.cfg']}]}:{error:'fixture audit unavailable'};
     }
     else if (url !== '/api/installer-cache' && url !== '/api/pxe/entries/menu-id') throw new Error('Unexpected request: '+url);
     return {ok,status:ok?200:400,json:async()=>value};
@@ -108,6 +108,8 @@ async function verifyConsole() {
     const report=dialog('release-audit-entries');
     check(!report.hidden && report.textContent.includes('missing file: menu.cfg') && report.textContent.includes('rocky-9.iso'),'polling erased per-file audit failures');
     check(dialog('release-audit').textContent.includes('0/1') && dialog('release-audit').textContent.includes('controller-build'),'audit snapshot lost version or counts');
+    check(!dialog('download-linux-manual') && !dialog('download-software-setup'),'retired .run download button still present in DOM');
+    check(Boolean(dialog('download-linux-manual-deb')) && Boolean(dialog('download-linux-manual-rpm')) && Boolean(dialog('download-software-setup-deb')) && Boolean(dialog('download-software-setup-rpm')),'DEB/RPM download buttons missing');
     fixture.rejectAudit=true;
     dialog('audit-release').click();
     await tick();

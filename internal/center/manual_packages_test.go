@@ -470,9 +470,8 @@ func TestManualSetupPackageHTTPAndSoftwareExclusion(t *testing.T) {
 	}
 	mustCode(t, request(s, "GET", "/software/v1/setup-release/download?format=zip", s.softwareToken(), nil), http.StatusBadRequest)
 
-	// Audit checks .run, .deb, .rpm in SoftwareDir and per-OS native package SHA256 on PXE entries.
+	// Audit checks .deb and .rpm in SoftwareDir (no legacy .run) and per-OS native package SHA256 on PXE entries.
 	// A DEB profile with the legacy .run SHA-256 (or an RPM SHA-256) must FAIL audit.
-	os.WriteFile(filepath.Join(s.config.SoftwareDir, "ventoy-linux-setup.run"), run, 0700)
 	os.WriteFile(filepath.Join(s.config.SoftwareDir, "ventoy-linux-setup.deb"), debW.Body.Bytes(), 0640)
 	os.WriteFile(filepath.Join(s.config.SoftwareDir, "ventoy-linux-setup.rpm"), rpmW.Body.Bytes(), 0640)
 	for _, badSHA := range []string{expectedRun, rpmSHA} {
@@ -503,8 +502,8 @@ func TestManualSetupPackageHTTPAndSoftwareExclusion(t *testing.T) {
 	mustCode(t, auditMissing, http.StatusOK)
 	var am map[string]any
 	json.Unmarshal(auditMissing.Body.Bytes(), &am)
-	if am["tools_setup_matches"] != true || am["tools_deb_matches"] != false || am["tools_rpm_matches"] != false {
-		t.Fatalf("expected missing deb/rpm audit false: %v", am)
+	if _, hasLegacy := am["tools_setup_matches"]; hasLegacy || am["tools_deb_matches"] != false || am["tools_rpm_matches"] != false {
+		t.Fatalf("expected missing deb/rpm audit false without legacy tools_setup_matches: %v", am)
 	}
 	os.WriteFile(filepath.Join(s.config.SoftwareDir, "ventoy-linux-setup.deb"), debW.Body.Bytes(), 0640)
 	os.WriteFile(filepath.Join(s.config.SoftwareDir, "ventoy-linux-setup.rpm"), rpmW.Body.Bytes(), 0640)
@@ -513,8 +512,8 @@ func TestManualSetupPackageHTTPAndSoftwareExclusion(t *testing.T) {
 	var aok map[string]any
 	json.Unmarshal(auditOK.Body.Bytes(), &aok)
 	entriesOK := aok["entries"].([]any)
-	if aok["tools_setup_matches"] != true || aok["tools_deb_matches"] != true || aok["tools_rpm_matches"] != true || entriesOK[0].(map[string]any)["passed"] != true {
-		t.Fatalf("expected all tools setup artifacts and entry audit to pass: %v", aok)
+	if _, hasLegacy := aok["tools_setup_matches"]; hasLegacy || aok["tools_deb_matches"] != true || aok["tools_rpm_matches"] != true || entriesOK[0].(map[string]any)["passed"] != true {
+		t.Fatalf("expected all tools setup deb/rpm artifacts and entry audit to pass: %v", aok)
 	}
 
 	// Setup packages/archives/bare binaries placed in tools/ must NEVER leak into ordinary software groups/manifests.

@@ -196,10 +196,8 @@ async function downloadSetupArtifact(buttonEl, format, fallbackName, notice) {
     buttonEl.disabled = false;
   }
 }
-$('#download-linux-manual').addEventListener('click', event => downloadSetupArtifact(event.currentTarget, 'run', 'ventoy-linux-setup.run', '完整配置包已下载；赋予执行权限后运行 sudo ./ventoy-linux-setup.run，即完成完整配置和软件安装'));
 $('#download-linux-manual-deb').addEventListener('click', event => downloadSetupArtifact(event.currentTarget, 'deb', 'ventoy-linux-setup.deb', 'DEB 配置包已下载；离线执行 sudo dpkg -i ventoy-linux-setup_*.deb 安装，随后运行 sudo ventoy-linux-setup'));
 $('#download-linux-manual-rpm').addEventListener('click', event => downloadSetupArtifact(event.currentTarget, 'rpm', 'ventoy-linux-setup.rpm', 'RPM 配置包已下载；离线执行 sudo rpm -Uvh ventoy-linux-setup-*.rpm 安装，随后运行 sudo ventoy-linux-setup'));
-$('#download-software-setup').addEventListener('click', () => $('#download-linux-manual').click());
 $('#download-software-setup-deb').addEventListener('click', () => $('#download-linux-manual-deb').click());
 $('#download-software-setup-rpm').addEventListener('click', () => $('#download-linux-manual-rpm').click());
 $('#software-refresh').addEventListener('click',refreshSoftware);
@@ -351,7 +349,8 @@ async function refreshOperations(){
   try{
     const [o,c]=await Promise.all([api('/api/operations').then(r=>r.json()),api('/api/installer-cache').then(r=>r.json())]);
     const release=o.release||{};
-    $('#release-summary').replaceChildren(el('h2','当前管理端 '+o.version),el('p',release.published?`发布于 ${new Date(release.published).toLocaleString()} · 来源 ${release.source_commit||'未记录'}`:'尚未通过版本发布工具登记。'),el('p',`入口 ${o.entries.length} 个；版本一致 ${o.entries.filter(e=>e.current).length} 个；活动任务 ${o.active_tasks.length} 个。`),el('p',`setup SHA-256：${release.setup_sha256||'尚未登记'}`,'hash-value'),el('p',release.rollback_available?`保留回退版本：${release.previous_version}。实机结果见“实机验收”。`:'回退备份尚未登记。'));
+    const digestLine=release.deb_sha256||release.rpm_sha256?`DEB SHA-256：${release.deb_sha256||'尚未登记'} · RPM SHA-256：${release.rpm_sha256||'尚未登记'}`:`setup SHA-256：${release.setup_sha256||'尚未登记'}`;
+    $('#release-summary').replaceChildren(el('h2','当前管理端 '+o.version),el('p',release.published?`发布于 ${new Date(release.published).toLocaleString()} · 来源 ${release.source_commit||'未记录'}`:'尚未通过版本发布工具登记。'),el('p',`入口 ${o.entries.length} 个；版本一致 ${o.entries.filter(e=>e.current).length} 个；活动任务 ${o.active_tasks.length} 个。`),el('p',digestLine,'hash-value'),el('p',release.rollback_available?`保留回退版本：${release.previous_version}。实机结果见“实机验收”。`:'回退备份尚未登记。'));
     table($('#release-entries'),['系统入口','预置版本','版本状态'],o.entries.map(e=>[e.iso,e.release||'未知',e.current?'版本一致':'需要更新']));
     $('#cache-summary').replaceChildren(el('p',c.enabled?`缓存 ${gib(c.bytes)} / ${gib(c.max_bytes)}；正在下载 ${c.active_downloads} / ${c.concurrency} 个。`:'缓存未启用。'),el('p',`读取缓存 ${c.hits} 次，完成下载 ${c.downloads} 个，失败 ${c.failures} 次。`),el('p','同一文件合并下载；APT 保留原厂签名验证。预热结果只代表记录时间的依赖验证，未命中文件仍需上游可达。红帽系安装依赖优先使用 DVD。'));
     const warm=c.warm_evidence||[];
@@ -363,7 +362,7 @@ $('#audit-release').addEventListener('click',async event=>{
   const b=event.currentTarget, results=$('#release-audit-entries'), status=$('#release-audit-status');
   b.disabled=true;
   status.textContent='正在校验预置包和全部入口文件…';
-  try{const a=await(await post('/api/operations/audit')).json();const failed=a.entries.filter(e=>!e.passed);const pkgSummary=a.tools_deb_matches!==undefined?`；DEB ${a.tools_deb_matches?'一致':(a.tools_deb_error||'不一致')}；RPM ${a.tools_rpm_matches?'一致':(a.tools_rpm_error||'不一致')}`:'';$('#release-audit').textContent=`${new Date().toLocaleString('zh-CN')} 校验管理端 ${a.version}：${a.entries.length-failed.length}/${a.entries.length} 个入口通过；tools 中的 setup ${a.tools_setup_matches?'一致':(a.tools_setup_error||'内容不一致')}${pkgSummary}。`;
+  try{const a=await(await post('/api/operations/audit')).json();const failed=a.entries.filter(e=>!e.passed);const toolsText=a.tools_deb_matches!==undefined||a.tools_rpm_matches!==undefined?`tools 中 DEB ${a.tools_deb_matches?'一致':(a.tools_deb_error||'不一致')}；RPM ${a.tools_rpm_matches?'一致':(a.tools_rpm_error||'不一致')}`:`tools 中的 setup ${a.tools_setup_matches?'一致':(a.tools_setup_error||'内容不一致')}`;$('#release-audit').textContent=`${new Date().toLocaleString('zh-CN')} 校验管理端 ${a.version}：${a.entries.length-failed.length}/${a.entries.length} 个入口通过；${toolsText}。`;
     table(results,['系统入口','文件校验','详情'],a.entries.map(e=>[e.iso,e.passed?'通过':'未通过',e.problems.join('；')||'版本和校验值一致']));
     results.hidden=false;
     status.textContent='';

@@ -21,12 +21,21 @@ for pkg in ventoy-linux-setup.deb ventoy-linux-setup.rpm; do
     fi
 done
 [ "$copied_pkg" = 1 ] || { echo 'Ventoy preload: missing native setup package' >&2; exit 1; }
-if [ -f "$src/support-cache.sh" ]; then /bin/sh "$src/support-cache.sh" "$root"; fi
+vc_auto=0
+if [ -f "$root/ventoy-center-selected.cfg" ] ||
+   [ -f "$root/etc/systemd/system/snap.subiquity.subiquity-server.service.d/ventoy-center.conf" ] ||
+   [ -f "$root/etc/systemd/system/snap.ubuntu-desktop-bootstrap.subiquity-server.service.d/ventoy-center.conf" ] ||
+   [ -f /etc/cmdline.d/99-ventoy-center-ks.conf ]; then
+    vc_auto=1
+fi
+if [ "$vc_auto" = 1 ]; then
+    if [ -f "$src/support-cache.sh" ]; then /bin/sh "$src/support-cache.sh" "$root"; fi
+fi
 for item in "$src"/support-*; do
     [ ! -f "$item" ] || cp -p "$item" "$dest/"
 done
 cp -p "$src/acceptance.sh" "$dest/acceptance.sh"
-if [ -d "$root/etc/systemd/system" ]; then
+if [ "$vc_auto" = 1 ] && [ -d "$root/etc/systemd/system" ]; then
     cat > "$root/etc/systemd/system/ventoy-install-watch.service" <<'UNIT'
 [Unit]
 Description=Collect original installer errors without changing the installation
@@ -69,7 +78,7 @@ else
     fi
 fi
 # A selected automatic script has its own policy and answers. Do not shadow it.
-if [ ! -f /ventoy/autoinstall ] && [ ! -f "$root/ventoy-center-selected.cfg" ] && [ ! -x "$root/usr/bin/ubiquity" ] && [ ! -d "$root/usr/share/anaconda/post-scripts" ] && [ "${app:-}" != ubuntu-desktop-bootstrap ]; then
+if [ ! -s /ventoy/autoinstall ] && [ ! -f "$root/ventoy-center-selected.cfg" ] && [ ! -x "$root/usr/bin/ubiquity" ] && [ ! -d "$root/usr/share/anaconda/post-scripts" ] && [ "${app:-}" != ubuntu-desktop-bootstrap ]; then
     unit=$root/etc/systemd/system/snap.subiquity.subiquity-server.service.d
     mkdir -p "$unit"
     printf '[Service]\nExecStartPre=/usr/bin/python3 /usr/local/lib/ventoy-preload/manual-ubuntu-policy.py\n' > "$unit/80-ventoy-manual-update-policy.conf"

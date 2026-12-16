@@ -24,7 +24,7 @@ for profile in root.iterdir():
     user = job / 'user-data'
     if user.exists():
         cfg = yaml.safe_load(user.read_text())['autoinstall']
-        assert any('copy-to-target.sh /target' in c for c in cfg['late-commands'])
+        assert any('copy-to-target.sh --automatic /target' in c for c in cfg['late-commands'])
         for command in cfg['late-commands']:
             subprocess.run(['bash', '-n'], input=command, text=True, check=True)
     for mode in ('job', 'pxe'):

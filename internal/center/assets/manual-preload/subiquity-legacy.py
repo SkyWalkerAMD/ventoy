@@ -13,7 +13,7 @@ async def run_with_preload(self, *args, **kwargs):
     if not target or os.path.realpath(target) == "/":
         raise RuntimeError("Invalid manual installation target")
     await arun_command(
-        ["/bin/sh", "/usr/local/lib/ventoy-preload/copy-to-target.sh", target],
+        ["/bin/sh", "/usr/local/lib/ventoy-preload/copy-to-target.sh", "--manual", target],
         check=True,
     )
     return await original_run(self, *args, **kwargs)
