@@ -1,11 +1,17 @@
 # Ventoy Center 当前进度
 
-## 2026-12-16 · alpha.77 本地构建与验证就绪（待推送与发布）
+## 2026-12-16 · alpha.77 已发布
 
-- **纯 Go 原生 `.deb`/`.rpm` 打包**：`internal/center/manual_packages.go` 动态生成标准 `ventoy-linux-setup_<ver>-1_all.deb` 与 `ventoy-linux-setup-<ver>-1.noarch.rpm`（与 `.run` 同源、含 `E610-MultiOS-6.4.5-r4` 离线驱动、约 45 MB，零外部打包工具依赖）。DEB 仅依赖 `bash`，RPM 仅依赖 `/bin/bash`、`/bin/sh` 及基础 `rpmlib(...)`（`gzip` 载荷 + SHA-256 摘要 + `SOURCERPM` + `%config(noreplace)`），支持装机完成后离线直接 `dpkg -i` / `rpm -Uvh` 安装。
+生产中心 `192.168.1.2` 已更新至 `0.3.0-alpha.77`（提交 [`b95f710`](https://github.com/SkyWalkerAMD/ventoy/commit/b95f710b160766d44a76f9ff1fc7935e3bfa86b2)，发布名 `alpha77-setup-20261216`）。`ventoy-center.service` 与 `iventoy.service` 均为 `active`，54/54 个启用 PXE 入口全部通过原生绑定复核，`/api/operations/audit` 的 `.run`/`.deb`/`.rpm` 与全部入口校验均为通过，且回滚至 `0.3.0-alpha.76` 预检已验证就绪。运行中的 `ventoy-center` 摘要为 `2a107573b4fd5de6d43e8588230538095d462d1531dca1500d5d79ee13548366`；线上接口与中心 `tools/` 目录一致：
+
+- `ventoy-linux-setup.run`：`46,966,102` 字节，SHA-256 `31ec04f72aa38ffab5aa7da40ca726266dd728f42871df60251ad138e5395ad2`
+- `ventoy-linux-setup.deb`（`ventoy-linux-setup_0.3.0~alpha.77-1_all.deb`）：`47,005,130` 字节，SHA-256 `779f936ac6dfe41cc10058ca9dae23fdbfe5edcfdfb5ea4639a91bef3127edce`
+- `ventoy-linux-setup.rpm`（`ventoy-linux-setup-0.3.0~alpha.77-1.noarch.rpm`）：`47,132,798` 字节，SHA-256 `62774648a3966e3058b0fcbb1465b9e660adefd815ef91fabc313a01510d2ad4`
+
+- **纯 Go 原生 `.deb`/`.rpm` 打包**：`internal/center/manual_packages.go` 动态生成标准 `ventoy-linux-setup_<ver>-1_all.deb` 与 `ventoy-linux-setup-<ver>-1.noarch.rpm`（与 `.run` 同源、含 `E610-MultiOS-6.4.5-r4` 离线驱动、零外部打包工具依赖）。DEB 仅依赖 `bash`，RPM 仅依赖 `/bin/bash`、`/bin/sh` 及基础 `rpmlib(...)`（`gzip` 载荷 + SHA-256 摘要 + `SOURCERPM` + `%config(noreplace)`），支持装机完成后离线直接 `dpkg -i` / `rpm -Uvh` 安装。
 - **策略 3A / 4A 与 `.run` 平滑并存**：保留 `.run` 及全部 54 个 PXE 预置入口不变；安装/升级软件包仅更新 `/usr/bin/ventoy-linux-setup` 与 `/usr/lib/ventoy-linux-setup/`，已应用配置快照继续隔离在 `/opt/ventoy-manual/<hash>`，重启绝不静默迁移；直接 `dpkg -r`/`rpm -e` 仅移除配置包自身及未改动的 setup 单元，完整清理则使用 `sudo ventoy-linux-setup --uninstall [--dry-run]`（末尾自清理软件包）。
 - **管理端、Web UI、发布工具与诊断适配**：新增 `/api/linux-manual-setup?format=deb|rpm`、`/software/v1/setup-release` 软件包元数据与下载接口、Web 管理端 DEB/RPM 下载按钮、`deploy/release.py` 对 `tools/ventoy-linux-setup.{deb,rpm}` 的首次新增发布与无残留回滚、`/api/operations/audit` 同步校验、`software.go` 全路径过滤避免混入普通软件分发，以及 `support-report.sh`/`support-metadata.sh`/`acceptance.sh` 的打包模式校验适配。
-- **验证与独立红队审计**：在 Rocky 9.8 与 Windows 环境完成 `go vet`、`go test -count=1 ./...`、真实 45 MB E610 `.deb`/`.rpm` 构建与 `rpm -Kv`/`rpm -Uvh --test`/`rpm --root` 隔离生命周期/`ar x`+`md5sum` 校验、51 项发布回滚测试、16 项卸载测试、9 项升级测试、安装支持诊断测试、前端无头浏览器 DOM 契约测试及 3 项核心突变验证；独立只读红队审计发现的 1 P0 + 4 P1 + 4 P2 问题已全部修复并通过回归。Ubuntu/Debian/Rocky 容器原生 `dpkg -i`/`rpm -Uvh`（7 发行版矩阵）待推送后由 GitHub Actions CI 运行验证。
+- **验证与独立红队审计**：GitHub Actions CI [`49730153859`](https://github.com/SkyWalkerAMD/ventoy/actions/runs/49730153859) **14/14 全部通过**（涵盖 Ubuntu 22.04/24.04/26.04、Debian 12/13、Rocky 8/9/10 共 8 个发行版裸容器离线 `dpkg -i` / `rpm -Uvh`、Policy 3A/4A 与 v1->v2 升级验证、QEMU 存储守卫及全套 Go/Python/前端测试）；两轮独立只读红队审计共拦截并清零 1 P0 + 5 P1 + 4 P2，3 项核心突变验证全部通过。实机验收仍为 `pending`。
 
 ## 2026-12-16 · alpha.76 已发布
 
