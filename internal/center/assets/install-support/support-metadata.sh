@@ -46,11 +46,21 @@ emit release "$(cat "$state/install-release" 2>/dev/null || echo unknown)"
 emit cpu_vendor "$(sed -n 's/^vendor_id[[:space:]]*: //p' /proc/cpuinfo | head -n 1)"
 emit rootfs "$(findmnt -n -o FSTYPE / 2>/dev/null || true)"
 emit raid "$(if grep -q '^md' /proc/mdstat; then echo present; else echo absent; fi)"
-runner=/root/ventoy-linux-setup.run
-if [ -f "$state/manual-init/setup-source" ] && [ "$(cat "$state/manual-init/setup-source" 2>/dev/null || true)" = package ] && [ -f /usr/bin/ventoy-linux-setup ]; then
+if [ -f /usr/bin/ventoy-linux-setup ]; then
     runner=/usr/bin/ventoy-linux-setup
+    actual=$(sha256sum "$runner" 2>/dev/null | cut -d ' ' -f 1)
+    expected=$(cut -d ' ' -f 1 "$state/setup-cli.sha256" 2>/dev/null || true)
+    if [ -z "$expected" ]; then
+        expected=$(sed -n 's/^cli_sha256=//p' "$state/manual-setup-preloaded" 2>/dev/null | head -n 1)
+    fi
+    if [ -z "$expected" ] && command -v rpm >/dev/null 2>&1; then
+        expected=$(rpm -q --qf '[%{FILENAMES} %{FILEDIGESTS}\n]' ventoy-linux-setup 2>/dev/null | awk '$1=="/usr/bin/ventoy-linux-setup" && length($2)==64 {print $2; exit}')
+    fi
+else
+    runner=/root/ventoy-linux-setup.run
+    actual=$(sha256sum "$runner" 2>/dev/null | cut -d ' ' -f 1)
+    expected=$(cut -d ' ' -f 1 "$runner.sha256" 2>/dev/null || true)
 fi
-actual=$(sha256sum "$runner" 2>/dev/null | cut -d ' ' -f 1)
 emit setup_sha256 "$actual"
-emit setup_expected_sha256 "$(cut -d ' ' -f 1 /root/ventoy-linux-setup.run.sha256 2>/dev/null || true)"
+emit setup_expected_sha256 "$expected"
 setup_fields "$state/manual-init" "$actual" | sed 's/^setup=/setup_status=/;s/^/VC_META /'

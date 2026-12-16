@@ -10,9 +10,17 @@ src=$(CDPATH= cd -- "$src" && pwd)
 [ "$root" != / ] && [ -f "$root/etc/os-release" ] || exit 1
 mkdir -p "$root/usr/local/lib/ventoy-preload"
 dest=$root/usr/local/lib/ventoy-preload
-for name in ventoy-linux-setup.run setup.sha256 copy-to-target.sh bmc-display-target.sh README.txt software-README.txt subiquity-launch.sh subiquity-legacy.py subiquity-desktop.sh finish-subiquity ubuntu-reboot.sh linux-update-policy.sh target-update-policy.sh ubuntu-kernel.py manual-ubuntu-policy.py; do
+for name in setup.sha256 copy-to-target.sh bmc-display-target.sh README.txt software-README.txt subiquity-launch.sh subiquity-legacy.py subiquity-desktop.sh finish-subiquity ubuntu-reboot.sh linux-update-policy.sh target-update-policy.sh ubuntu-kernel.py manual-ubuntu-policy.py; do
     cp -p "$src/$name" "$dest/$name"
 done
+copied_pkg=0
+for pkg in ventoy-linux-setup.deb ventoy-linux-setup.rpm; do
+    if [ -f "$src/$pkg" ]; then
+        cp -p "$src/$pkg" "$dest/$pkg"
+        copied_pkg=1
+    fi
+done
+[ "$copied_pkg" = 1 ] || { echo 'Ventoy preload: missing native setup package' >&2; exit 1; }
 if [ -f "$src/support-cache.sh" ]; then /bin/sh "$src/support-cache.sh" "$root"; fi
 for item in "$src"/support-*; do
     [ ! -f "$item" ] || cp -p "$item" "$dest/"

@@ -87,11 +87,21 @@ mount_evidence() (
     done
     printf '%s_members=%s\n' "$prefix" "$(printf '%s\n' "$serials" | sort | paste -sd, -)"
 )
-runner=/root/ventoy-linux-setup.run
-if [ -f "$state/manual-init/setup-source" ] && [ "$(cat "$state/manual-init/setup-source" 2>/dev/null || true)" = package ] && [ -f /usr/bin/ventoy-linux-setup ]; then
+if [ -f /usr/bin/ventoy-linux-setup ]; then
     runner=/usr/bin/ventoy-linux-setup
+    actual=$(sha256sum "$runner" 2>/dev/null) || actual=
+    expected=$(cut -d ' ' -f 1 "$state/setup-cli.sha256" 2>/dev/null || true)
+    if [ -z "$expected" ]; then
+        expected=$(sed -n 's/^cli_sha256=//p' "$state/manual-setup-preloaded" 2>/dev/null | head -n 1)
+    fi
+    if [ -z "$expected" ] && command -v rpm >/dev/null 2>&1; then
+        expected=$(rpm -q --qf '[%{FILENAMES} %{FILEDIGESTS}\n]' ventoy-linux-setup 2>/dev/null | awk '$1=="/usr/bin/ventoy-linux-setup" && length($2)==64 {print $2; exit}')
+    fi
+else
+    runner=/root/ventoy-linux-setup.run
+    actual=$(sha256sum "$runner" 2>/dev/null) || actual=
+    expected=$(cut -d ' ' -f 1 "$runner.sha256" 2>/dev/null || true)
 fi
-actual=$(sha256sum "$runner" 2>/dev/null) || actual=
 {
     printf 'format=ventoy-acceptance-v3\n'
     printf 'time=%s\nboot_id=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$boot"
@@ -113,7 +123,7 @@ actual=$(sha256sum "$runner" 2>/dev/null) || actual=
     printf 'ipv4_global=%s\nipv6_global=%s\n' "$ipv4" "$ipv6"
     sh "$(dirname -- "$0")/support-metadata.sh" --setup-fields "$state/manual-init" "${actual%% *}"
     printf 'setup_sha256=%s\n' "${actual%% *}"
-    printf 'setup_expected_sha256=%s\n' "$(cut -d ' ' -f 1 "$runner.sha256" 2>/dev/null || true)"
+    printf 'setup_expected_sha256=%s\n' "$expected"
     printf '\n[storage]\n'; lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT
     printf '\n[raid]\n'; cat /proc/mdstat
     printf '\n[addresses]\n'; ip -4 -o addr show scope global; ip -6 -o addr show scope global

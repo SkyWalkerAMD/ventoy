@@ -199,45 +199,54 @@ def runner_files(runner):
     return files
 
 
-def managed_files(full, runner, active=True, retained_nodes=()):
+def managed_files(full, runner, active=True, retained_nodes=(), preloaded=False):
     files, folders, known = payload_files() if full else ({}, set(), {})
     files.update(runner_files(runner))
-    if not active:
+    if not active and not preloaded:
         return files, folders, []
-    receipts = software.read_state('setup-files.json', {})
-    candidates = [UNITS + 'ventoy-fyhoc-unlock.service', '/etc/ventoy-center/fyhoc-unlock.key',
-                  '/usr/local/lib/ventoy-center/fyhoc_unlock.py',
-                  NODE_CONNECTIONS['fyhocsys'], NODE_CONNECTIONS['sckocstp']]
-    retained_connections = set(NODE_CONNECTIONS[p] for p in retained_nodes if p in NODE_CONNECTIONS)
-    report = software.read_state('last-result.json', {})
-    if report.get('fyhoc_unlock') and regular(candidates[0]) and regular(candidates[1]):
-        # Legacy releases wrote no receipts. Require the exact generated unit
-        # plus the private setup key format, never a service-name match alone.
-        import fyhoc_unlock
-        with open(candidates[0], 'rb') as stream:
-            unit = stream.read(8192)
-        match = re.search(br'^ExecStart=(/[a-zA-Z0-9_./+-]+) ', unit, re.M)
-        if match and unit == fyhoc_unlock.unit_text(match.group(1).decode('ascii')).encode('ascii'):
-            receipts.setdefault(candidates[0], digest(candidates[0]))
-            if candidates[1] == fyhoc_unlock.KEY and candidates[1] not in receipts:
-                try:
-                    fyhoc_unlock.read_key()
-                    receipts[candidates[1]] = digest(candidates[1])
-                except (RuntimeError, ValueError, OSError):
-                    pass
-    for node in report.get('node_join') or []:
-        if node.get('program') in ('fyhocsys', 'sckocstp'):
-            import node_join
-            path = node_join.connection_path(node)
-            if path not in receipts and regular(path):
-                try:
-                    node_join.connection(node)
-                    receipts[path] = digest(path)
-                except RuntimeError:
-                    pass
-    if full:
-        candidates.extend(HOOKS)
-        candidates.extend(UNITS + name for name in SERVICES if name != 'ventoy-fyhoc-unlock.service')
+    receipts = software.read_state('setup-files.json', {}) if active else {}
+    candidates = []
+    retained_connections = set()
+    if active:
+        candidates.extend([UNITS + 'ventoy-fyhoc-unlock.service', '/etc/ventoy-center/fyhoc-unlock.key',
+                           '/usr/local/lib/ventoy-center/fyhoc_unlock.py',
+                           NODE_CONNECTIONS['fyhocsys'], NODE_CONNECTIONS['sckocstp']])
+        retained_connections = set(NODE_CONNECTIONS[p] for p in retained_nodes if p in NODE_CONNECTIONS)
+        report = software.read_state('last-result.json', {})
+        if report.get('fyhoc_unlock') and regular(candidates[0]) and regular(candidates[1]):
+            # Legacy releases wrote no receipts. Require the exact generated unit
+            # plus the private setup key format, never a service-name match alone.
+            import fyhoc_unlock
+            with open(candidates[0], 'rb') as stream:
+                unit = stream.read(8192)
+            match = re.search(br'^ExecStart=(/[a-zA-Z0-9_./+-]+) ', unit, re.M)
+            if match and unit == fyhoc_unlock.unit_text(match.group(1).decode('ascii')).encode('ascii'):
+                receipts.setdefault(candidates[0], digest(candidates[0]))
+                if candidates[1] == fyhoc_unlock.KEY and candidates[1] not in receipts:
+                    try:
+                        fyhoc_unlock.read_key()
+                        receipts[candidates[1]] = digest(candidates[1])
+                    except (RuntimeError, ValueError, OSError):
+                        pass
+        for node in report.get('node_join') or []:
+            if node.get('program') in ('fyhocsys', 'sckocstp'):
+                import node_join
+                path = node_join.connection_path(node)
+                if path not in receipts and regular(path):
+                    try:
+                        node_join.connection(node)
+                        receipts[path] = digest(path)
+                    except RuntimeError:
+                        pass
+    if full or preloaded:
+        if full:
+            candidates.extend(HOOKS)
+            candidates.extend(UNITS + name for name in SERVICES if name != 'ventoy-fyhoc-unlock.service')
+            cloud = '/etc/cloud/cloud.cfg.d/99-ventoy-manual-hostname.cfg'
+            candidates.append(cloud)
+            known[os.path.basename(cloud)] = set([hashlib.sha256(b'preserve_hostname: true\n').hexdigest()])
+        else:
+            candidates.extend([UNITS + 'ventoy-install-report.timer', UNITS + 'ventoy-install-report.service'])
         candidates.extend(os.path.join(SUPPORT, n) for n in (
             'acceptance.sh support-metadata.sh support-report.sh support-diagnostic.sh support-watch.sh '
             'support-version support-url support-url6 support-ca.crt support-curl.conf support-wget.conf '
@@ -250,9 +259,6 @@ def managed_files(full, runner, active=True, retained_nodes=()):
                     if stream.read(256).strip() == digest(doc) + '  ' + os.path.basename(doc):
                         files[receipt] = digest(receipt)
                         receipts[doc] = digest(doc)
-        cloud = '/etc/cloud/cloud.cfg.d/99-ventoy-manual-hostname.cfg'
-        candidates.append(cloud)
-        known[os.path.basename(cloud)] = set([hashlib.sha256(b'preserve_hostname: true\n').hexdigest()])
         # Older report units were generated inline by support-install.sh.
         support = os.path.join(software.HERE, 'support-install.sh')
         if regular(support):
@@ -394,6 +400,7 @@ def uninstall(args):
     active = full or software_only
     packaged = (os.environ.get('VENTOY_SETUP_PACKAGED') == '1' or
                 os.path.realpath(software.HERE) == '/usr/lib/ventoy-linux-setup')
+    preloaded = packaged and regular('/var/lib/ventoy-center/manual-setup-preloaded')
     current = software.installed(family) if (active or packaged) else {}
     setup_pkg_arch = 'all' if family == 'deb' else 'noarch'
     setup_pkg_key = 'ventoy-linux-setup:' + setup_pkg_arch
@@ -429,13 +436,13 @@ def uninstall(args):
         program for program in NODE_PROGRAMS
         if any(k.split(':', 1)[0] == program + '-node' for k in current)
         and (program + '-node') not in managed_names)
-    files, folders, leftovers = managed_files(full, args.runner, active, retained_nodes=retained_nodes)
+    files, folders, leftovers = managed_files(full, args.runner, active, retained_nodes=retained_nodes, preloaded=preloaded)
     products = full or bool(managed_names.intersection(PRODUCTS))
     commands = product_commands() if products else []
     resume_nodes = owned_node_programs(wanted, args.include_legacy_packages, retained_nodes) if active else set()
     node_cmds, native_node_purges = node_commands(managed_names, leftovers, resume_programs=resume_nodes) if active else ([], [])
     drivers = driver_commands() if full else []
-    print('Scope: ' + ('full setup' if full else 'software' if active else 'downloads only'))
+    print('Scope: ' + ('full setup' if full else 'software' if active else 'preloaded setup package' if preloaded else 'downloads only'))
     print('Preserve SSH, accounts, network, kernel policy, hostname and /etc/hosts.')
     if os.path.lexists(OSC_PROFILE):
         print('PRESERVED_FILE: %s (terminal compatibility)' % OSC_PROFILE)
@@ -572,17 +579,23 @@ def uninstall(args):
                        '/etc/fyhocsys/node', '/etc/sckocstp/node'):
             if os.path.realpath(folder) == folder and any(os.path.dirname(path) == folder for path in files):
                 remove_empty(folder)
-    if full:
-        for folder in (PAYLOAD, SUPPORT, '/usr/share/ventoy-setup'):
-            remove_empty(folder)
+    if full or preloaded:
+        if full:
+            for folder in (PAYLOAD, SUPPORT, '/usr/share/ventoy-setup'):
+                remove_empty(folder)
+        else:
+            remove_empty(SUPPORT)
         for path in ('/var/log/ventoy-manual-init.log', '/run/ventoy-install-report.txt',
                      '/run/ventoy-install-report-uploaded', '/run/lock/ventoy-install-report.lock',
                      '/var/lib/ventoy-center/installation-report.txt',
                      '/var/lib/ventoy-center/install-release', '/var/lib/ventoy-center/install-mode',
                      '/var/lib/ventoy-center/install-attempt', '/var/lib/ventoy-center/install-hook-completed',
-                     '/var/lib/ventoy-center/manual-setup-preloaded'):
+                     '/var/lib/ventoy-center/manual-setup-preloaded', '/var/lib/ventoy-center/setup-cli.sha256'):
             if regular(path):
                 unlink(path)
+    elif packaged and regular('/var/lib/ventoy-center/setup-cli.sha256'):
+        unlink('/var/lib/ventoy-center/setup-cli.sha256')
+    if full:
         for name in ('configured', 'configuration-release', 'applied-version', 'system-check-status',
                      'software-request', 'root-password-pending', 'hostname-pending', 'hostname-before-request',
                      'hostname-request', 'hostname', 'runner-request', 'setup-source', 'offline', 'keep-passwords',
@@ -609,7 +622,7 @@ def uninstall(args):
     if full:
         unlink(os.path.join(STATE, 'uninstalling'))
         remove_empty(PAYLOAD)
-    for folder in (software.ARCHIVES, PAYLOAD if full else None, SUPPORT if full else None):
+    for folder in (software.ARCHIVES, PAYLOAD if full else None, SUPPORT if (full or preloaded) else None):
         if folder and os.path.isdir(folder) and os.path.realpath(folder) == folder:
             leftovers.extend(os.path.join(folder, n) for n in os.listdir(folder))
     if full:

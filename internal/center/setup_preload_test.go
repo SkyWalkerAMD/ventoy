@@ -16,7 +16,7 @@ func TestSetupPreloadPreservesBootAndDriverHooks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	preload, _ := manualPreloadInjection([]byte("inert setup"))
+	preload, _ := manualPreloadInjection("deb", []byte("inert setup"))
 	merged, err := mergeInjectionHooks(withDriver, preload, "ventoy-preload-chain/boot-hook.sh", "ventoy-preload-chain/setup-hook.sh")
 	if err != nil {
 		t.Fatal(err)
@@ -31,7 +31,7 @@ func TestSetupPreloadPreservesBootAndDriverHooks(t *testing.T) {
 	if !bytes.Equal(after["ventoy-preload-chain/boot-hook.sh"].Data, before[liveInjectionHook].Data) {
 		t.Fatal("boot/driver chain lost")
 	}
-	if string(after["ventoy-manual-preload/ventoy-linux-setup.run"].Data) != "inert setup" {
+	if string(after["ventoy-manual-preload/ventoy-linux-setup.deb"].Data) != "inert setup" {
 		t.Fatal("setup missing")
 	}
 	if _, err = mergeInjectionHooks(merged, preload, "ventoy-preload-chain/boot-hook.sh", "ventoy-preload-chain/setup-hook.sh"); err == nil {
@@ -56,7 +56,11 @@ func TestEveryLinuxProfilePreloadsCurrentSetup(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			expected := manualSetupLauncher(s.manualBundle)
+			pkgFmt := softwareFamily(p.OS)
+			expected, err := s.manualSetupPackage(pkgFmt)
+			if err != nil {
+				t.Fatal(err)
+			}
 			j := injectionFixtureJob(t, s, p.ID)
 			job, err := s.renderFiles(j)
 			if err != nil {
@@ -82,8 +86,18 @@ func TestEveryLinuxProfilePreloadsCurrentSetup(t *testing.T) {
 				if err != nil {
 					t.Fatal(mode, err)
 				}
-				if !bytes.Equal(archive["ventoy-manual-preload/ventoy-linux-setup.run"].Data, expected) {
-					t.Fatal(mode, "preload differs from download")
+				if !bytes.Equal(archive["ventoy-manual-preload/ventoy-linux-setup."+pkgFmt].Data, expected) {
+					t.Fatal(mode, "preload differs from native package download")
+				}
+				if _, hasRun := archive["ventoy-manual-preload/ventoy-linux-setup.run"]; hasRun {
+					t.Fatal(mode, "legacy .run must not be present in PXE preload")
+				}
+				otherFmt := "rpm"
+				if pkgFmt == "rpm" {
+					otherFmt = "deb"
+				}
+				if _, hasOther := archive["ventoy-manual-preload/ventoy-linux-setup."+otherFmt]; hasOther {
+					t.Fatal(mode, "mismatched package format bundled in PXE preload")
 				}
 				if bytes.Contains(expected, []byte(s.admin)) || bytes.Contains(expected, []byte(e.Token)) {
 					t.Fatal("privileged credential in setup")

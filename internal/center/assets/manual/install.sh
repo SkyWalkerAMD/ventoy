@@ -289,6 +289,22 @@ if [[ $mode == --apply ]]; then
     write_setup_status "$state/runner-request" "$payload_sha256 $runner_sha256"
     if [[ ${VENTOY_SETUP_PACKAGED:-0} == 1 ]]; then
         write_setup_status "$state/setup-source" "package"
+        # Record expected packaged CLI digest for acceptance/report checks on
+        # non-PXE or manually installed hosts only after verifying package DB integrity
+        # (dpkg --verify exits 0 even on drift, signaling mismatches via non-empty stdout).
+        if [[ $runner_sha256 =~ ^[0-9a-f]{64}$ && -f /usr/bin/ventoy-linux-setup && ! -L /usr/bin/ventoy-linux-setup &&
+              $(sha256sum /usr/bin/ventoy-linux-setup | cut -d' ' -f1) == "$runner_sha256" &&
+              ! -L /var/lib/ventoy-center/setup-cli.sha256 && ! -d /var/lib/ventoy-center/setup-cli.sha256 ]]; then
+            pkg_verified=0
+            if [[ $family == apt ]] && command -v dpkg >/dev/null 2>&1; then
+                if verify_out=$(dpkg --verify ventoy-linux-setup 2>&1) && [[ -z $verify_out ]]; then pkg_verified=1; fi
+            elif [[ $family == rpm ]] && command -v rpm >/dev/null 2>&1; then
+                if verify_out=$(rpm -V ventoy-linux-setup 2>&1) && [[ -z $verify_out ]]; then pkg_verified=1; fi
+            fi
+            if [[ $pkg_verified == 1 ]]; then
+                write_setup_status /var/lib/ventoy-center/setup-cli.sha256 "$runner_sha256  /usr/bin/ventoy-linux-setup"
+            fi
+        fi
     else
         write_setup_status "$state/setup-source" "runner"
     fi

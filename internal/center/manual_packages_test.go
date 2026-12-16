@@ -470,14 +470,35 @@ func TestManualSetupPackageHTTPAndSoftwareExclusion(t *testing.T) {
 	}
 	mustCode(t, request(s, "GET", "/software/v1/setup-release/download?format=zip", s.softwareToken(), nil), http.StatusBadRequest)
 
-	// Audit checks .run, .deb, .rpm in SoftwareDir
+	// Audit checks .run, .deb, .rpm in SoftwareDir and per-OS native package SHA256 on PXE entries.
+	// A DEB profile with the legacy .run SHA-256 (or an RPM SHA-256) must FAIL audit.
+	os.WriteFile(filepath.Join(s.config.SoftwareDir, "ventoy-linux-setup.run"), run, 0700)
+	os.WriteFile(filepath.Join(s.config.SoftwareDir, "ventoy-linux-setup.deb"), debW.Body.Bytes(), 0640)
+	os.WriteFile(filepath.Join(s.config.SoftwareDir, "ventoy-linux-setup.rpm"), rpmW.Body.Bytes(), 0640)
+	for _, badSHA := range []string{expectedRun, rpmSHA} {
+		s.store.update(func(st *State) error {
+			p := findPXEEntry(st, e.ID).Preparation
+			p.Release = Version
+			p.SetupSHA256 = badSHA
+			return nil
+		})
+		auditBad := request(s, "POST", "/api/operations/audit", s.admin, nil)
+		mustCode(t, auditBad, http.StatusOK)
+		var ab map[string]any
+		json.Unmarshal(auditBad.Body.Bytes(), &ab)
+		entries := ab["entries"].([]any)
+		if entries[0].(map[string]any)["passed"] != false {
+			t.Fatalf("expected audit entry to fail for wrong SetupSHA256 %s: %v", badSHA, ab)
+		}
+	}
 	s.store.update(func(st *State) error {
 		p := findPXEEntry(st, e.ID).Preparation
 		p.Release = Version
-		p.SetupSHA256 = expectedRun
+		p.SetupSHA256 = debSHA
 		return nil
 	})
-	os.WriteFile(filepath.Join(s.config.SoftwareDir, "ventoy-linux-setup.run"), run, 0700)
+	os.Remove(filepath.Join(s.config.SoftwareDir, "ventoy-linux-setup.deb"))
+	os.Remove(filepath.Join(s.config.SoftwareDir, "ventoy-linux-setup.rpm"))
 	auditMissing := request(s, "POST", "/api/operations/audit", s.admin, nil)
 	mustCode(t, auditMissing, http.StatusOK)
 	var am map[string]any
@@ -491,8 +512,9 @@ func TestManualSetupPackageHTTPAndSoftwareExclusion(t *testing.T) {
 	mustCode(t, auditOK, http.StatusOK)
 	var aok map[string]any
 	json.Unmarshal(auditOK.Body.Bytes(), &aok)
-	if aok["tools_setup_matches"] != true || aok["tools_deb_matches"] != true || aok["tools_rpm_matches"] != true {
-		t.Fatalf("expected all tools setup artifacts to match: %v", aok)
+	entriesOK := aok["entries"].([]any)
+	if aok["tools_setup_matches"] != true || aok["tools_deb_matches"] != true || aok["tools_rpm_matches"] != true || entriesOK[0].(map[string]any)["passed"] != true {
+		t.Fatalf("expected all tools setup artifacts and entry audit to pass: %v", aok)
 	}
 
 	// Setup packages/archives/bare binaries placed in tools/ must NEVER leak into ordinary software groups/manifests.

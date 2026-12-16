@@ -15,17 +15,37 @@ import (
 //go:embed assets/manual-preload/*.sh assets/manual-preload/*.py assets/manual-preload/finish-* assets/manual-preload/*.txt
 var manualPreloadAssets embed.FS
 
-// manualPreloadInjection retains interactive installation and stages setup.
+func profilePackageFormat(profile, osHint string) (string, error) {
+	p, err := resolveProfile(profile, osHint)
+	if err != nil {
+		return "", err
+	}
+	if p.OS == "windows" {
+		return "", nil
+	}
+	format := softwareFamily(p.OS)
+	if format != "deb" && format != "rpm" {
+		return "", fmt.Errorf("unsupported Linux package format for profile %s (%s)", profile, p.OS)
+	}
+	return format, nil
+}
+
+// manualPreloadInjection retains interactive installation and installs the
+// matching offline DEB/RPM setup package into the target system without running it.
 // APT installers also receive the independently requested update policy.
-func manualPreloadInjection(launcher []byte, settings ...map[string][]byte) ([]byte, error) {
+func manualPreloadInjection(pkgFormat string, pkgBytes []byte, settings ...map[string][]byte) ([]byte, error) {
+	if pkgFormat != "deb" && pkgFormat != "rpm" {
+		return nil, fmt.Errorf("unsupported preload setup package format: %q", pkgFormat)
+	}
 	reboot, err := templates.ReadFile("templates/ubuntu-reboot.sh")
 	if err != nil {
 		return nil, err
 	}
+	pkgName := "ventoy-linux-setup." + pkgFormat
 	files := map[string][]byte{
-		"ventoy-manual-preload/ventoy-linux-setup.run": launcher,
-		"ventoy-manual-preload/setup.sha256":           []byte(fmt.Sprintf("%x  ventoy-linux-setup.run\n", sha256.Sum256(launcher))),
-		"ventoy-manual-preload/ubuntu-reboot.sh":       bytes.ReplaceAll(reboot, []byte("\r\n"), []byte("\n")),
+		"ventoy-manual-preload/" + pkgName:       pkgBytes,
+		"ventoy-manual-preload/setup.sha256":     []byte(fmt.Sprintf("%x  %s\n", sha256.Sum256(pkgBytes), pkgName)),
+		"ventoy-manual-preload/ubuntu-reboot.sh": bytes.ReplaceAll(reboot, []byte("\r\n"), []byte("\n")),
 	}
 	if err := addInstallSupport(files, "ventoy-manual-preload/"); err != nil {
 		return nil, err
@@ -80,10 +100,11 @@ func manualPreloadInjection(launcher []byte, settings ...map[string][]byte) ([]b
 	sort.Strings(names)
 	for _, name := range names {
 		mode := int64(0755)
-		if strings.HasSuffix(name, ".run") || strings.HasSuffix(name, ".sha256") || strings.HasSuffix(name, ".txt") {
+		if strings.HasSuffix(name, ".sha256") || strings.HasSuffix(name, ".txt") {
 			mode = 0644
 		}
-		if strings.HasSuffix(name, "support-curl.conf") || strings.HasSuffix(name, "support-wget.conf") {
+		if strings.HasSuffix(name, ".deb") || strings.HasSuffix(name, ".rpm") ||
+			strings.HasSuffix(name, "support-curl.conf") || strings.HasSuffix(name, "support-wget.conf") {
 			mode = 0600
 		}
 		if err := t.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: mode, Size: int64(len(files[name])), Format: tar.FormatUSTAR}); err != nil {
@@ -102,25 +123,26 @@ func manualPreloadInjection(launcher []byte, settings ...map[string][]byte) ([]b
 	return buf.Bytes(), nil
 }
 
-// The automatic answer only copies this file; setup/software installation is
-// still explicitly invoked by the operator after booting the installed system.
+// The automatic answer only installs the native setup package offline (Policy 3A);
+// configuration and business software installation are still explicitly invoked by
+// the operator via `sudo ventoy-linux-setup` after booting the installed system.
 func (s *Server) addLinuxSetupPreload(profile string, files map[string]string) error {
 	if !s.config.LinuxSetupPreload {
 		return nil
 	}
-	p, err := resolveProfile(profile, "")
-	if err != nil || p.OS == "windows" {
+	format, err := profilePackageFormat(profile, "")
+	if err != nil || format == "" {
 		return err
 	}
 	name := bootInjectionName(profile)
 	if name == "" {
 		return errors.New("Linux setup preload is not supported for this installer")
 	}
-	bundle, err := s.manualSetupBundle()
+	pkg, err := s.manualSetupPackage(format)
 	if err != nil {
 		return fmt.Errorf("Linux setup preload is required but unavailable: %w", err)
 	}
-	preload, err := manualPreloadInjection(manualSetupLauncher(bundle), s.supportSettings())
+	preload, err := manualPreloadInjection(format, pkg, s.supportSettings())
 	if err != nil {
 		return err
 	}

@@ -75,7 +75,9 @@ class DownloadProgress(object):
 
 
 def run(args, echo=False):
+    pkg_mgr = bool(args) and os.path.basename(args[0]) in ('dpkg', 'apt-get', 'rpm', 'dnf', 'yum')
     p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         preexec_fn=(lambda: os.umask(0o022)) if pkg_mgr else None,
                          env=dict(os.environ, LC_ALL='C', DEBIAN_FRONTEND='noninteractive'))
     if echo:
         chunks = []

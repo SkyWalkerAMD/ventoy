@@ -43,26 +43,29 @@ Linux 中心在 ext 系列、XFS、Btrfs、tmpfs 上按文件身份、大小、�
 
 2026-10-29 未发布改动：匹配组内的 DEB/RPM 也以原文件名保存在 `/root/ventoy-tools/`（`0600`），安装直接复用已校验的副本。专属目录的软件包在目标机按文件名保存；只保留本机匹配组，不把其他系统的软件包下载过来。软件已装好但旧 setup 已清理包文件的，第一次运行新版会补传；之后校验一致就跳过下载。安装或节点接入失败时仍保留文件供重试，`--check-software` 会检查副本丢失或变化。依赖解析从系统源额外获取的依赖包仍由系统包管理器管理。
 
-## 原生 RPM / DEB 安装包（alpha.77）
+## 原生 RPM / DEB 安装包与 PXE 预装（alpha.77 / alpha.78）
 
-从 alpha.77 起，管理端除保留原有的 `ventoy-linux-setup.run` 及全部 PXE 预置入口外，还使用纯 Go 内置构建器动态生成原生 `.deb` 与 `.rpm` 安装包（内置当前中心地址、TLS CA、`0600` 只读下载凭据及 `E610-MultiOS-6.4.5-r4` 离线驱动包，约 45 MB）：
+从 alpha.77 起，管理端除保留原有的 `ventoy-linux-setup.run` 兼容旧节点外，使用纯 Go 内置构建器动态生成原生 `.deb` 与 `.rpm` 安装包（内置当前中心地址、TLS CA、`0600` 只读下载凭据及 `E610-MultiOS-6.4.5-r4` 离线驱动包，约 45 MB）。从 **alpha.78** 起，所有 Linux PXE 手动与自动装机注入包仅内嵌与当前发行版匹配的原生安装包（Ubuntu/Debian 嵌入 `.deb`，CentOS/Rocky/AlmaLinux/RHEL 嵌入 `.rpm`，不再内置或复制 `/root/ventoy-linux-setup.run`，注入包体积保持约 45 MB 不变），并在装机结束时通过目标系统自身的 `dpkg` / `rpm` 完成离线安装，首次开机即可直接执行 `sudo ventoy-linux-setup`。
 
-- **离线零额外依赖**：DEB 仅依赖 Essential `bash`；RPM 仅依赖 `/bin/bash`、`/bin/sh` 及基础 `rpmlib(...)`（采用 `gzip` CPIO 载荷与 SHA-256 摘要，兼容 CentOS 7 RPM 4.11 至 Rocky/RHEL 10 RPM 4.19）。装机完成后无需联网或配置仓库即可直接离线安装：
+- **离线零额外依赖**：DEB 仅依赖 Essential `bash`；RPM 仅依赖 `/bin/bash`、`/bin/sh` 及基础 `rpmlib(...)`（采用 `gzip` CPIO 载荷与 SHA-256 摘要，兼容 CentOS 7 RPM 4.11 至 Rocky/RHEL 10 RPM 4.19）。PXE 装机结束时自动离线安装；未通过 PXE 装机的节点也可在装机完成后直接离线安装：
   ```bash
-  # Ubuntu 20-26 / Debian 10-13
+  # 新版 PXE 装机完成后直接运行（无需手动拷贝 .run 或手动 dpkg/rpm）：
+  sudo ventoy-linux-setup
+
+  # 非 PXE 节点手动离线安装（Ubuntu 20-26 / Debian 10-13）：
   sudo dpkg -i ventoy-linux-setup_*.deb
   sudo ventoy-linux-setup
 
-  # CentOS / Rocky / AlmaLinux / RHEL 7-10
+  # 非 PXE 节点手动离线安装（CentOS / Rocky / AlmaLinux / RHEL 7-10）：
   sudo rpm -Uvh ventoy-linux-setup-*.rpm
   sudo ventoy-linux-setup
   ```
 - **下载入口**：
-  - 管理端页面（“镜像管理”与“软件分发”页）提供 `.run` / DEB / RPM 下载按钮；
-  - 管理接口：`GET /api/linux-manual-setup?format=deb|rpm`；
-  - 节点只读接口：`GET /software/v1/setup-release`（返回 `packages.deb` / `packages.rpm` 元数据与校验值）与 `GET /software/v1/setup-release/download?format=deb|rpm`；
-  - 中心 `tools/` 目录由 `deploy/release.py` 自动同步 `ventoy-linux-setup.deb` 与 `ventoy-linux-setup.rpm`（不会混入普通软件分发清单）。
-- **安装/升级不改动系统（策略 3A）**：执行 `dpkg -i`、`rpm -Uvh`、`sudo ventoy-linux-setup --update-setup` 或每日 `--auto-update` 仅更新 `/usr/bin/ventoy-linux-setup` 与 `/usr/lib/ventoy-linux-setup/`，绝不改动主机名、SSH、账户、网络、内核策略或业务软件；已应用的配置快照固定在 `/opt/ventoy-manual/<hash>`，不会在重启时静默触发迁移，仅在管理员显式运行 `sudo ventoy-linux-setup` 或 `--upgrade` 时应用新版配置。
+  - 管理端页面（“镜像管理”与“软件分发”页）优先提供 DEB / RPM 下载按钮，并保留兼容旧节点的 `.run` 下载入口；
+  - 管理接口：`GET /api/linux-manual-setup?format=deb|rpm`（及 `?format=injection&pkg=deb|rpm`）；
+  - 节点只读接口：`GET /software/v1/setup-release`（返回 `packages.deb` / `packages.rpm` 元数据与校验值，同时保留 `.run` 供既有旧节点平滑升级）与 `GET /software/v1/setup-release/download?format=deb|rpm`；
+  - 中心 `tools/` 目录由 `deploy/release.py` 自动同步 `ventoy-linux-setup.deb`、`ventoy-linux-setup.rpm` 与兼容旧节点的 `ventoy-linux-setup.run`（均不会混入普通软件分发清单）。
+- **安装/升级不改动系统（策略 3A）**：PXE 装机离线预装，以及后续执行 `dpkg -i`、`rpm -Uvh`、`sudo ventoy-linux-setup --update-setup` 或每日 `--auto-update`，均仅安装/更新 `/usr/bin/ventoy-linux-setup` 与 `/usr/lib/ventoy-linux-setup/`，绝不改动主机名、SSH、账户、网络、内核策略或业务软件；已应用的配置快照固定在 `/opt/ventoy-manual/<hash>`，不会在重启时静默触发迁移，仅在管理员显式运行 `sudo ventoy-linux-setup` 或 `--upgrade` 时应用新版配置。
 - **卸载分层策略（策略 4A）**：
   - `sudo ventoy-linux-setup --uninstall [--dry-run]`：完整清理受管业务软件、节点服务、E610 驱动回退、下载工具与运行状态，并在最后自动清理 `ventoy-linux-setup` 软件包自身；
   - 直接执行 `sudo dpkg -r` / `dpkg --purge` / `rpm -e ventoy-linux-setup`：仅移除 `ventoy-linux-setup` 软件包自身及未改动的 setup 定时/恢复单元（`ventoy-package-update.*`、`ventoy-manual-init.service`），保留所有已装业务软件、人工修改的单元、`ventoy-install-report.*`、SSH、账户、网络、内核策略、主机名及 `/etc/tmpfiles.d/20-systemd-osc-context.conf`。

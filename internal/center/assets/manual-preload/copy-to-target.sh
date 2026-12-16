@@ -1,5 +1,6 @@
 #!/bin/sh
-# Installer completion hook: stage the package, never execute it.
+# Installer completion hook: offline-install the native ventoy-linux-setup
+# DEB/RPM package (Policy 3A: files only, never executes setup configuration).
 set -eu
 src=${0%/*}
 [ "$src" != "$0" ] || src=.
@@ -10,95 +11,181 @@ target=${1:-${TARGET_MOUNT_POINT:-/target}}
 }
 target=$(readlink -f "$target")
 [ "$target" != / ] || exit 1
-# No symlink in the destination may redirect a write outside the target.
-for dir in "$target/root" "$target/var" "$target/var/lib" "$target/var/lib/ventoy-center"; do
+# No symlink in the destination may redirect writes outside the target.
+# Note: /etc/os-release itself may legitimately be a symlink to ../usr/lib/os-release.
+for dir in \
+    "$target/root" "$target/etc" "$target/var" "$target/var/lib" "$target/var/lib/ventoy-center" \
+    "$target/usr" "$target/usr/bin" "$target/usr/lib" "$target/usr/lib/ventoy-linux-setup" \
+    "$target/dev" "$target/proc" "$target/sys"; do
     [ ! -L "$dir" ] || { echo "Ventoy preload: unsafe directory $dir" >&2; exit 1; }
 done
 cd "$src"
 sha256sum -c setup.sha256 || exit 1
-mkdir -p "$target/root" "$target/var/lib/ventoy-center"
-dest=$target/root/ventoy-linux-setup.run
-record=$dest.sha256
-status=$target/var/lib/ventoy-center/manual-setup-preloaded
-digest=$(cut -d ' ' -f 1 setup.sha256)
-[ ! -L "$status" ] && { [ ! -e "$status" ] || [ -f "$status" ]; } || exit 1
-[ ! -L "$record" ] && { [ ! -e "$record" ] || [ -f "$record" ]; } || exit 1
-tmp=
-trap '[ -z "$tmp" ] || rm -f -- "$tmp"' EXIT
-trap 'exit 1' HUP INT TERM
-unused_preload() {
-    [ -f "$status" ] && [ "$(head -n 1 "$status")" = PRELOADED_ONLY ] &&
-        [ ! -e "$target/var/lib/ventoy-center/manual-init" ] &&
-        [ ! -L "$target/var/lib/ventoy-center/manual-init" ]
-}
-backup_matches() (
-    previous=$1
-    case "$previous" in ''|*[!0-9a-f]*) exit 1;; esac
-    [ "${#previous}" -eq 64 ] || exit 1
-    backup=$dest.preload-backup.$previous
-    [ ! -L "$backup" ] && [ -f "$backup" ] &&
-        [ "$(sha256sum "$backup" | cut -d ' ' -f 1)" = "$previous" ]
-)
-if [ -e "$dest" ] || [ -L "$dest" ]; then
-    [ -f "$dest" ] && [ ! -L "$dest" ] || {
-        echo 'Ventoy preload: existing setup differs; retained' >&2; exit 1;
-    }
-    if ! cmp -s ventoy-linux-setup.run "$dest"; then
-        # A baked ISO can contain an older, still inert managed preload. Only
-        # replace it when both ownership records match its actual contents and
-        # setup has never been applied. Preserve custom/unmarked files.
-        previous=$(sha256sum "$dest" | cut -d ' ' -f 1)
-        unused_preload && grep -Fxq "sha256=$previous" "$status" &&
-            [ -f "$record" ] && [ "$(cat "$record")" = "$previous  ventoy-linux-setup.run" ] || {
-                echo 'Ventoy preload: existing setup differs; retained' >&2; exit 1;
-            }
-        backup=$dest.preload-backup.$previous
-        # A previous attempt may already have saved the same inode or bytes.
-        if [ ! -e "$backup" ] && [ ! -L "$backup" ]; then
-            ln "$dest" "$backup" || [ -f "$backup" ] || exit 1
-        fi
-        [ ! -L "$backup" ] && [ -f "$backup" ] && cmp -s "$dest" "$backup" || exit 1
-        tmp=$(mktemp "$target/root/.ventoy-setup.XXXXXX")
-        cp ventoy-linux-setup.run "$tmp"
-        chmod 0700 "$tmp"
-        mv -f "$tmp" "$dest"
-        tmp=
-        echo 'Ventoy preload: refreshed unused managed setup; previous copy retained.'
-    fi
+pkg_ext=
+if [ -f "$src/ventoy-linux-setup.deb" ] && [ ! -f "$src/ventoy-linux-setup.rpm" ]; then
+    pkg_ext=deb
+elif [ -f "$src/ventoy-linux-setup.rpm" ] && [ ! -f "$src/ventoy-linux-setup.deb" ]; then
+    pkg_ext=rpm
 else
-    tmp=$(mktemp "$target/root/.ventoy-setup.XXXXXX")
-    cp ventoy-linux-setup.run "$tmp"
-    chmod 0700 "$tmp"
-    # Publish without overwriting an existing file, including a concurrent one.
-    ln "$tmp" "$dest" || { [ ! -L "$dest" ] && [ -f "$dest" ] && cmp -s "$tmp" "$dest"; }
-    rm -f "$tmp"
-    tmp=
+    echo 'Ventoy preload: expected exactly one native setup package (.deb or .rpm)' >&2
+    exit 1
 fi
-[ "$(sha256sum "$dest" | cut -d ' ' -f 1)" = "$digest" ]
-if [ -f "$status" ]; then
-    [ "$(head -n 1 "$status")" = PRELOADED_ONLY ] || exit 1
-    marked=$(sed -n 's/^sha256=//p' "$status")
-    if [ "$marked" != "$digest" ]; then
-        unused_preload && backup_matches "$marked" || exit 1
+pkg_name="ventoy-linux-setup.$pkg_ext"
+digest=$(cut -d ' ' -f 1 setup.sha256)
+case "$digest" in
+    *[!0-9a-f]*|'') echo 'Ventoy preload: invalid setup checksum' >&2; exit 1 ;;
+esac
+[ "${#digest}" -eq 64 ] || { echo 'Ventoy preload: invalid setup checksum length' >&2; exit 1; }
+[ "$(cat setup.sha256)" = "$digest  $pkg_name" ] || {
+    echo "Ventoy preload: checksum manifest does not match $pkg_name" >&2
+    exit 1
+}
+ID=''
+. "$target/etc/os-release"
+case "$ID" in
+    ubuntu|debian) target_family=deb ;;
+    centos|rocky|almalinux|rhel|ol|scientific|anolis) target_family=rpm ;;
+    *) echo "Ventoy preload: unsupported target OS: $ID" >&2; exit 1 ;;
+esac
+if [ "$pkg_ext" != "$target_family" ]; then
+    echo "Ventoy preload: package format $pkg_ext does not match target OS $ID ($target_family)" >&2
+    exit 1
+fi
+mkdir -p "$target/root" "$target/var/lib/ventoy-center"
+status=$target/var/lib/ventoy-center/manual-setup-preloaded
+[ ! -L "$status" ] && { [ ! -e "$status" ] || [ -f "$status" ]; } || exit 1
+if [ -f "$status" ] && [ "$(head -n 1 "$status")" != PRELOADED_ONLY ]; then
+    echo 'Ventoy preload: existing preload marker differs; retained' >&2
+    exit 1
+fi
+cli_receipt=$target/var/lib/ventoy-center/setup-cli.sha256
+[ ! -L "$cli_receipt" ] && [ ! -d "$cli_receipt" ] || exit 1
+
+tmp=
+pkg_tmp_dir=
+mounted=
+is_mounted() {
+    [ -r /proc/mounts ] || return 1
+    while read -r _ mp _; do
+        if [ "$mp" = "$1" ]; then
+            return 0
+        fi
+    done < /proc/mounts
+    return 1
+}
+unmount_target_fs() {
+    for rel in $mounted; do
+        umount "$target/$rel" >/dev/null 2>&1 || true
+    done
+    mounted=
+}
+cleanup() {
+    [ -z "$tmp" ] || rm -f -- "$tmp"
+    [ -z "$pkg_tmp_dir" ] || rm -rf -- "$pkg_tmp_dir"
+    unmount_target_fs
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+chroot_bin=$(command -v chroot 2>/dev/null || true)
+if [ -z "$chroot_bin" ]; then
+    for cand in /usr/sbin/chroot /sbin/chroot /usr/bin/chroot /bin/chroot; do
+        if [ -x "$cand" ]; then
+            chroot_bin=$cand
+            break
+        fi
+    done
+fi
+[ -n "$chroot_bin" ] || { echo 'Ventoy preload: chroot binary not found' >&2; exit 1; }
+
+# Bind-mount virtual filesystems only when the target already has real mountpoint
+# directories and the installer does not currently have them mounted (e.g. after
+# Curtin / d-i in-target unmounts). Release only mounts created here.
+for rel in dev proc sys; do
+    if [ -d "$target/$rel" ] && ! is_mounted "$target/$rel"; then
+        mount -o bind "/$rel" "$target/$rel"
+        mounted="$rel $mounted"
+    fi
+done
+
+# Stage package privately inside target and install offline via target's native
+# package manager (no network, no extra dependencies, Policy 3A zero mutation).
+# Explicitly reset umask to 022 for dpkg/rpm/setfiles so inherited installer
+# umask 077 never turns /var/lib/dpkg/status or rpmdb files mode 0600.
+pkg_tmp_dir=$(mktemp -d "$target/var/lib/ventoy-center/.ventoy-pkg.XXXXXX")
+chmod 0700 "$pkg_tmp_dir"
+cp "$src/$pkg_name" "$pkg_tmp_dir/$pkg_name"
+chmod 0600 "$pkg_tmp_dir/$pkg_name"
+chroot_pkg="/var/lib/ventoy-center/${pkg_tmp_dir##*/}/$pkg_name"
+if [ "$pkg_ext" = deb ]; then
+    (
+        umask 022
+        unset DEBIAN_HAS_FRONTEND DEBCONF_REDIR
+        PATH=/usr/sbin:/usr/bin:/sbin:/bin
+        LC_ALL=C
+        DEBIAN_FRONTEND=noninteractive
+        export PATH LC_ALL DEBIAN_FRONTEND
+        exec "$chroot_bin" "$target" /usr/bin/dpkg --force-confold -i "$chroot_pkg"
+    )
+else
+    (
+        umask 022
+        PATH=/usr/sbin:/usr/bin:/sbin:/bin
+        LC_ALL=C
+        export PATH LC_ALL
+        exec "$chroot_bin" "$target" /usr/bin/rpm -Uvh --replacepkgs "$chroot_pkg"
+    )
+    if [ -x "$target/usr/sbin/setfiles" ] && [ -f "$target/etc/selinux/targeted/contexts/files/file_contexts" ]; then
+        (
+            umask 022
+            PATH=/usr/sbin:/usr/bin:/sbin:/bin
+            LC_ALL=C
+            export PATH LC_ALL
+            exec "$chroot_bin" "$target" /usr/sbin/setfiles -F /etc/selinux/targeted/contexts/files/file_contexts \
+                /usr/bin/ventoy-linux-setup /usr/lib/ventoy-linux-setup \
+                /usr/share/bash-completion/completions/ventoy-linux-setup \
+                /etc/profile.d/ventoy-linux-setup-completion.sh >/dev/null 2>&1
+        ) || true
     fi
 fi
-if [ -f "$record" ] && ! cmp -s setup.sha256 "$record"; then
-    # The runner was published but the old checksum was not. Only repair
-    # a managed checksum backed by the matching, retained previous runner.
-    old_record=$(cat "$record"); previous=${old_record%% *}
-    [ "$old_record" = "$previous  ventoy-linux-setup.run" ] &&
-        unused_preload && { grep -Fxq "sha256=$previous" "$status" || grep -Fxq "sha256=$digest" "$status"; } || exit 1
-    backup_matches "$previous" || exit 1
+rm -rf -- "$pkg_tmp_dir"
+pkg_tmp_dir=
+unmount_target_fs
+
+# Verify installed CLI and payload integrity directly on the target filesystem.
+cli=$target/usr/bin/ventoy-linux-setup
+payload_dir=$target/usr/lib/ventoy-linux-setup
+[ -f "$cli" ] && [ ! -L "$cli" ] && [ -x "$cli" ] || {
+    echo 'Ventoy preload: /usr/bin/ventoy-linux-setup missing after package install' >&2
+    exit 1
+}
+[ -f "$payload_dir/SHA256SUMS" ] && [ ! -L "$payload_dir/SHA256SUMS" ] || {
+    echo 'Ventoy preload: /usr/lib/ventoy-linux-setup/SHA256SUMS missing after package install' >&2
+    exit 1
+}
+(cd "$payload_dir" && sha256sum -c SHA256SUMS >/dev/null) || {
+    echo 'Ventoy preload: installed setup payload checksum verification failed' >&2
+    exit 1
+}
+cli_sha256=$(sha256sum "$cli" | cut -d ' ' -f 1)
+
+# Clean any unused legacy managed /root/ventoy-linux-setup.run (e.g. from a
+# baked ISO); never delete an unrecognized operator-placed file.
+legacy_run=$target/root/ventoy-linux-setup.run
+legacy_sum=$legacy_run.sha256
+if [ -f "$legacy_run" ] && [ ! -L "$legacy_run" ] && [ -f "$legacy_sum" ] && [ ! -L "$legacy_sum" ] &&
+   [ -f "$status" ] && [ "$(head -n 1 "$status")" = PRELOADED_ONLY ] &&
+   [ ! -e "$target/var/lib/ventoy-center/manual-init" ] && [ ! -L "$target/var/lib/ventoy-center/manual-init" ]; then
+    legacy_prev=$(sha256sum "$legacy_run" | cut -d ' ' -f 1)
+    if grep -Fxq "sha256=$legacy_prev" "$status" && [ "$(cat "$legacy_sum")" = "$legacy_prev  ventoy-linux-setup.run" ]; then
+        rm -f -- "$legacy_run" "$legacy_sum"
+    fi
 fi
-if [ ! -f "$record" ] || ! cmp -s setup.sha256 "$record"; then
-    tmp=$(mktemp "$target/root/.ventoy-checksum.XXXXXX")
-    cp setup.sha256 "$tmp"
-    chmod 0600 "$tmp"
-    mv -f "$tmp" "$record"
-    tmp=
-fi
+
 for name in README-ventoy-setup.txt README-ventoy-software.txt; do
     [ ! -e "$target/root/$name" ] && [ ! -L "$target/root/$name" ] || continue
+    dest_sum="$target/var/lib/ventoy-center/$name.sha256"
+    [ ! -L "$dest_sum" ] && [ ! -d "$dest_sum" ] || exit 1
     case "$name" in
         README-ventoy-software.txt) cp software-README.txt "$target/root/$name" ;;
         README-ventoy-setup.txt) cp README.txt "$target/root/$name" ;;
@@ -106,21 +193,29 @@ for name in README-ventoy-setup.txt README-ventoy-software.txt; do
     chmod 0600 "$target/root/$name"
     tmp=$(mktemp "$target/var/lib/ventoy-center/$name.XXXXXXXX")
     (cd "$target/root" && sha256sum "$name") > "$tmp"
-    mv -fT "$tmp" "$target/var/lib/ventoy-center/$name.sha256"
+    chmod 0600 "$tmp"
+    mv -f -- "$tmp" "$dest_sum"
     tmp=
 done
-tmp=$(mktemp "${status}.XXXXXX")
-printf '%s\n' 'PRELOADED_ONLY' "sha256=$digest" \
-    'run=sudo /root/ventoy-linux-setup.run' \
-    'software=sudo /root/ventoy-linux-setup.run --software' > "$tmp"
+
+tmp=$(mktemp "${cli_receipt}.XXXXXX")
+printf '%s  /usr/bin/ventoy-linux-setup\n' "$cli_sha256" > "$tmp"
 chmod 0600 "$tmp"
-mv -f "$tmp" "$status"
+mv -f -- "$tmp" "$cli_receipt"
+tmp=
+
+tmp=$(mktemp "${status}.XXXXXX")
+printf '%s\n' 'PRELOADED_ONLY' "format=$pkg_ext" "sha256=$digest" "cli_sha256=$cli_sha256" \
+    'run=sudo ventoy-linux-setup' \
+    'software=sudo ventoy-linux-setup --software' > "$tmp"
+chmod 0600 "$tmp"
+mv -f -- "$tmp" "$status"
 tmp=
 /bin/sh "$src/target-update-policy.sh" "$target"
 /bin/sh "$src/bmc-display-target.sh" "$target"
 /bin/sh "$src/support-cache.sh" "$target"
 /bin/sh "$src/support-install.sh" "$target"
-echo 'Ventoy setup preloaded; run it after installation for SSH, DHCP and software.'
+echo 'Ventoy setup package preinstalled offline; run sudo ventoy-linux-setup after booting for SSH, DHCP and software.'
 # Only the live installer's read-only ISO shutdown is prepared. This helper
 # skips non-Casper installers and never applies the staged target setup.
 /bin/sh "$src/ubuntu-reboot.sh"

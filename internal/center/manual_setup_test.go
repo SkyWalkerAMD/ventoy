@@ -132,6 +132,10 @@ func TestManualSetupCredentialModes(t *testing.T) {
 func TestManualSetupDownload(t *testing.T) {
 	s := fixture(t)
 	mustCode(t, request(s, "GET", "/api/linux-manual-setup", "", nil), http.StatusUnauthorized)
+	mustCode(t, request(s, "GET", "/api/linux-manual-setup?format=injection&pkg=zip", s.admin, nil), http.StatusBadRequest)
+	mustCode(t, request(s, "GET", "/api/linux-manual-setup?format=injection&iso=custom-unknown.iso", s.admin, nil), http.StatusBadRequest)
+	mustCode(t, request(s, "GET", "/api/linux-manual-setup?format=injection&iso=Windows11.iso", s.admin, nil), http.StatusBadRequest)
+	mustCode(t, request(s, "GET", "/api/linux-manual-setup?format=injection&pkg=deb&iso=Rocky-9.4-x86_64-dvd.iso", s.admin, nil), http.StatusBadRequest)
 	mustCode(t, request(s, "GET", "/api/linux-manual-setup", s.admin, nil), http.StatusConflict)
 	if err := os.WriteFile(filepath.Join(s.config.PackageDir, e610ArchiveName), []byte("corrupt archive"), 0600); err != nil {
 		t.Fatal(err)
@@ -241,11 +245,21 @@ func TestManualSetupDownload(t *testing.T) {
 		if !bytes.Equal(run.Body.Bytes(), manualSetupLauncher(w.Body.Bytes())) || !strings.Contains(run.Header().Get("Content-Disposition"), ".run") {
 			t.Fatal("self-extracting download differs from verified archive")
 		}
-		injection := request(s, "GET", "/api/linux-manual-setup?format=injection", s.admin, nil)
+		debW := request(s, "GET", "/api/linux-manual-setup?format=deb", s.admin, nil)
+		mustCode(t, debW, http.StatusOK)
+		rpmW := request(s, "GET", "/api/linux-manual-setup?format=rpm", s.admin, nil)
+		mustCode(t, rpmW, http.StatusOK)
+		injection := request(s, "GET", "/api/linux-manual-setup?format=injection&pkg=deb", s.admin, nil)
 		mustCode(t, injection, http.StatusOK)
-		want, err := manualPreloadInjection(run.Body.Bytes(), s.supportSettings())
+		want, err := manualPreloadInjection("deb", debW.Body.Bytes(), s.supportSettings())
 		if err != nil || !bytes.Equal(want, injection.Body.Bytes()) {
-			t.Fatal("preload download differs from verified package", err)
+			t.Fatal("DEB preload download differs from verified package", err)
+		}
+		injectionRpm := request(s, "GET", "/api/linux-manual-setup?format=injection&pkg=rpm", s.admin, nil)
+		mustCode(t, injectionRpm, http.StatusOK)
+		wantRpm, err := manualPreloadInjection("rpm", rpmW.Body.Bytes(), s.supportSettings())
+		if err != nil || !bytes.Equal(wantRpm, injectionRpm.Body.Bytes()) {
+			t.Fatal("RPM preload download differs from verified package", err)
 		}
 		if out := os.Getenv("VENTOY_MANUAL_OUTPUT"); out != "" {
 			if err := os.WriteFile(strings.TrimSuffix(out, ".tar.gz")+"-injection.tar.gz", want, 0600); err != nil {

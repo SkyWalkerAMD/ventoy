@@ -199,6 +199,64 @@ def sync_package(client, wanted, family):
         software.save_json(records, 'archive-state.json')
 
 
+CENTER_STATE = '/var/lib/ventoy-center'
+CLI_BINARY = '/usr/bin/ventoy-linux-setup'
+
+
+def _atomic_write_private(path, content):
+    parent = os.path.dirname(path)
+    if os.path.islink(parent) or not os.path.isdir(parent):
+        return
+    if os.path.islink(path) or os.path.isdir(path):
+        raise RuntimeError('Refusing unsafe setup checksum path: ' + path)
+    fd, tmp = tempfile.mkstemp(prefix='.' + os.path.basename(path) + '.', dir=parent)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, content.encode('utf-8'))
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        software.atomic_replace(tmp, path)
+        software.sync_directory(parent)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def record_packaged_cli_checksum():
+    if os.path.islink(CLI_BINARY) or not os.path.isfile(CLI_BINARY):
+        return
+    h = hashlib.sha256()
+    with open(CLI_BINARY, 'rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            h.update(chunk)
+    cli_sha = h.hexdigest()
+    if os.path.islink(CENTER_STATE):
+        return
+    if not os.path.isdir(CENTER_STATE):
+        return
+    _atomic_write_private(os.path.join(CENTER_STATE, 'setup-cli.sha256'),
+                          cli_sha + '  /usr/bin/ventoy-linux-setup\n')
+    marker = os.path.join(CENTER_STATE, 'manual-setup-preloaded')
+    if os.path.isfile(marker) and not os.path.islink(marker):
+        with open(marker, 'r') as f:
+            lines = f.read().splitlines()
+        if lines and lines[0] == 'PRELOADED_ONLY':
+            updated = False
+            out = []
+            for line in lines:
+                if line.startswith('cli_sha256='):
+                    out.append('cli_sha256=' + cli_sha)
+                    updated = True
+                else:
+                    out.append(line)
+            if not updated:
+                out.append('cli_sha256=' + cli_sha)
+            _atomic_write_private(marker, '\n'.join(out) + '\n')
+
+
 def update_package(client, wanted, family, check_only=False):
     release = fetch_release(client)
     pkg = package_release_info(release, family)
@@ -232,17 +290,22 @@ def update_package(client, wanted, family, check_only=False):
         if meta['name'] != 'ventoy-linux-setup' or meta['arch'] != pkg_arch or meta['version'] != pkg['version']:
             raise RuntimeError('Downloaded setup package metadata mismatch: %s %s %s' % (
                 meta['name'], meta['version'], meta['arch']))
-        if family == 'deb':
-            software.run(['dpkg', '--no-act', '-i', pkg_path], echo=True)
-            software.run(['dpkg', '-i', '--force-confold', pkg_path], echo=True)
-        else:
-            software.run(['rpm', '-U', '--test', pkg_path], echo=True)
-            software.run_rpm_transaction(['rpm', '-Uv', '--percent', pkg_path], before=current)
+        old_mask = os.umask(0o022)
+        try:
+            if family == 'deb':
+                software.run(['dpkg', '--no-act', '-i', pkg_path], echo=True)
+                software.run(['dpkg', '-i', '--force-confold', pkg_path], echo=True)
+            else:
+                software.run(['rpm', '-U', '--test', pkg_path], echo=True)
+                software.run_rpm_transaction(['rpm', '-Uv', '--percent', pkg_path], before=current)
+        finally:
+            os.umask(old_mask)
         after = software.installed(family)
         new_ver = software.current_version(
             after, dict(name='ventoy-linux-setup', arch=pkg_arch, target_arch=wanted['arch']), family)
         if new_ver is None or software.compare_versions(new_ver, pkg['version'], family) < 0:
             raise RuntimeError('Setup package installation verification failed')
+        record_packaged_cli_checksum()
         print('SETUP_UPDATED: ventoy-linux-setup %s (%s); run ventoy-linux-setup when ready.' % (
             release['version'], pkg['version']))
         return True

@@ -40,7 +40,9 @@ def main():
     if family == 'deb':
         deps = run(['dpkg-deb', '-f', v2, 'Depends']).strip()
         assert deps == 'bash', 'Unexpected DEB Depends: %r' % (deps,)
-        run(['dpkg', '-i', v1])
+        # Exercise the exact offline installer flags used by PXE copy-to-target.sh (idempotent repeat).
+        run(['dpkg', '--force-confold', '-i', v1])
+        run(['dpkg', '--force-confold', '-i', v1])
         verify_out = run(['dpkg', '--verify', 'ventoy-linux-setup'])
         assert verify_out.strip() == '', 'dpkg --verify reported drift: %s' % verify_out
     else:
@@ -54,7 +56,9 @@ def main():
                           '/usr/share/bash-completion', '/usr/share/bash-completion/completions'):
             assert forbidden not in owned, 'RPM must not own system directory: %s' % forbidden
         run(['rpm', '-Uvh', '--test', v1])
-        run(['rpm', '-Uvh', v1])
+        # Exercise the exact offline installer flags used by PXE copy-to-target.sh (idempotent repeat).
+        run(['rpm', '-Uvh', '--replacepkgs', v1])
+        run(['rpm', '-Uvh', '--replacepkgs', v1])
         verify_out = run(['rpm', '-V', 'ventoy-linux-setup'])
         assert verify_out.strip() == '', 'rpm -V reported drift: %s' % verify_out
 

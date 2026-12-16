@@ -61,21 +61,33 @@ if systemctl list-jobs --no-legend --no-pager 2>/dev/null | grep -Eq 'cloud-(ini
         printf 'Software RAID (initial synchronization is not an installation failure):\n'
         cat /proc/mdstat
     fi
-    runner=/root/ventoy-linux-setup.run
-    if [ -f "$state/manual-init/setup-source" ] && [ "$(cat "$state/manual-init/setup-source" 2>/dev/null || true)" = package ] && [ -f /usr/bin/ventoy-linux-setup ]; then
+    if [ -f /usr/bin/ventoy-linux-setup ]; then
         runner=/usr/bin/ventoy-linux-setup
+        actual=$(sha256sum "$runner" 2>/dev/null | cut -d ' ' -f 1)
+        expected=$(cut -d ' ' -f 1 "$state/setup-cli.sha256" 2>/dev/null || true)
+        if [ -z "$expected" ]; then
+            expected=$(sed -n 's/^cli_sha256=//p' "$state/manual-setup-preloaded" 2>/dev/null | head -n 1)
+        fi
+        if [ -z "$expected" ] && command -v rpm >/dev/null 2>&1; then
+            expected=$(rpm -q --qf '[%{FILENAMES} %{FILEDIGESTS}\n]' ventoy-linux-setup 2>/dev/null | awk '$1=="/usr/bin/ventoy-linux-setup" && length($2)==64 {print $2; exit}')
+        fi
+        setup_cmd='sudo ventoy-linux-setup'
+    else
+        runner=/root/ventoy-linux-setup.run
+        actual=$(sha256sum "$runner" 2>/dev/null | cut -d ' ' -f 1)
+        expected=$(cut -d ' ' -f 1 "$runner.sha256" 2>/dev/null || true)
+        setup_cmd='sudo /root/ventoy-linux-setup.run'
     fi
-    actual=$(sha256sum "$runner" 2>/dev/null | cut -d ' ' -f 1)
     if [ -f "$state/manual-init/status" ]; then
         sh "$(dirname -- "$0")/support-metadata.sh" --setup-fields "$state/manual-init" "$actual" | sed -n \
             -e 's/^setup=/Setup result: /p' -e 's/^setup_applied_sha256=\(.\{1,\}\)$/Last applied runner SHA-256: \1/p' \
             -e 's/^setup_applied_payload_sha256=\(.\{1,\}\)$/Last applied payload SHA-256: \1/p'
     else
-        printf 'Setup: PRELOADED, NOT EXECUTED. Run /root/ventoy-linux-setup.run to configure hostname, passwords, SSH, DHCP and software.\n'
+        printf 'Setup: PRELOADED, NOT EXECUTED. Run %s to configure hostname, passwords, SSH, DHCP and software.\n' "$setup_cmd"
     fi
     if [ -n "$actual" ]; then printf 'Preloaded setup SHA-256: %s\n' "$actual"; fi
-    if [ -f /root/ventoy-linux-setup.run.sha256 ]; then
-        printf 'Expected setup SHA-256: '; cut -d ' ' -f 1 /root/ventoy-linux-setup.run.sha256
+    if [ -n "$expected" ]; then
+        printf 'Expected setup SHA-256: %s\n' "$expected"
     fi
     printf 'Console login: enter your system username. If boot logs covered the login prompt, press Enter.\n'
     printf 'Full report: /run/ventoy-install-report.txt\n\n'

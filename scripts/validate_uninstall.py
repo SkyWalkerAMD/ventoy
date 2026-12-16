@@ -356,6 +356,21 @@ class Removal(unittest.TestCase):
         self.assertFalse(self.packages)
         self.assertIn(['dpkg', '--purge', 'ventoy-linux-setup'], self.log)
 
+    def test_packaged_preloaded_uninstall_cleans_markers_readmes_and_reports(self):
+        self.packages = {'ventoy-linux-setup:all': '0.3.0~alpha.78-1'}
+        marker = self.put('var/lib/ventoy-center/manual-setup-preloaded', b'PRELOADED_ONLY\nformat=deb\n')
+        cli_sum = self.put('var/lib/ventoy-center/setup-cli.sha256', b'a'*64 + b'  /usr/bin/ventoy-linux-setup\n')
+        doc = self.put('root/README-ventoy-setup.txt', b'setup readme\n')
+        doc_sha = hashlib.sha256(doc.read_bytes()).hexdigest()
+        doc_receipt = self.put('var/lib/ventoy-center/README-ventoy-setup.txt.sha256',
+                               (doc_sha + '  README-ventoy-setup.txt\n').encode())
+        with patch.dict(os.environ, {'VENTOY_SETUP_PACKAGED': '1'}):
+            self.remove(self.args)
+        self.assertIn('Scope: preloaded setup package', self.out.getvalue())
+        self.assertFalse(self.packages)
+        self.assertFalse(marker.exists() or cli_sum.exists() or doc.exists() or doc_receipt.exists())
+        self.assertIn(['dpkg', '--purge', 'ventoy-linux-setup'], self.log)
+
 
 if __name__ == '__main__':
     unittest.main()

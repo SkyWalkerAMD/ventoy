@@ -295,6 +295,38 @@ func (s *Server) linuxManualSetup(w http.ResponseWriter, r *http.Request) {
 		w.Write(pkg)
 		return
 	}
+	var injectionPkgFmt string
+	if format == "injection" {
+		pkgFmt := r.URL.Query().Get("pkg")
+		if pkgFmt != "" && pkgFmt != "deb" && pkgFmt != "rpm" {
+			http.Error(w, "Unsupported preload package format", http.StatusBadRequest)
+			return
+		}
+		if iso := r.URL.Query().Get("iso"); iso != "" {
+			prof := suggestedProfile(iso)
+			if prof == "" {
+				if pkgFmt == "" {
+					http.Error(w, "Cannot infer Linux package format from ISO name; specify pkg=deb or pkg=rpm", http.StatusBadRequest)
+					return
+				}
+			} else {
+				inferred, er := profilePackageFormat(prof, "")
+				if er != nil || inferred == "" {
+					http.Error(w, "ISO profile does not support Linux setup preload", http.StatusBadRequest)
+					return
+				}
+				if pkgFmt != "" && pkgFmt != inferred {
+					http.Error(w, "Requested pkg format conflicts with ISO profile", http.StatusBadRequest)
+					return
+				}
+				pkgFmt = inferred
+			}
+		}
+		if pkgFmt == "" {
+			pkgFmt = "deb"
+		}
+		injectionPkgFmt = pkgFmt
+	}
 	bundle, err := s.manualSetupBundle()
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -305,7 +337,12 @@ func (s *Server) linuxManualSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if format == "injection" {
-		bundle, err = manualPreloadInjection(manualSetupLauncher(bundle), s.supportSettings())
+		pkg, perr := s.manualSetupPackage(injectionPkgFmt)
+		if perr != nil {
+			http.Error(w, "Cannot build setup package for preload hooks", 500)
+			return
+		}
+		bundle, err = manualPreloadInjection(injectionPkgFmt, pkg, s.supportSettings())
 		if err != nil {
 			http.Error(w, "Cannot build installer preload hooks", 500)
 			return

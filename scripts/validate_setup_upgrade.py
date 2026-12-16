@@ -190,6 +190,8 @@ esac''',
                 source = source.replace(line, ': # isolated fixture runtime')
         for old, new in {
             '/var/lib/ventoy-center/manual-init': str(self.state),
+            '/var/lib/ventoy-center/setup-cli.sha256': str(self.root / 'setup-cli.sha256'),
+            '/usr/bin/ventoy-linux-setup': str(self.root / 'usr/bin/ventoy-linux-setup'),
             '/var/log/ventoy-manual-init.log': str(self.root / 'setup.log'),
             '/etc/os-release': str(self.root / 'os-release'),
             '/etc/hostname': str(self.root / 'hostname'),
@@ -577,6 +579,41 @@ esac
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.state / 'configuration-release').exists())
         self.assertNotIn('--apply', (self.root / 'actions').read_text())
+
+    def test_packaged_cli_receipt_requires_empty_dpkg_verify_and_matching_disk_cli(self):
+        (self.root / 'os-release').write_text('ID=ubuntu\nVERSION_ID="22.04"\n')
+        cli = self.root / 'usr/bin/ventoy-linux-setup'
+        cli.parent.mkdir(parents=True, exist_ok=True)
+        cli.write_bytes(b'#!/usr/bin/env bash\necho packaged-cli\n')
+        cli_sha = hashlib.sha256(cli.read_bytes()).hexdigest()
+        payload_sha = hashlib.sha256((self.here / 'SHA256SUMS').read_bytes()).hexdigest()
+        receipt = self.root / 'setup-cli.sha256'
+        fake_dpkg = self.bin / 'dpkg'
+
+        # Case 1: dpkg --verify reports drift on stdout while exiting 0 -> must NOT write receipt.
+        fake_dpkg.write_text('#!/bin/sh\necho "??5??????   /usr/bin/ventoy-linux-setup"\nexit 0\n')
+        fake_dpkg.chmod(0o755)
+        self.env['VENTOY_SETUP_PACKAGED'] = '1'
+        self.env['VENTOY_SETUP_RUNNER_IDENTITY'] = payload_sha + ' ' + cli_sha
+        result = self.resume('--apply', '--offline')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(receipt.exists(), 'Tampered dpkg --verify (exit 0 + non-empty stdout) must not bless setup-cli.sha256')
+
+        # Case 2: dpkg --verify is clean, but runner identity does not match /usr/bin/ventoy-linux-setup on disk.
+        fake_dpkg.write_text('#!/bin/sh\nexit 0\n')
+        self.env['VENTOY_SETUP_RUNNER_IDENTITY'] = payload_sha + ' ' + ('a' * 64)
+        result = self.resume('--apply', '--offline')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(receipt.exists(), 'Mismatched runner identity must not write setup-cli.sha256')
+
+        # Case 3: dpkg --verify is clean AND runner identity matches /usr/bin/ventoy-linux-setup -> writes receipt.
+        self.env['VENTOY_SETUP_RUNNER_IDENTITY'] = payload_sha + ' ' + cli_sha
+        result = self.resume('--apply', '--offline')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(receipt.is_file())
+        self.assertTrue(receipt.read_text().startswith(cli_sha + '  '))
+        self.env.pop('VENTOY_SETUP_PACKAGED', None)
+        self.env.pop('VENTOY_SETUP_RUNNER_IDENTITY', None)
 
 
 if __name__ == '__main__':

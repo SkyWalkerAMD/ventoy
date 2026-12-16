@@ -251,11 +251,17 @@ func (s *Server) prepareFiles(root *os.Root, j PrivateJob, write bool) (*Prepara
 	result := &Preparation{Root: s.config.IVentoyRoot, ISOPath: isoPath, ScriptPath: path.Join(scriptDir, script), SourceSize: sourceInfo.Size(), SourceModified: sourceInfo.ModTime(), Files: map[string]string{}}
 	result.Release = Version
 	if s.config.LinuxSetupPreload && j.OS != "windows" {
-		bundle, er := s.manualSetupBundle()
+		format, er := profilePackageFormat(j.Profile, j.OS)
 		if er != nil {
 			return nil, er
 		}
-		result.SetupSHA256 = fmt.Sprintf("%x", sha256.Sum256(manualSetupLauncher(bundle)))
+		if format != "" {
+			pkg, er := s.manualSetupPackage(format)
+			if er != nil {
+				return nil, er
+			}
+			result.SetupSHA256 = fmt.Sprintf("%x", sha256.Sum256(pkg))
+		}
 	}
 	for name, content := range files {
 		result.Files[name] = fmt.Sprintf("%x", sha256.Sum256([]byte(content)))

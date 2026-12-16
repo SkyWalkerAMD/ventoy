@@ -157,11 +157,16 @@ func TestSetupReleaseCapabilityAndAudit(t *testing.T) {
 	if string(run) != w.Body.String() {
 		t.Fatal("download differs")
 	}
+	debPkg, err := s.manualSetupPackage("deb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedDeb := fmt.Sprintf("%x", sha256.Sum256(debPkg))
 	os.WriteFile(filepath.Join(s.config.SoftwareDir, "ventoy-linux-setup.run"), run, 0700)
 	s.store.update(func(st *State) error {
 		p := findPXEEntry(st, e.ID).Preparation
 		p.Release = Version
-		p.SetupSHA256 = expected
+		p.SetupSHA256 = expectedDeb
 		return nil
 	})
 	audit := func() map[string]any {

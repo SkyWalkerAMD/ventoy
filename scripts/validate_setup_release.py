@@ -132,10 +132,25 @@ class SetupRelease(unittest.TestCase):
         sw.current_version = lambda cur, pkg, fam: cur.get(pkg['name'] + ':' + pkg['arch'])
         sw.compare_versions = lambda a, b, fam: (0 if a == b else (-1 if a < b else 1))
         sw.metadata = lambda path, fam, arch: dict(name='ventoy-linux-setup', version='0.3.0~alpha.77-1', arch='all', target_arch=arch, file=path)
+        center_state = self.root / 'center-state'
+        center_state.mkdir()
+        fake_cli = self.root / 'ventoy-linux-setup'
+        fake_cli.write_bytes(b'#!/usr/bin/env bash\necho old-cli\n')
+        new_cli_bytes = b'#!/usr/bin/env bash\necho new-cli-alpha78\n'
+        new_cli_sha = hashlib.sha256(new_cli_bytes).hexdigest()
+        marker = center_state / 'manual-setup-preloaded'
+        marker.write_text('PRELOADED_ONLY\nformat=deb\ncli_sha256=' + ('0' * 64) + '\nrun=sudo ventoy-linux-setup\n')
+        self.mod.CENTER_STATE = str(center_state)
+        self.mod.CLI_BINARY = str(fake_cli)
+        observed_umasks = []
         def fake_run(cmd, echo=False):
             commands.append(cmd)
+            cur_mask = os.umask(0o022)
+            os.umask(cur_mask)
+            observed_umasks.append(cur_mask)
             if cmd[:2] == ['dpkg', '-i']:
                 installed_state['ventoy-linux-setup:all'] = '0.3.0~alpha.77-1'
+                fake_cli.write_bytes(new_cli_bytes)
             return ''
         sw.run = fake_run
         sw.archive_directory = lambda: tools_dir.mkdir(exist_ok=True)
@@ -156,10 +171,19 @@ class SetupRelease(unittest.TestCase):
         self.assertEqual((tools_dir/pkg_name).read_bytes(), pkg_bytes)
         self.assertIn(pkg_name, json.loads((state_dir/'archive-state.json').read_text()))
         self.assertEqual(commands, [])
-        # Update package verifies metadata and runs dpkg --no-act + dpkg -i
-        self.mod.execute('--update-package')
+        # Update package under caller umask 077 must run dpkg with umask 022 and refresh CLI checksum receipts
+        prev_mask = os.umask(0o077)
+        try:
+            self.mod.execute('--update-package')
+        finally:
+            os.umask(prev_mask)
         self.assertTrue(any(c[:2] == ['dpkg', '--no-act'] for c in commands))
         self.assertTrue(any(c[:2] == ['dpkg', '-i'] for c in commands))
+        self.assertEqual(observed_umasks, [0o022, 0o022])
+        cli_sum = center_state / 'setup-cli.sha256'
+        self.assertEqual(cli_sum.read_text(), new_cli_sha + '  /usr/bin/ventoy-linux-setup\n')
+        self.assertEqual(cli_sum.stat().st_mode & 0o777, 0o600)
+        self.assertIn('cli_sha256=' + new_cli_sha, marker.read_text().splitlines())
         # Repeat update is a no-op because installed version is current
         commands.clear()
         self.mod.execute('--update-package')

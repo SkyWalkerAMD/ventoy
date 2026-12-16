@@ -45,7 +45,11 @@ for profile in root.iterdir():
                     assert 'etc/cmdline.d/99-ventoy-center-ks.conf' not in names
                     assert 'usr/lib/dracut/hooks/cmdline/01-ventoy-center-ks.sh' in names
                     assert 'ventoy-center/selected-kickstart.cfg' in names
-            assert 'ventoy-manual-preload/ventoy-linux-setup.run' in names
+            expected_ext = 'deb' if profile.name.startswith(('ubuntu-', 'debian-')) else 'rpm'
+            assert 'ventoy-manual-preload/ventoy-linux-setup.' + expected_ext in names
+            assert 'ventoy-manual-preload/ventoy-linux-setup.run' not in names
+            other_ext = 'rpm' if expected_ext == 'deb' else 'deb'
+            assert 'ventoy-manual-preload/ventoy-linux-setup.' + other_ext not in names
             for member in t.getmembers():
                 if member.name.endswith('.sh'):
                     subprocess.run(['bash', '-n'], input=t.extractfile(member).read(), check=True)

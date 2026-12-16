@@ -1,5 +1,14 @@
 # Ventoy Center 当前进度
 
+## 2026-12-16 · alpha.78 待发布
+
+已完成全部 Linux PXE 装机入口（手动与自动安装，覆盖 Ubuntu 20–26、Debian 10–13、CentOS/Rocky/AlmaLinux/RHEL 7–10）向原生 `.deb`/`.rpm` 离线预装切换（本地源码已就绪并完成 Rocky Linux 9.8 回归、9 项突变验证与两轮独立红队清零，尚未推送 GitHub 及发布至 `192.168.1.2`）：
+
+- **按系统家族精简注入（零内存膨胀、`0600` 保护）**：`manualPreloadInjection()` / `addLinuxSetupPreload()` 按发行版仅内嵌对应的 `ventoy-manual-preload/ventoy-linux-setup.deb`（Ubuntu/Debian）或 `ventoy-manual-preload/ventoy-linux-setup.rpm`（EL7–10，tar 权限 `0600`），移除注入包中的 `.run`，单份注入包维持约 45 MB。
+- **装机结束离线原生安装（策略 3A 不变）**：`copy-to-target.sh` 校验 `setup.sha256`、目标 `/etc/os-release` 家族、`/usr` 等符号链接及既有预装标记后，按需绑定挂载 `/dev`/`/proc`/`/sys`（纯 POSIX `/proc/mounts` 检测，用毕与 `EXIT` 均卸载），在 `umask 022` 子 Shell 中以目标系统自身 `/usr/bin/dpkg --force-confold -i`（清理 `DEBIAN_HAS_FRONTEND`/`DEBCONF_REDIR`）或 `/usr/bin/rpm -Uvh --replacepkgs`（含 SELinux `setfiles`）离线安装，去除 BusyBox 不兼容的 `mv -fT` 与外部 `env`，复核 `/usr/bin/ventoy-linux-setup` 与 `/usr/lib/ventoy-linux-setup/SHA256SUMS`，写入 `setup-cli.sha256` 与 `manual-setup-preloaded`，清理遗留未用受管 `/root/ventoy-linux-setup.run`，装完首次开机直接运行 `sudo ventoy-linux-setup` 即可。
+- **升级、卸载与审计同步加固**：`setup-release.py` 在 `--update-setup`/`--upgrade` 时以 `umask 022` 升级包并同步刷新 `setup-cli.sha256` 与 `manual-setup-preloaded`；`install.sh` 仅在 `dpkg --verify`/`rpm -V` 输出为空且磁盘 CLI 摘要匹配时写入 `setup-cli.sha256`；`uninstall.py` 支持对未运行完整配置的 PXE 预装机彻底清理预装标记、说明文档与未改动报告定时器；`/api/operations/audit` 失败闭环按系统家族核对 `.deb`/`.rpm` 摘要；`deploy/release.py` 拒绝含 `.run`、错配包或缺失 `setup.sha256` 的注入归档；中心后端与 `tools/` 继续保留 `.run` 接口供存量旧节点平滑升级。
+- **验证与独立红队审计**：Rocky Linux 9.8 通过 `go vet`、`go test -count=1 ./...`（含真实 `E610-MultiOS-6.4.5-r4.tar.gz` 全部 28 个 Linux profile）、8 项 Linux Python 回归套件（含 `validate_operations.py` 51/51、`validate_setup_upgrade.py` 21/21、`validate_setup_release.py` 9/9）、前端 DOM 测试、隔离 `--root` 真实 RPM 幂等重复安装与 9 项突变验证；两轮独立只读红队审计查出的 2 P0 + 4 P1 + 5 P2 全部修复并复测通过。`validate_setup_preload.py` 与 8 发行版容器离线安装待推送后由 GitHub Actions CI 验证（未运行，等 CI）；实机装机验收为 `pending`。
+
 ## 2026-12-16 · alpha.77 已发布
 
 生产中心 `192.168.1.2` 已更新至 `0.3.0-alpha.77`（提交 [`b95f710`](https://github.com/SkyWalkerAMD/ventoy/commit/b95f710b160766d44a76f9ff1fc7935e3bfa86b2)，发布名 `alpha77-setup-20261216`）。`ventoy-center.service` 与 `iventoy.service` 均为 `active`，54/54 个启用 PXE 入口全部通过原生绑定复核，`/api/operations/audit` 的 `.run`/`.deb`/`.rpm` 与全部入口校验均为通过，且回滚至 `0.3.0-alpha.76` 预检已验证就绪。运行中的 `ventoy-center` 摘要为 `2a107573b4fd5de6d43e8588230538095d462d1531dca1500d5d79ee13548366`；线上接口与中心 `tools/` 目录一致：

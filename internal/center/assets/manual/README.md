@@ -18,8 +18,15 @@ If a file transfer removed executable permission, invoke the updater with
 
 ## Run setup
 
-Both manual and PXE automatic installations preload `/root/ventoy-linux-setup.run`.
-Alternatively, install the offline native `.deb` or `.rpm` package on a booted host and invoke `sudo ventoy-linux-setup`:
+Both manual and PXE automatic installations offline-install the matching native `ventoy-linux-setup` package (`.deb` on Ubuntu/Debian, `.rpm` on CentOS/Rocky/AlmaLinux/RHEL) directly into the target OS (no `/root/ventoy-linux-setup.run` is created on new PXE installs). After booting from disk, run:
+
+```bash
+sudo ventoy-linux-setup
+# Optionally specify the hostname:
+sudo ventoy-linux-setup --hostname server01
+```
+
+On non-PXE hosts, install the matching offline `.deb` or `.rpm` package and invoke `sudo ventoy-linux-setup`:
 
 ```bash
 # Ubuntu 20-26 / Debian 10-13 (offline; depends only on bash)
@@ -36,10 +43,10 @@ Installing or upgrading the `.deb`/`.rpm` package only installs files under `/us
 Optional Ubuntu/Debian ordinary-user login:
 
 ```sh
-sudo /root/ventoy-linux-setup.run --restore-user-login
+sudo ventoy-linux-setup --restore-user-login
 # For a different existing administrator account:
-sudo /root/ventoy-linux-setup.run --restore-user-login --login-user alice
-sudo /root/ventoy-linux-setup.run --check-login
+sudo ventoy-linux-setup --restore-user-login --login-user alice
+sudo ventoy-linux-setup --check-login
 ```
 
 This action asks for the selected user's current password (hidden), verifies an
@@ -59,10 +66,11 @@ claiming a fresh password-login test. Full setup still applies all other policie
 Run as root, or with sudo:
 
 ```bash
-cd /root
-./ventoy-linux-setup.run
+sudo ventoy-linux-setup
 # Optionally specify the hostname:
-./ventoy-linux-setup.run --hostname server01
+sudo ventoy-linux-setup --hostname server01
+# On legacy .run nodes:
+sudo /root/ventoy-linux-setup.run
 ```
 
 No arguments applies the system configuration, installs or upgrades matching default
@@ -101,8 +109,10 @@ be run with `sudo bash ventoy-manual-setup/install.sh`.
 ## Upgrade an installed setup
 
 ```bash
-./ventoy-linux-setup.run --check-version
-./ventoy-linux-setup.run --upgrade
+sudo ventoy-linux-setup --check-version
+sudo ventoy-linux-setup --upgrade
+# On legacy .run nodes:
+sudo /root/ventoy-linux-setup.run --upgrade
 ```
 
 Since alpha.50, `--upgrade` downloads and verifies the latest setup from the

@@ -17,7 +17,7 @@ func TestE610PreservesOriginalHooks(t *testing.T) {
 			var base []byte
 			if mode == "manual" {
 				var err error
-				base, err = manualPreloadInjection([]byte("inert setup"))
+				base, err = manualPreloadInjection("deb", []byte("inert setup"))
 				if err != nil {
 					t.Fatal(err)
 				}

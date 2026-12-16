@@ -136,7 +136,7 @@ with tempfile.TemporaryDirectory() as directory:
         'fatal EARLY-FAILURE\nPASSWORD=redaction-check\n' + 'late progress\n' * 90 + 'RECENT-FAILURE\n')
     diag_dir = target/'usr/local/lib/ventoy-install-support'
     metadata = base/'support-metadata.sh'
-    metadata.write_text(re.sub(r'(?<![\w/])/(var|proc|etc|root)(?=/)', lambda m: str(target)+m[0],
+    metadata.write_text(re.sub(r'(?<![\w/])/(var|proc|etc|usr|root)(?=/)', lambda m: str(target)+m[0],
                                (ASSETS/'support-metadata.sh').read_text()))
     shutil.copy2(metadata, diag_dir/'support-metadata.sh')
     diagnostic = (ASSETS/'support-diagnostic.sh').read_text()
@@ -297,6 +297,44 @@ with tempfile.TemporaryDirectory() as directory:
     assert 'Last applied runner SHA-256: '+checksum in report and 'Last applied payload SHA-256: '+payload in report
     runner.unlink()
     assert capture()['setup_sha256'] == ''
+    # Packaged PXE host (no /root/ventoy-linux-setup.run, only /usr/bin/ventoy-linux-setup)
+    (target/'usr/bin').mkdir(parents=True, exist_ok=True)
+    pkg_cli = target/'usr/bin/ventoy-linux-setup'
+    pkg_cli.write_bytes(b'#!/usr/bin/env bash\necho packaged\n')
+    pkg_cli_sha = hashlib.sha256(pkg_cli.read_bytes()).hexdigest()
+    (target/'var/lib/ventoy-center/manual-setup-preloaded').write_text(
+        'PRELOADED_ONLY\nformat=deb\ncli_sha256='+pkg_cli_sha+'\n')
+    (manual/'status').unlink()
+    run(script, env=env)
+    pkg_pre_report = (target/'run/ventoy-install-report.txt').read_text()
+    assert 'Run sudo ventoy-linux-setup ' in pkg_pre_report, pkg_pre_report
+    assert 'Preloaded setup SHA-256: '+pkg_cli_sha in pkg_pre_report, pkg_pre_report
+    assert 'Expected setup SHA-256: '+pkg_cli_sha in pkg_pre_report, pkg_pre_report
+    (manual/'status').write_text(
+        'verified boot=prev time=2026-01-01T00:00:00Z payload_sha256='+payload+' runner_sha256='+pkg_cli_sha+'\n')
+    pkg_obs = capture()
+    assert pkg_obs['setup'] == 'verified' and pkg_obs['setup_sha256'] == pkg_cli_sha and pkg_obs['setup_expected_sha256'] == pkg_cli_sha
+    pkg_meta = run(metadata, env=env).stdout.splitlines()
+    assert 'VC_META setup_sha256='+pkg_cli_sha in pkg_meta, pkg_meta
+    assert 'VC_META setup_expected_sha256='+pkg_cli_sha in pkg_meta, pkg_meta
+    run(script, env=env)
+    pkg_post_report = (target/'run/ventoy-install-report.txt').read_text()
+    assert 'Preloaded setup SHA-256: '+pkg_cli_sha in pkg_post_report, pkg_post_report
+    assert 'Expected setup SHA-256: '+pkg_cli_sha in pkg_post_report, pkg_post_report
+    # After --update-setup upgrades the package, setup-cli.sha256 supersedes stale manual-setup-preloaded
+    pkg_cli.write_bytes(b'#!/usr/bin/env bash\necho packaged-upgraded\n')
+    upgraded_sha = hashlib.sha256(pkg_cli.read_bytes()).hexdigest()
+    (target/'var/lib/ventoy-center/setup-cli.sha256').write_text(upgraded_sha+'  /usr/bin/ventoy-linux-setup\n')
+    (manual/'status').write_text(
+        'verified boot=prev time=2026-01-01T00:00:00Z payload_sha256='+payload+' runner_sha256='+upgraded_sha+'\n')
+    upg_obs = capture()
+    assert upg_obs['setup'] == 'verified' and upg_obs['setup_sha256'] == upgraded_sha and upg_obs['setup_expected_sha256'] == upgraded_sha
+    upg_meta = run(metadata, env=env).stdout.splitlines()
+    assert 'VC_META setup_expected_sha256='+upgraded_sha in upg_meta, upg_meta
+    run(script, env=env)
+    assert 'Expected setup SHA-256: '+upgraded_sha in (target/'run/ventoy-install-report.txt').read_text()
+    (target/'var/lib/ventoy-center/setup-cli.sha256').unlink()
+    pkg_cli.unlink()
     (devices/'dm-0/slaves/md0').unlink()
     assert 'root_md' not in capture()
     (target/'fake-bin/findmnt').write_text('#!/bin/sh\ncase "$3" in FSTYPE) echo nfs4;; SOURCE) echo server:/export;; esac\n')

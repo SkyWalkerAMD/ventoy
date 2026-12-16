@@ -1,6 +1,7 @@
 package center
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -314,8 +315,15 @@ func TestDebian137SharedInstallationEntry(t *testing.T) {
 			t.Fatal("manual and automatic Debian 13.7 need an executable installer hook", name)
 		}
 	}
-	if string(archive["ventoy-manual-preload/ventoy-linux-setup.run"].Data) != string(manualSetupLauncher(s.manualBundle)) {
-		t.Fatal("Debian 13.7 preload differs from the current downloadable setup")
+	wantDeb, err := s.manualSetupPackage("deb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(archive["ventoy-manual-preload/ventoy-linux-setup.deb"].Data, wantDeb) {
+		t.Fatal("Debian 13.7 preload differs from the current downloadable DEB setup")
+	}
+	if _, hasRun := archive["ventoy-manual-preload/ventoy-linux-setup.run"]; hasRun {
+		t.Fatal("Debian 13.7 preload must not bundle legacy .run")
 	}
 	// The shared injection also runs on the manual branch. Only choosing the
 	// separate preseed answer may activate automatic installation or disk writes.

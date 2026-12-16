@@ -581,10 +581,33 @@ class Release:
                     raise ValueError('Prepared checksum mismatch')
                 files[str(src.relative_to(self.dir))] = checksum
                 if name.endswith('.tar.gz'):
+                    profile = e.get('profile', '')
+                    if profile.startswith(('ubuntu-', 'debian-')):
+                        expected_ext, unexpected_ext = 'deb', 'rpm'
+                        expected_pkg = setup_deb
+                    elif profile.startswith(('centos-', 'rocky-', 'almalinux-', 'rhel-')):
+                        expected_ext, unexpected_ext = 'rpm', 'deb'
+                        expected_pkg = setup_rpm
+                    else:
+                        raise ValueError('Unsupported Linux profile for preload setup verification: ' + str(profile))
                     with tarfile.open(str(src)) as archive:
-                        f = archive.extractfile('ventoy-manual-preload/ventoy-linux-setup.run')
-                        if f.read() != setup:
-                            raise ValueError('Preloaded setup differs from release')
+                        names = archive.getnames()
+                        if 'ventoy-manual-preload/ventoy-linux-setup.run' in names:
+                            raise ValueError('Legacy .run setup unexpectedly present in preload injection')
+                        if ('ventoy-manual-preload/ventoy-linux-setup.' + unexpected_ext) in names:
+                            raise ValueError('Mismatched native setup package present in preload injection')
+                        member = 'ventoy-manual-preload/ventoy-linux-setup.' + expected_ext
+                        if member not in names:
+                            raise ValueError('Preloaded native setup package missing: ' + member)
+                        f = archive.extractfile(member)
+                        if f.read() != expected_pkg:
+                            raise ValueError('Preloaded native setup differs from release')
+                        if 'ventoy-manual-preload/setup.sha256' not in names:
+                            raise ValueError('Preloaded setup.sha256 missing')
+                        sf = archive.extractfile('ventoy-manual-preload/setup.sha256')
+                        expected_sum = '%s  ventoy-linux-setup.%s' % (hashlib.sha256(expected_pkg).hexdigest(), expected_ext)
+                        if sf is None or sf.read().decode('utf-8').strip() != expected_sum:
+                            raise ValueError('Preloaded setup.sha256 mismatch')
         manifest = dict(schema=1, name=self.args.name, version=version, created=datetime.datetime.utcnow().isoformat()+'Z',
                         source_commit=self.args.commit, files=files, entries=entries, config_sha256=digest(self.cfgpath),
                          baseline=baseline, previous_version=baseline['version'], entry_count=len(entries), native_bindings=bindings)

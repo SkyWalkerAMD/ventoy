@@ -103,6 +103,16 @@ func (s *Server) auditRelease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	expected := fmt.Sprintf("%x", sha256.Sum256(manualSetupLauncher(bundle)))
+	debPkg, debErr := s.manualSetupPackage("deb")
+	rpmPkg, rpmErr := s.manualSetupPackage("rpm")
+	expectedDeb := ""
+	if debErr == nil {
+		expectedDeb = fmt.Sprintf("%x", sha256.Sum256(debPkg))
+	}
+	expectedRpm := ""
+	if rpmErr == nil {
+		expectedRpm = fmt.Sprintf("%x", sha256.Sum256(rpmPkg))
+	}
 	rows := []map[string]any{}
 	for _, e := range s.store.snapshot().PXEEntries {
 		problems := []string{}
@@ -111,7 +121,15 @@ func (s *Server) auditRelease(w http.ResponseWriter, r *http.Request) {
 			problems = append(problems, err.Error())
 		}
 		if p != nil {
-			if p.Release != Version || p.SetupSHA256 != expected {
+			wantSetup := ""
+			if fmtKind, er := profilePackageFormat(e.Profile, e.Request.OS); er == nil {
+				if fmtKind == "deb" {
+					wantSetup = expectedDeb
+				} else if fmtKind == "rpm" {
+					wantSetup = expectedRpm
+				}
+			}
+			if p.Release != Version || wantSetup == "" || p.SetupSHA256 != wantSetup {
 				problems = append(problems, "预置包版本或校验值不是当前版本")
 			}
 			if p.Files[filepath.Base(p.ScriptPath)] == "" {

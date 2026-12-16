@@ -186,11 +186,17 @@ func (s *Server) preparePXEFiles(root *os.Root, e PrivatePXEEntry, write bool) (
 	p := &Preparation{Root: s.config.IVentoyRoot, ISOPath: path.Join("iso", e.ISO), ScriptPath: path.Join(scriptDir, script), SourceSize: info.Size(), SourceModified: info.ModTime(), Files: map[string]string{}}
 	p.Release = Version
 	if s.config.LinuxSetupPreload {
-		b, er := s.manualSetupBundle()
+		format, er := profilePackageFormat(e.Profile, e.Request.OS)
 		if er != nil {
 			return nil, er
 		}
-		p.SetupSHA256 = fmt.Sprintf("%x", sha256.Sum256(manualSetupLauncher(b)))
+		if format != "" {
+			pkg, er := s.manualSetupPackage(format)
+			if er != nil {
+				return nil, er
+			}
+			p.SetupSHA256 = fmt.Sprintf("%x", sha256.Sum256(pkg))
+		}
 	}
 	for name, content := range files {
 		p.Files[name] = fmt.Sprintf("%x", sha256.Sum256([]byte(content)))
