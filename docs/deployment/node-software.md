@@ -49,7 +49,7 @@ Linux 中心在 ext 系列、XFS、Btrfs、tmpfs 上按文件身份、大小、�
 
 ### 卸载
 
-卸载后保留 `/etc/profile.d/90-ventoy-osc-context.sh`，避免终端再次显示 OSC 3008 元数据。移除未修改的 setup Bash 补全脚本及其加载入口，重新登录后生效。
+卸载后保留 `/etc/tmpfiles.d/20-systemd-osc-context.conf` 停用策略，避免终端再次显示 OSC 3008 元数据。移除未修改的 setup Bash 补全脚本及其加载入口，重新登录后生效。
 
 先预览，再确认。卸载过程中不要重启机器。
 
@@ -172,7 +172,7 @@ CentOS 7.9 的 systemd 219 已加入适配：使用旧版支持的 systemctl 参
 - 名称、版本、Epoch、Release、架构以包内元数据为准。不同发行版之间的依赖兼容性由本机包管理器检查。
 - 同一软件存在多个兼容版本时，使用原生 dpkg / RPM 比较选择最高版本。已安装相同或更新版本时跳过，不降级；新旧文件可暂时同时保留。同名、同版本、同架构但内容不同的重复包会停止并提示清理冲突。
 - 清单和文件 SHA-256 未变化、已安装版本检查通过时，不重复下载或安装。请正确提高包版本号；原地重打同版本包不视作升级。
-- 从服务器移除文件不会卸载节点已安装的软件，也不会设置后台定期软件更新。
+- 从服务器移除文件不会卸载节点已安装的软件。在线完整 setup 启用 `ventoy-package-update.timer`，启动 30 分钟后首次检查，此后每天检查。只升级上次安装验证通过、本机仍安装且中心版本更高的普通包。不会首次安装新增软件、重装已删除的软件或升级仅分发的套件。离线完整安装停用定时器。立即检查用 `sudo systemctl start ventoy-package-update.service`，查看日志用 `journalctl -u ventoy-package-update.service`。
 - `software_rpm_min_el` 是带 `.elN` 标签 RPM 的向上兼容规则。原 `fyhocsys-node` EL8 构建包允许用于 EL8 及以上，不向 EL7 分发。用户于 2026-10-27 确认新版 `fyhocsys-node-0.8.4-1.x86_64.rpm` 已适配 EL7 及以上；这个通用包的文件名和包内版本均无 `.elN` 标签，现有分发与 setup 检查已允许 EL7 获取和安装，不受旧 EL8 标签规则限制。依赖仍由目标机包管理器检查；此声明不会扩大 `sckoct-fyh` 等其他包的适用范围。
 
 需要专属软件组时，可使用 `系统/版本/架构/default/`：如 `ubuntu/22.04/amd64/default/`、`debian/12/amd64/default/`、`rocky/9/x86_64/default/`。专属组优先于根目录自动组。Ubuntu 精确匹配 `VERSION_ID`；EL / Debian 优先精确版本，其次大版本。不自动借用另一个 Ubuntu 版本的软件组。

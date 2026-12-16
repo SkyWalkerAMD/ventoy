@@ -197,6 +197,9 @@ esac''',
             '/usr/local/sbin/safe-server-init': str(self.root / 'sbin/safe-server-init'),
             '/opt/ventoy-manual': str(self.root / 'opt/ventoy-manual'),
             '/usr/share/ventoy-setup': str(self.root / 'share/ventoy-setup'),
+            '/usr/lib/tmpfiles.d': str(self.root / 'vendor-tmpfiles'),
+            '/etc/tmpfiles.d': str(self.root / 'tmpfiles'),
+            '/usr/lib*/systemd/profile.d': str(self.root / 'vendor-profile'),
             '/etc/profile.d': str(self.root / 'profile.d'),
             '/etc/systemd/system': str(self.root / 'systemd'),
         }.items():
@@ -212,7 +215,7 @@ esac''',
                 text += '[ "${FAIL_POLICY:-}" != "$1" ] || exit 89\n'
             (self.here / name).write_text(text)
         for name in ('ventoy-setup-completion.sh', 'ventoy-setup-completion.bash', 'safe-server-init-file.sh',
-                     '90-ventoy-osc-context.sh'):
+                     'ventoy-package-update.service', 'ventoy-package-update.timer'):
             (self.here / name).write_bytes((ASSETS / 'manual' / name).read_bytes())
         (self.here / 'root-password.sh').write_text('''#!/bin/bash
 set -eu
@@ -239,6 +242,52 @@ esac
         self.assertEqual((self.root / 'network').read_text(), 'existing-static-and-dhcp-profiles\n')
         return result
 
+    def test_daily_timer_and_offline_guard(self):
+        (self.here/'software.py').write_text('import sys; print("fixture action", sys.argv[1])\n')
+        self.release('timer')
+        result = self.resume('--apply')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('start ventoy-package-update.timer', (self.root/'actions').read_text())
+        self.assertIn('fixture action --auto-update', self.resume('--auto-update').stdout)
+        for name in ('uninstalling', 'offline', 'software-request'):
+            path = self.state/name
+            path.write_text('1')
+            result = self.resume('--auto-update')
+            self.assertEqual(result.returncode, 0)
+            self.assertNotIn('fixture action', result.stdout)
+            if name == 'uninstalling':
+                path.unlink()
+            else:
+                path.write_text('0')
+
+    def test_vendor_osc_mask_and_legacy_migration(self):
+        profile = self.root/'profile.d'
+        profile.mkdir()
+        vendor = self.root/'vendor-profile/80-systemd-osc-context.sh'
+        vendor.parent.mkdir()
+        vendor.write_text('vendor')
+        link = profile/vendor.name
+        link.symlink_to(vendor)
+        old = profile/'90-ventoy-osc-context.sh'
+        old.write_text('fixture legacy')
+        installer = self.here/'install.sh'
+        installer.write_text(installer.read_text().replace(
+            'c6527a48abdf68922eeb77902a0787a6ece9b603ab28d9e1b453322615055601',
+            hashlib.sha256(old.read_bytes()).hexdigest()))
+        self.release('osc')
+        for _ in range(2):
+            result = self.resume('--apply', '--offline')
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse(link.is_symlink() or old.exists())
+            self.assertEqual(vendor.read_text(), 'vendor')
+            self.assertEqual(os.readlink(self.root/'tmpfiles/20-systemd-osc-context.conf'), '/dev/null')
+        link.write_text('local')
+        old.write_text('custom')
+        result = self.resume('--apply', '--offline')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(link.read_text(), 'local')
+        self.assertEqual(old.read_text(), 'custom')
+
     def test_full_apply_replaces_installed_payload_and_service_retaining_passwords(self):
         for version in ('new', 'next'):
             self.release(version)
@@ -251,8 +300,9 @@ esac
             self.assertEqual((self.state / 'keep-passwords').read_text(), '1\n')
             self.assertEqual((self.state / 'applied-version').read_text(), version + '\n')
             self.assertTrue((self.root / 'profile.d/ventoy-setup-completion.sh').is_file())
-            self.assertEqual((self.root / 'profile.d/90-ventoy-osc-context.sh').read_bytes(),
-                             (self.here / '90-ventoy-osc-context.sh').read_bytes())
+            self.assertFalse((self.root / 'profile.d/90-ventoy-osc-context.sh').exists())
+            self.assertFalse((self.root / 'tmpfiles/20-systemd-osc-context.conf').is_symlink())
+            self.assertIn('disable ventoy-package-update.timer', (self.root/'actions').read_text())
             self.assertTrue((self.root / 'share/ventoy-setup/ventoy-setup-completion.bash').is_file())
 
     def interactive_apply(self, expected=0):
@@ -489,6 +539,8 @@ esac
                 namespace['uninstall'](SimpleNamespace(login_user=None, include_legacy_packages=False, runner=''))
                 self.assertFalse((self.state / 'status').exists())
                 self.assertFalse(command.exists())
+                for suffix in ('timer', 'service'):
+                    self.assertFalse((self.root / ('systemd/ventoy-package-update.'+suffix)).exists())
                 for name in ('configured', 'applied-version', 'configuration-release', 'system-check-status'):
                     self.assertFalse((self.state / name).exists(), name)
                 self.assertEqual((self.state / 'accounts-set').read_text(), 'user\n')

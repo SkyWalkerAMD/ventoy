@@ -128,7 +128,7 @@ class Removal(unittest.TestCase):
 
     def test_keep_osc_remove_completions(self):
         (self.state/'configured').touch()
-        osc = self.put('etc/profile.d/90-ventoy-osc-context.sh')
+        osc = self.put('etc/tmpfiles.d/20-systemd-osc-context.conf')
         hooks = [self.put('etc/profile.d/ventoy-setup-completion.sh'),
                  self.put('usr/share/ventoy-setup/ventoy-setup-completion.bash')]
         for path in [osc] + hooks:
@@ -192,7 +192,7 @@ class Removal(unittest.TestCase):
         self.remove(self.args)
         self.assertFalse(node.exists() or unit.exists())
         self.assertTrue(edited.exists())
-        self.assertIn(['systemctl', 'disable', '--now', unit.name], self.log)
+        self.assertIn(['systemctl', 'disable', unit.name], self.log)
 
     def test_bad_driver_receipt(self):
         (self.state/'offline').touch()

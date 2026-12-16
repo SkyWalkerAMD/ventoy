@@ -7,7 +7,7 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 state=/var/lib/ventoy-center/manual-init
 mode=--apply
 case "${1:-}" in
-    --apply|--resume|--check|--software|--list-software|--check-software|--install-fyhoct|--uninstall|--restore-user-login|--check-login|--help|-h)
+    --apply|--resume|--check|--auto-update|--software|--list-software|--check-software|--install-fyhoct|--uninstall|--restore-user-login|--check-login|--help|-h)
         mode=$1; shift;;
 esac
 name=; offline=0; keep_passwords=0; login_user=; legacy=0; dry_run=0; password_fd=0
@@ -26,7 +26,7 @@ while (($#)); do
     shift
 done
 case "$mode" in
-    --apply|--resume|--check|--software|--list-software|--check-software|--install-fyhoct|--uninstall|--restore-user-login|--check-login) ;;
+    --apply|--resume|--check|--auto-update|--software|--list-software|--check-software|--install-fyhoct|--uninstall|--restore-user-login|--check-login) ;;
     --help|-h)
         cat <<'HELP'
 sudo ./ventoy-linux-setup.run [--hostname NAME] [--offline] [--keep-passwords]
@@ -165,6 +165,13 @@ software_action() {
     "$python" "$here/software.py" "$1"
 }
 case "$mode" in
+    --auto-update)
+        [[ $offline == 0 && ! -e $state/uninstalling && -f $state/offline &&
+           $(<"$state/offline") == 0 && -f $state/software-request &&
+           $(<"$state/software-request") == 0 && -f $state/applied-version ]] || exit 0
+        (cd "$here" && sha256sum --status -c SHA256SUMS) || die 'Package integrity check failed.'
+        software_action "$mode"
+        exit $?;;
     --software|--list-software|--check-software|--install-fyhoct)
         [[ $offline == 0 || $mode == --check-software ]] || die 'Software download is disabled by --offline.'
         (cd "$here" && sha256sum --status -c SHA256SUMS) || die 'Package integrity check failed.'
@@ -306,8 +313,31 @@ if [[ $mode == --apply ]]; then
     printf '%s\n' "$offline" > "$state/offline"
     printf '%s\n' "$keep_passwords" > "$state/keep-passwords"
     printf '%s\n' "$((1 - offline))" > "$state/software-request"
+    # Disable the vendor OSC hook at its source. Never replace local overrides.
+    osc=/etc/profile.d/80-systemd-osc-context.sh
+    mask=/etc/tmpfiles.d/20-systemd-osc-context.conf
+    old=/etc/profile.d/90-ventoy-osc-context.sh
+    if [[ ! -L ${osc%/*} && ! -L ${mask%/*} ]]; then
+        if [[ -L $osc || -f /usr/lib/tmpfiles.d/20-systemd-osc-context.conf ]]; then
+            if [[ ! -e $mask && ! -L $mask ]]; then
+                mkdir -p "${mask%/*}"
+                ln -s /dev/null "$mask"
+            fi
+            if [[ -L $osc && $(readlink -f "$mask") == /dev/null &&
+                  $(readlink -f "$osc") == /usr/lib*/systemd/profile.d/80-systemd-osc-context.sh ]]; then
+                rm -- "$osc"
+            fi
+            if [[ -e $osc || -L $osc || $(readlink -f "$mask") != /dev/null ]]; then
+                echo "OSC: existing local profile or tmpfiles override retained; inspect $osc and $mask." >&2
+            fi
+        fi
+        if [[ ! -e $osc && ! -L $osc && -f $old && ! -L $old &&
+              $(sha256sum "$old" | cut -d' ' -f1) == c6527a48abdf68922eeb77902a0787a6ece9b603ab28d9e1b453322615055601 ]]; then
+            rm -- "$old"
+        fi
+    fi
     for hook in /usr/share/ventoy-setup/ventoy-setup-completion.bash \
-                /etc/profile.d/ventoy-setup-completion.sh /etc/profile.d/90-ventoy-osc-context.sh; do
+                /etc/profile.d/ventoy-setup-completion.sh; do
         [[ ! -L ${hook%/*} ]] || continue
         if [[ ! -e $hook && ! -L $hook ]]; then
             install -D -m 0644 "$dest/${hook##*/}" "$hook"
@@ -316,11 +346,26 @@ if [[ $mode == --apply ]]; then
         fi
     done
     install -m 0644 "$dest/ventoy-manual-init.service" /etc/systemd/system/ventoy-manual-init.service
+    for unit in ventoy-package-update.service ventoy-package-update.timer; do
+        target=/etc/systemd/system/$unit
+        if [[ ! -e $target && ! -L $target ]]; then
+            install -m 0644 "$dest/$unit" "$target"
+        elif [[ -L $target ]] || ! cmp -s "$dest/$unit" "$target"; then
+            die "Local unit override retained: $target"
+        fi
+    done
     if command -v restorecon >/dev/null; then
-        restorecon -R /opt/ventoy-manual /etc/systemd/system/ventoy-manual-init.service
+        restorecon -R /opt/ventoy-manual /etc/systemd/system/ventoy-manual-init.service /etc/systemd/system/ventoy-package-update.{service,timer}
     fi
     systemctl daemon-reload
     systemctl enable ventoy-manual-init.service
+    if ((offline)); then
+        systemctl stop ventoy-package-update.timer
+        systemctl disable ventoy-package-update.timer
+    else
+        systemctl enable ventoy-package-update.timer
+        systemctl start ventoy-package-update.timer
+    fi
     systemctl reset-failed ventoy-manual-init.service || true
     trap - EXIT
     flock -u 7
@@ -494,8 +539,8 @@ system_result="verified boot=$(cat /proc/sys/kernel/random/boot_id) time=$(date 
 if ((pending)); then system_result="pending $(date -Is)"; fi
 write_setup_status "$state/system-check-status" "$system_result"
 if [[ $mode == --resume && $offline == 0 && -f "$state/software-request" && $(cat "$state/software-request") == 1 ]]; then
-    # Only a user invocation of full setup creates this request. Normal subsequent
-    # boots never fetch newly published software or upgrade existing packages.
+    # Only a user invocation of full setup creates this request. The daily timer uses
+    # a separate upgrade-only path and never replays the full installation.
     # Another interface may reach the software server while a secondary NIC
     # awaits DHCP or a driver awaits reboot. Keep pending checks independent
     # of the requested software transaction. Failures retain the retry request.

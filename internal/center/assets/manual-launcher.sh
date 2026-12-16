@@ -31,6 +31,8 @@ System configuration
 Software
   --list-software             List packages and files matched by the center.
   --software                  Install or update the default software group.
+  --auto-update               Check installed center packages for upgrades only.
+                              Online full setup enables daily checks.
   --check-software            Verify the last installed group and saved files.
   --install-fyhoct             Install sckoct-fyh and initialize its components.
 

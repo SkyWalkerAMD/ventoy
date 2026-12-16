@@ -1,5 +1,10 @@
 # 开发记录
 
+## 0.3.0-alpha.75 — 2026-12-16
+
+- Disable the systemd OSC 3008 profile through its tmpfiles mask and retire the unmodified alpha.74 workaround.
+- Check installed center packages daily after online setup. Honor native RPM and DEB version ordering, offline mode and copy-only exclusions.
+
 ## 0.3.0-alpha.74 — 2026-12-16
 
 - Keep later administrator hostname changes across interrupted setup retries. Filter systemd OSC 3008 hooks on interactive Bash login while preserving other prompt customizations.

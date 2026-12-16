@@ -1,0 +1,12 @@
+[Unit]
+Description=Upgrade previously installed Ventoy center packages
+After=network-online.target ventoy-manual-init.service
+Wants=network-online.target
+ConditionPathExists=/var/lib/ventoy-center/manual-init/offline
+ConditionPathExists=!/var/lib/ventoy-center/manual-init/uninstalling
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/ventoy-manual/current/install.sh --auto-update
+TimeoutStartSec=3600
+UMask=0077

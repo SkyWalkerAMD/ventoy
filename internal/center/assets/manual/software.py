@@ -804,6 +804,72 @@ def install_fyhoct(client, config, manifest, wanted, family):
     print('FYHOCT_VERIFIED: engine and dependencies installed; kernel package set preserved.')
 
 
+def inspect_group(group, family, wanted):
+    candidates, copies = [], []
+    for item in group['files'] if group else []:
+        dest = os.path.join(ARCHIVES, item['path'].split('/')[-1])
+        p = metadata(dest, family, wanted['arch'])
+        p['sha256'] = item['sha256']
+        if copy_only(p['name']):
+            copies.append(p)
+            continue
+        if family == 'rpm':
+            tag = re.search(r'\.el([0-9]+)(?:[._-]|$)', p['version'])
+            if tag and tag.group(1) != wanted['version'].split('.')[0]:
+                floor = group.get('rpm_min_el', {}).get(p['name'])
+                if not isinstance(floor, int) or int(tag.group(1)) < floor or int(wanted['version'].split('.')[0]) < int(tag.group(1)):
+                    raise RuntimeError('RPM Enterprise Linux release does not match this host: ' + p['name'])
+        candidates.append(p)
+    return select_latest(candidates, family, wanted['arch']), copies
+
+
+def auto_update(client, group, wanted, family):
+    # Never turn a changed center group into a new installation. The previous
+    # verified report is the allowlist, and locally removed packages stay absent.
+    last = read_state('last-result.json', {})
+    if (not group or last.get('status') != 'verified' or last.get('target') != wanted or
+            last.get('copy_only_policy') != list(COPY_ONLY_PACKAGES) or not last.get('packages')):
+        print('AUTO_UPDATE_SKIPPED: no matching verified installation.')
+        return
+    files = group['files']
+    sync_archives(client, files, packages=True)
+    verify_archives(files)
+    candidates, copies = inspect_group(group, family, wanted)
+    prior = dict((p['name'], p) for p in last['packages'])
+    current = installed(family)
+    upgrades = []
+    for p in candidates:
+        if p['name'] not in prior:
+            continue
+        version = current_version(current, p, family)
+        if (version is not None and compare_versions(version, p['version'], family) < 0 and
+                compare_versions(p['version'], prior[p['name']]['version'], family) >= 0):
+            print('AUTO_UPGRADE: %s %s -> %s' % (p['name'], version, p['version']))
+            upgrades.append(p)
+    if upgrades:
+        work = tempfile.mkdtemp(prefix='ventoy-update-', dir=STAGING)
+        try:
+            tracked_transaction(upgrades, family, work)
+        finally:
+            shutil.rmtree(work)
+    # Recover after a successful package transaction interrupted before saving.
+    # Leave the full-install manifest untouched so a subsequent --software
+    # still discovers newly published packages and runs enrollment checks.
+    after = installed(family)
+    for p in candidates:
+        old = prior.get(p['name'])
+        version = current_version(after, p, family)
+        if (old and version is not None and compare_versions(version, p['version'], family) >= 0 and
+                compare_versions(p['version'], old['version'], family) >= 0):
+            prior[p['name']] = p
+    last['packages'] = [prior[p['name']] for p in last['packages']]
+    last['package_files'] = files
+    last['copy_only_packages'] = copies
+    last['auto_update_group'] = group
+    save_report(last)
+    print('AUTO_UPDATE_VERIFIED: %d package upgrade(s).' % len(upgrades))
+
+
 def execute(mode):
     wanted = target()
     family = 'deb' if wanted['os'] in ('ubuntu', 'debian') else 'rpm'
@@ -851,6 +917,9 @@ def execute(mode):
     group = manifest['group']
     archives = manifest.get('archives', []) + manifest.get('copy_files', [])
     files = group['files'] if group else []
+    if mode == '--auto-update':
+        auto_update(client, group, wanted, family)
+        return
     if mode == '--sync-tools':
         # A pull must not enter the installation or enrollment recovery paths.
         # Keep the last installation report intact for --check-software.
@@ -877,7 +946,7 @@ def execute(mode):
             last = json.load(f)
         if (last.get('status') == 'verified' and last.get('target') == wanted and
                 last.get('copy_only_policy') == list(COPY_ONLY_PACKAGES) and
-                last.get('manifest', {}).get('group') == group):
+                'auto_update_group' not in last and last.get('manifest', {}).get('group') == group):
             verify(last['packages'], family)
             unchanged = last['packages']
     except (IOError, ValueError, RuntimeError):
@@ -892,22 +961,10 @@ def execute(mode):
         # Also retain packages whose installed versions already satisfy the
         # group. Old setups discarded them; the first new run backfills copies.
         sync_archives(client, files, packages=True)
-        candidates = []
-        for item in (files if unchanged is None else []):
-            dest = os.path.join(ARCHIVES, item['path'].split('/')[-1])
-            p = metadata(dest, family, wanted['arch'])
-            p['sha256'] = item['sha256']
-            if copy_only(p['name']):
-                report['copy_only_packages'].append(p)
-                continue
-            if family == 'rpm':
-                tag = re.search(r'\.el([0-9]+)(?:[._-]|$)', p['version'])
-                if tag and tag.group(1) != wanted['version'].split('.')[0]:
-                    floor = group.get('rpm_min_el', {}).get(p['name'])
-                    if not isinstance(floor, int) or int(tag.group(1)) < floor or int(wanted['version'].split('.')[0]) < int(tag.group(1)):
-                        raise RuntimeError('RPM Enterprise Linux release does not match this host: ' + p['name'])
-            candidates.append(p)
-        report['packages'] = select_latest(candidates, family, wanted['arch']) if unchanged is None else unchanged
+        if unchanged is None:
+            report['packages'], report['copy_only_packages'] = inspect_group(group, family, wanted)
+        else:
+            report['packages'] = unchanged
         if unchanged is not None:
             report['copy_only_packages'] = last.get('copy_only_packages', [])
         for p in report['copy_only_packages']:
@@ -960,7 +1017,7 @@ def execute(mode):
 
 
 def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in ('--software', '--sync-tools', '--list-software', '--check-software', '--install-fyhoct'):
+    if len(sys.argv) != 2 or sys.argv[1] not in ('--software', '--auto-update', '--sync-tools', '--list-software', '--check-software', '--install-fyhoct'):
         raise RuntimeError('Use setup --software, --sync-tools, --list-software, --check-software or --install-fyhoct')
     if os.geteuid() != 0:
         raise RuntimeError('Run as root or sudo')

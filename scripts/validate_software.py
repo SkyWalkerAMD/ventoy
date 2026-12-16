@@ -571,6 +571,32 @@ class Boundaries(unittest.TestCase):
                 client.execute('--check-software')
                 self.assertNotIn('VERIFIED:', output.getvalue())
 
+    def test_daily_upgrade_both_formats(self):
+        for family, distro, arch in [('deb', 'ubuntu', 'amd64'), ('rpm', 'rocky', 'x86_64')]:
+            with self.subTest(family=family), tempfile.TemporaryDirectory() as tmp:
+                wanted = dict(os=distro, version='9' if family == 'rpm' else '22.04', arch=arch)
+                def pkg(name, version):
+                    return dict(name=name, version=version, arch=arch, file=name+'.'+family)
+                current = {'app:'+arch: '1', 'newer:'+arch: '3', 'sckoct-fyh:'+arch: '1'}
+                last = dict(status='verified', target=wanted, copy_only_policy=list(client.COPY_ONLY_PACKAGES),
+                            packages=[pkg(n, '1') for n in ('app', 'removed', 'newer')])
+                items = [dict(path=n+'.'+family, sha256='a'*64) for n in
+                         ('app', 'removed', 'newer', 'unrelated', 'sckoct-fyh')]
+                def install(packages, kind, work):
+                    self.assertEqual(kind, family)
+                    self.assertEqual([p['name'] for p in packages], ['app'])
+                    current['app:'+arch] = '2'
+                with patch.object(client, 'STATE', tmp), patch.object(client, 'sync_archives'), \
+                     patch.object(client, 'verify_archives'), patch.object(client, 'installed', return_value=current), \
+                     patch.object(client, 'metadata', side_effect=lambda f,*a: pkg(Path(f).stem, '2')), \
+                     patch.object(client, 'compare_versions', side_effect=lambda a,b,f: int(a)-int(b)), \
+                     patch.object(client, 'tracked_transaction', side_effect=install) as txn:
+                    client.save_report(last)
+                    for _ in range(2):
+                        client.auto_update(None, dict(files=items), wanted, family)
+                    self.assertEqual(txn.call_count, 1)
+                    self.assertEqual(client.read_state('last-result.json', {})['packages'][0]['version'], '2')
+
     def test_sync_tools_only(self):
         wanted = dict(os='ubuntu', version='22.04', arch='amd64')
         items = [dict(path=name, size=1, sha256='a'*64) for name in
@@ -736,7 +762,22 @@ def native():
         middle=client.metadata(package('ventoy-qa-app','ventoy-qa-lib','1.9'),family,arch)
         chosen=client.select_latest([pkgs[0],newer,middle],family,arch)
         assert len(chosen)==1 and chosen[0]['version']==newer['version'],'must use native version ordering'
-        assert client.transaction(chosen,family,str(root/'upgrade'),False)==1
+        # Drive the scheduled path against actual dpkg/rpm, including a second
+        # pass with the same manifest. Only the HTTPS transport is substituted.
+        wanted = client.target()
+        sources = {Path(p['file']).name: Path(p['file']) for p in (middle, newer)}
+        items = [dict(path=n, sha256=hashlib.sha256(f.read_bytes()).hexdigest(), size=f.stat().st_size)
+                 for n, f in sources.items()]
+        class LocalPackages:
+            def download(self, item, dest):
+                shutil.copyfile(sources[item['path']], dest)
+        with patch.object(client, 'STATE', str(root/'auto-state')), patch.object(client, 'ARCHIVES', str(root/'auto-tools')):
+            client.save_report(dict(status='verified', target=wanted, packages=pkgs,
+                                    copy_only_policy=list(client.COPY_ONLY_PACKAGES)))
+            for _ in range(2):
+                client.auto_update(LocalPackages(), dict(files=items), wanted, family)
+                assert client.current_version(client.installed(family), newer, family) == newer['version']
+        assert client.transaction(chosen,family,str(root/'upgrade'),False)==0
         assert client.transaction(pkgs,family,str(root/'no-downgrade'),False)==0
         bad=[client.metadata(broken,family,arch)]
         before=client.installed(family)

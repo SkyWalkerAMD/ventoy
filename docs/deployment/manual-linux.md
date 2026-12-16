@@ -49,7 +49,7 @@ alpha.33 起，首次执行新版 setup 会补齐 `user` 账户和 sudo 权限�
 
 完整 setup 会安装 Bash 补全。重新登录 Bash，或在当前 Bash 执行 `source /etc/profile.d/ventoy-setup-completion.sh`，然后输入 `./ventoy-linux-setup.run --` 并按 Tab。匹配的大文件下载会显示已传输量和百分比，软件包安装会显示包管理器的进度。
 
-若每次输入命令都出现 `08;start=…;machineid=…` 或 `08;end=…;exit=success`，可能是终端将 systemd 的 OSC 3008 控制序列显示为文本。完整安装或升级后，重新登录交互式 Bash，或执行 `source /etc/profile.d/90-ventoy-osc-context.sh` 让当前会话立即生效。脚本只移除对应的命令钩子和 PS0 前缀。需要保留终端上下文功能时，在该脚本加载前设置 `VENTOY_KEEP_OSC_CONTEXT=1`，再重新登录。
+完整安装或升级时，按 systemd 官方方式屏蔽生成 OSC 3008 登录钩子的 tmpfiles 规则并移除原厂链接。只清理内容与 alpha.74 一致的旧兼容脚本，保留自行修改的文件。重新登录 Bash 后生效。
 
 Ubuntu Server 普通手动入口从 alpha.35 起默认使用官方 HTTPS 主源和安全源，24.10 / 25.04 使用 HTTPS 归档源。镜像源页面仍可手动修改。安装 EFI 引导程序所需的包可能需要从源下载，这属于安装依赖；内核锁定和禁止自动升级仍生效。若手动改回不可用的 HTTP 源，仍可能在下载引导包时遇到 `403 Forbidden`，应检查安装日志里的实际失败地址。
 

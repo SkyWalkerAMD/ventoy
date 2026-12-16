@@ -97,10 +97,10 @@ PRODUCTS = set(MONITORS + TUNERS + (
     'sckoc-pub', 'sckoc-fyh', 'sckoct-pub', 'sckoct-pub-suite',
     'sckoct-fyh', 'sckoct-suite', 'sckoct-fyh-suite'))
 # OSC compatibility is a persistent terminal preference, independent of setup.
-OSC_PROFILE = '/etc/profile.d/90-ventoy-osc-context.sh'
+OSC_PROFILE = '/etc/tmpfiles.d/20-systemd-osc-context.conf'
 HOOKS = ('/etc/profile.d/ventoy-setup-completion.sh',
          '/usr/share/ventoy-setup/ventoy-setup-completion.bash')
-SERVICES = ('ventoy-manual-init.service', 'ventoy-fyhoc-unlock.service',
+SERVICES = ('ventoy-package-update.timer', 'ventoy-package-update.service', 'ventoy-manual-init.service', 'ventoy-fyhoc-unlock.service',
             'ventoy-install-report.timer', 'ventoy-install-report.service')
 
 
@@ -407,7 +407,9 @@ def uninstall(args):
     for name in SERVICES:
         path = UNITS + name
         if path in files and regular(path) and digest(path) == files[path]:
-            software.run(['systemctl', 'disable', '--now', name], echo=True)
+            software.run(['systemctl', 'stop', name], echo=True)
+            if name != 'ventoy-package-update.service':
+                software.run(['systemctl', 'disable', name], echo=True)
             unlink(path)
     if any(UNITS + name in files for name in SERVICES):
         software.run(['systemctl', 'daemon-reload'])

@@ -1,0 +1,9 @@
+[Unit]
+Description=Check for Ventoy center package upgrades daily
+
+[Timer]
+OnActiveSec=30min
+OnUnitActiveSec=1d
+
+[Install]
+WantedBy=timers.target
