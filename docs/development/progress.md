@@ -1,12 +1,14 @@
 # Ventoy Center 当前进度
 
-## 2026-12-16 · alpha.76
+## 2026-12-16 · alpha.76 已发布
+
+生产中心 `192.168.1.2` 已更新至 `0.3.0-alpha.76`（提交 [`c246ea4`](https://github.com/SkyWalkerAMD/ventoy/commit/c246ea40e95f439aadab15009dd068af36827fc9)，发布名 `alpha76-setup-20261216`）。`ventoy-center.service` 与 `iventoy.service` 均为 `active`，54/54 个启用 PXE 入口全部通过原生绑定复核。通过在线接口下载的 `ventoy-linux-setup.run` 与中心 `tools/` 目录及发布清单一致，共 `46,957,277` 字节，SHA-256 为 `92a62f03af64b90320408490867e7e890b917d9bf66617dbee4241f09282f595`；运行中的 `ventoy-center` 摘要为 `5f0de95383749fc48d301e1b677583b611f8176e9981660188c14d42a8d75ab5`。上一版本 `0.3.0-alpha.75` 可随时回滚。交接与细节见 [alpha.76 交接文档](handoff-alpha76-2026-12-16.md)。
 
 - **节点卸载与 1.0.x 兼容**：`uninstall.py` 接入 `fyhocsys-node` / `sckocstp-node` 官方 `uninstall --purge --yes`（含中断后包已删场景的 `resume-bin uninstall --resume --yes` 恢复），解决活跃节点服务触发包 `prerm`/`%preun` 守卫失败及残留孤儿状态阻断 `1.0.x` 重装的问题；旧版节点或人工改过的 `connection.json` 仅在单元存在时先停服再卸包；外部升级保留的节点包不再误删其 `connection.json`。
 - **主机名 `--static` 与大小写保留**：`install.sh` 在仅运行名与 `/etc/hostname` 不一致时通过 `hostnamectl --transient set-hostname` 对齐并原样保留管理员大小写，拒绝多行/非法 `/etc/hostname`，并在 `--check` 失败时同时输出 `runtime` 与 `static`。
 - **PXE 自动装机 OSC 3008 官方屏蔽**：`user-data`、`kickstart.cfg`、`debian-late.sh`（及 Ubiquity）同步补齐 `/etc/tmpfiles.d/20-systemd-osc-context.conf -> /dev/null` 官方屏蔽，修复 `umask 077` 下 `/etc/tmpfiles.d` 目录权限为 `0755`，并同时检查 `/usr/lib/tmpfiles.d` 与 `/lib/tmpfiles.d`。注：systemd `pam_systemd.so` 在 `sudo`/`su` TTY 会话时的 `type=session` 序列不受 tmpfiles 规则控制，需客户端升级（如 SecureCRT ≥ 9.7 或换 Windows Terminal）。
 - **每日自动更新与 0.9.15 过渡桥接**：`software.py` 将 `fyhocsys-node`/`sckocstp-node` 升级与普通包隔离，支持 `< 0.9.15 -> 0.9.15 -> 1.0.x` 两段式自动桥接，修复 RPM `%pre`/`%prein` 干净拒升误写 `rpm-scriptlet-failures.json` 及 Python 2.7 `LC_ALL=C` 非 ASCII 编码异常。
-- **验证**：Linux 隔离环境通过 `go vet`、`go test -count=1 ./...`、软件 25 项、卸载 14 项、升级 20 项、操作 50 项、节点接入 11 项、主机名/预载/安装支持及 500 份渲染模板检查，7 项新增守卫变异验证全部通过，独立只读红队审计问题已清零。
+- **验证**：Linux 隔离环境通过 `go vet`、`go test -count=1 ./...`、软件 25 项、卸载 14 项、升级 20 项、操作 50 项、节点接入 11 项、主机名/预载/安装支持及 500 份渲染模板检查，7 项新增守卫变异验证全部通过，独立只读红队审计问题已清零；GitHub Actions CI [`49714961095`](https://github.com/SkyWalkerAMD/ventoy/actions/runs/49714961095) **14/14 全部通过**。实机装机与卸载验收仍为 `pending`。
 
 ## 2026-12-16 · alpha.75
 
