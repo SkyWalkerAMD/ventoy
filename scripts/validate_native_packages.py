@@ -16,7 +16,7 @@ import sys
 
 def run(cmd, check=True):
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          text=True, env=dict(os.environ, LC_ALL='C'))
+                          universal_newlines=True, env=dict(os.environ, LC_ALL='C'))
     if check and proc.returncode != 0:
         raise RuntimeError('%s failed (%d):\n%s' % (' '.join(cmd), proc.returncode, proc.stdout))
     return proc.stdout
@@ -78,12 +78,13 @@ def main():
     # applied snapshot under /opt/ventoy-manual/current (v1), BEFORE upgrading v1 -> v2.
     snapshot_dir = Path('/opt/ventoy-manual/0123456789abcdef')
     if snapshot_dir.exists():
-        shutil.rmtree(snapshot_dir)
-    shutil.copytree('/usr/lib/ventoy-linux-setup', snapshot_dir)
+        shutil.rmtree(str(snapshot_dir))
+    Path('/opt/ventoy-manual').mkdir(parents=True, exist_ok=True)
+    shutil.copytree('/usr/lib/ventoy-linux-setup', str(snapshot_dir))
     current_link = Path('/opt/ventoy-manual/current')
     if current_link.is_symlink() or current_link.exists():
         current_link.unlink()
-    current_link.symlink_to(snapshot_dir)
+    current_link.symlink_to(str(snapshot_dir))
     Path('/etc/systemd/system').mkdir(parents=True, exist_ok=True)
     unmodified_unit = Path('/etc/systemd/system/ventoy-package-update.timer')
     modified_unit = Path('/etc/systemd/system/ventoy-manual-init.service')
@@ -100,6 +101,7 @@ def main():
     osc.symlink_to('/dev/null')
     state_dir = Path('/var/lib/ventoy-center/manual-init')
     state_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(str(state_dir), 0o700)
     (state_dir / 'configured').write_text('ok\n')
     (state_dir / 'setup-source').write_text('package\n')
 
@@ -138,7 +140,12 @@ def main():
         if p.is_symlink() or p.exists():
             p.unlink()
     if snapshot_dir.exists():
-        shutil.rmtree(snapshot_dir)
+        shutil.rmtree(str(snapshot_dir))
+    for d in ('/opt/ventoy-manual', str(state_dir), '/var/lib/ventoy-center'):
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
     print('NATIVE_PACKAGES_VERIFIED: %s (install, verify, 3A, v1->v2 upgrade, 4A direct removal)' % family)
 
 
