@@ -43,15 +43,27 @@ case "$rootfs" in
 esac
 raid=not-present
 if grep -q '^md' /proc/mdstat; then
-    if grep -Eq '\[[U_]*_[U_]*\]|inactive' /proc/mdstat; then raid=degraded; else raid=healthy-or-syncing; fi
+    raid=healthy-or-syncing
+    if grep -Eq '\[[U_]*_[U_]*\]' /proc/mdstat; then
+        raid=degraded
+    elif awk '/^md[0-9]+[[:space:]]*:/ { inact = ($0 ~ /inactive/); next } inact { if ($0 !~ /super external:imsm/) { bad = 1; exit } inact = 0 } END { exit (bad || inact) ? 0 : 1 }' /proc/mdstat; then
+        raid=degraded
+    fi
 fi
-# Follow only an unambiguous chain (e.g. the root LV to its single MD PV).
+# Follow only an unambiguous chain (e.g. the root LV to its single MD PV,
+# or a partition on a BIOS IMSM RAID volume to its parent MD device).
 # An unrelated array elsewhere on this machine provides no mount evidence.
 mounted_md() (
     name=$(mounted_block "$1") || exit 1
     node=/sys/class/block/$name
     while [ -d "$node" ]; do
         if [ -d "$node/md" ]; then printf '%s\n' "${node##*/}"; exit 0; fi
+        if [ -f "$node/partition" ]; then
+            real=$(readlink -f "$node") || exit 1
+            parent=${real%/*}
+            node=/sys/class/block/${parent##*/}
+            continue
+        fi
         set -- "$node"/slaves/*
         [ "$#" -eq 1 ] && [ -e "$1" ] || exit 1
         node=/sys/class/block/${1##*/}
@@ -59,11 +71,18 @@ mounted_md() (
     exit 1
 )
 member_serials() (
+    md_meta=$(cat "$1/md/metadata_version" 2>/dev/null || true)
     for member in "$1"/slaves/*; do
         [ -e "$member" ] || exit 1
         device=$(readlink -f "$member") || exit 1
-        [ -f "$device/partition" ] || exit 1
-        device=${device%/*}
+        if [ -f "$device/partition" ]; then
+            device=${device%/*}
+        else
+            case "$md_meta" in
+                external:*) ;;
+                *) exit 1;;
+            esac
+        fi
         name=${device##*/}
         case "$name" in sd*|hd*|vd*|xvd*|nvme*n*) ;; *) exit 1;; esac
         serial=$(udevadm info --query=property --path="/sys/class/block/$name" 2>/dev/null | sed -n 's/^ID_SERIAL_SHORT=//p')
@@ -116,6 +135,9 @@ fi
     mount_evidence boot "$boot_source"
     if [ -f "$state/raid1-target-serials" ]; then
         printf 'raid1_target_members=%s\n' "$(sort "$state/raid1-target-serials" | paste -sd, -)"
+    fi
+    if [ -f "$state/bios-raid-target-serials" ]; then
+        printf 'bios_raid_target_members=%s\n' "$(tr ' ' '\n' < "$state/bios-raid-target-serials" | grep -v '^$' | grep -v '^imsm:' | sort | paste -sd, -)"
     fi
     printf 'ssh_active=%s\n' "$ssh_active"
     printf '%s\n' "$sshd_config" | awk '$1=="permitrootlogin" || $1=="passwordauthentication" {print $1 "=" $2}'

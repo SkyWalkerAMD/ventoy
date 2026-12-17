@@ -335,6 +335,45 @@ with tempfile.TemporaryDirectory() as directory:
     assert 'Expected setup SHA-256: '+upgraded_sha in (target/'run/ventoy-install-report.txt').read_text()
     (target/'var/lib/ventoy-center/setup-cli.sha256').unlink()
     pkg_cli.unlink()
+    # Intel IMSM BIOS RAID: inactive container + active md126 with whole-disk slaves.
+    md126 = devices/'md126'
+    (md126/'md').mkdir(parents=True)
+    (md126/'slaves').mkdir()
+    for key, value in (('level','raid1'), ('raid_disks','2'), ('degraded','0'), ('metadata_version','external:/md127/0')):
+        (md126/'md'/key).write_text(value+'\n')
+    for disk in ('sda', 'sdb'):
+        (md126/'slaves'/disk).symlink_to(devices/disk)
+    (blocks/'md126').symlink_to(md126)
+    for pnum in ('2', '4'):
+        part = md126/('md126p'+pnum)
+        part.mkdir()
+        (part/'partition').write_text(pnum+'\n')
+        (blocks/('md126p'+pnum)).symlink_to(part)
+        (target/'dev'/('md126p'+pnum)).touch()
+    (target/'proc/mdstat').write_text(
+        'Personalities : [raid1]\n'
+        'md126 : active (auto-read-only) raid1 sda[1] sdb[0]\n'
+        '      445403136 blocks super external:/md127/0 [2/2] [UU]\n'
+        'md127 : inactive sdb[1](S) sda[0](S)\n'
+        '      10402 blocks super external:imsm\n'
+    )
+    (target/'fake-bin/findmnt').write_text(
+        '#!/bin/sh\ncase "$3:$4" in FSTYPE:/) echo ext4;; SOURCE:/) echo "'+str(target/'dev/md126p4')+'";; SOURCE:/boot) echo "'+str(target/'dev/md126p2')+'";; esac\n'
+    )
+    (target/'var/lib/ventoy-center/bios-raid-target-serials').write_text('imsm:1a2b3c4d:5e6f7081:92a3b4c5:d6e7f809 SDA-ID SDB-ID\n')
+    imsm_obs = capture()
+    assert imsm_obs['raid'] == 'healthy-or-syncing', imsm_obs
+    assert imsm_obs['disk_boot'] == 'yes'
+    assert imsm_obs['root_md'] == 'md126' and imsm_obs['boot_md'] == 'md126'
+    assert imsm_obs['root_members'] == 'SDA-ID,SDB-ID' and imsm_obs['boot_members'] == 'SDA-ID,SDB-ID'
+    assert imsm_obs['bios_raid_target_members'] == 'SDA-ID,SDB-ID', imsm_obs
+    (target/'var/lib/ventoy-center/bios-raid-target-serials').unlink()
+    (target/'proc/mdstat').write_text('Personalities : [raid1]\nmd0 : inactive sda1[0]\n      10402 blocks super 1.2\n')
+    assert capture()['raid'] == 'degraded'
+    (target/'proc/mdstat').write_text('Personalities : [raid1]\nmd0 : active raid1 sda1[0] sdb1[1]\n      1000 blocks [2/2] [UU]\n')
+    (target/'fake-bin/findmnt').write_text(
+        '#!/bin/sh\ncase "$3:$4" in FSTYPE:/) echo xfs;; SOURCE:/) echo "'+str(target/'dev/dm-0')+'";; SOURCE:/boot) echo "'+str(target/'dev/md1')+'";; esac\n'
+    )
     (devices/'dm-0/slaves/md0').unlink()
     assert 'root_md' not in capture()
     (target/'fake-bin/findmnt').write_text('#!/bin/sh\ncase "$3" in FSTYPE) echo nfs4;; SOURCE) echo server:/export;; esac\n')

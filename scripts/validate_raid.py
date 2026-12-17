@@ -13,6 +13,7 @@ from pykickstart.parser import KickstartParser
 from pykickstart.version import makeVersion
 from kickstart_profiles import KICKSTART_VERSIONS
 from validate_raid_guard import check_raid_guard
+from validate_bios_raid import check_bios_raid_suite
 
 root = pathlib.Path(sys.argv[1]) / 'raid'
 count = 0
@@ -113,3 +114,4 @@ for folder in sorted(single_root.glob('*/*')):
 assert single_count>=50, single_count
 check_raid_guard((single_root/'centos-7.9/bios/preinstall.sh').read_text(), single=True)
 print('Single-disk old-storage rebuild recipes:',single_count,'profiles/firmware combinations')
+check_bios_raid_suite(sys.argv[1])

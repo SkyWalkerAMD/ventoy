@@ -539,4 +539,162 @@ for field, value in [('blocked','Mounted disk'), ('location','external'), ('size
         try: client.choose_raid(bad,io.StringIO())
         except RuntimeError: pass
         else: raise AssertionError('unsafe RAID member accepted: '+field)
-print('PXE wrappers, automatic single disk, local disk/RAID selection, exact confirmation, cancellation and changed hardware verified')
+
+# Intel IMSM BIOS RAID logical volume discovery, selection, UEFI enforcement,
+# refusal to auto-erase, refusal in r software-RAID mode, and full main() flow.
+imsm_uuid = '1a2b3c4d:5e6f7081:92a3b4c5:d6e7f809'
+imsm_vol = dict(
+    name='md126', serial='imsm:' + imsm_uuid,
+    model='Intel IMSM RAID1 (md126; members: MEMBER-A,MEMBER-B)',
+    size=456092811264, blocked='', location='internal',
+    kind='bios-raid-imsm', member_serials=['MEMBER-A', 'MEMBER-B'],
+)
+imsm_inv = dict(version=2, mac=mac, firmware='uefi', disks=[
+    imsm_vol,
+    dict(name='sda', serial='MEMBER-A', model='SSD', size=480103981056, blocked='Unsupported storage metadata: isw_raid_member', location='internal'),
+    dict(name='sdb', serial='MEMBER-B', model='SSD', size=480103981056, blocked='Unsupported storage metadata: isw_raid_member', location='internal'),
+    external,
+])
+assert client.automatic_disk(imsm_inv, 'single-or-console') == ''
+assert client.automatic_disk(dict(imsm_inv, disks=[imsm_vol]), 'single-or-console') == ''
+try:
+    client.single_internal_disk(dict(imsm_inv, disks=[imsm_vol]))
+except RuntimeError:
+    pass
+else:
+    raise AssertionError('BIOS RAID volume auto-selected under single-internal')
+
+with patch.dict(client.SETTINGS, installer='autoinstall'), patch.object(client, 'prompt', side_effect=['1', 'yes']):
+    out = io.StringIO()
+    serial, conf, plan = client.choose(imsm_inv, {'disk_policy': 'single-or-console'}, out, 'ext4')
+    assert serial == 'imsm:' + imsm_uuid
+    assert conf == 'ERASE BIOSRAID imsm:' + imsm_uuid + ' MEMBER-A MEMBER-B'
+    assert plan == {'mode': 'bios-raid-imsm', 'disk_serials': ['imsm:' + imsm_uuid, 'MEMBER-A', 'MEMBER-B']}
+    assert 'IMSM metadata preserved' in out.getvalue()
+
+# Ubuntu autoinstall must reject Legacy BIOS for BIOS IMSM RAID; Kickstart allows BIOS.
+with patch.dict(client.SETTINGS, installer='autoinstall'), patch.object(client, 'prompt', side_effect=['1', '1', '1']):
+    try:
+        client.choose(dict(imsm_inv, firmware='bios'), {'disk_policy': 'single-or-console'}, io.StringIO(), 'ext4')
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError('Ubuntu autoinstall accepted Legacy BIOS IMSM RAID')
+with patch.dict(client.SETTINGS, installer='kickstart'), patch.object(client, 'prompt', side_effect=['1', 'yes']):
+    serial, conf, plan = client.choose(dict(imsm_inv, firmware='bios'), {'disk_policy': 'single-or-console'}, io.StringIO(), 'xfs')
+    assert plan['mode'] == 'bios-raid-imsm'
+
+# BIOS RAID volume cannot be selected in two-disk software RAID1 (r) mode, and raw isw_raid_member stays blocked.
+with patch.object(client, 'prompt', side_effect=['1 2'] * 3):
+    try:
+        client.choose_raid(imsm_inv, io.StringIO())
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError('BIOS RAID volume accepted in software RAID1 mode')
+with patch.dict(client.SETTINGS, installer='autoinstall'), patch.object(client, 'prompt', side_effect=['2', '3', '4']):
+    try:
+        client.choose(imsm_inv, {'disk_policy': 'single-or-console'}, io.StringIO())
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError('isw_raid_member physical disk accepted for direct install')
+
+# Exercise real discover_bios_raid() against synthetic sysfs and mocked mdadm.
+with tempfile.TemporaryDirectory() as tmp:
+    t = Path(tmp)
+    md127 = t / 'sys/block/md127'
+    md126 = t / 'sys/block/md126'
+    (md127 / 'md').mkdir(parents=True)
+    (md127 / 'slaves').mkdir()
+    (md127 / 'size').write_text('0\n')
+    (md127 / 'md/metadata_version').write_text('external:imsm\n')
+    (md126 / 'md').mkdir(parents=True)
+    (md126 / 'slaves').mkdir()
+    (md126 / 'size').write_text('890806272\n')
+    (md126 / 'ro').write_text('0\n')
+    (md126 / 'md/metadata_version').write_text('external:/md127/0\n')
+    (md126 / 'md/level').write_text('raid1\n')
+    (md126 / 'md/degraded').write_text('0\n')
+    (md126 / 'md/array_state').write_text('clean\n')
+    for s in ('sda', 'sdb'):
+        d = t / 'sys/devices/pci0000:00' / s
+        d.mkdir(parents=True)
+        (md126 / 'slaves' / s).symlink_to(d)
+        (md127 / 'slaves' / s).symlink_to(d)
+    phys = [
+        dict(name='sda', serial='MEMBER-B', model='SSD', size=480103981056, blocked='Unsupported storage metadata: isw_raid_member', location='internal'),
+        dict(name='sdb', serial='MEMBER-A', model='SSD', size=480103981056, blocked='Unsupported storage metadata: isw_raid_member', location='internal'),
+    ]
+    def imsm_output(args):
+        if args[0] == 'mdadm':
+            if args[-1].endswith('/md126'):
+                return 'MD_UUID=%s\nMD_CONTAINER=/dev/md/imsm0\n' % imsm_uuid.upper()
+            return 'MD_METADATA=imsm\nMD_UUID=aaaa1111:bbbb2222:cccc3333:dddd4444\n'
+        return ''
+    def imsm_glob(pattern):
+        if pattern == '/sys/block/md*':
+            return [str(p) for p in sorted((t / 'sys/block').glob('md*'))]
+        if pattern.startswith('/sys/block/') and pattern.endswith('/slaves/*'):
+            base = t / pattern[1:-2]
+            return [str(p) for p in sorted(base.iterdir())] if base.is_dir() else []
+        if pattern.endswith('/slaves/*'):
+            base = Path(pattern[:-2])
+            return [str(p) for p in sorted(base.iterdir())] if base.is_dir() else []
+        return []
+    orig_isfile = os.path.isfile
+    orig_realpath = os.path.realpath
+    def imsm_isfile(p):
+        p = str(p)
+        if p.startswith('/sys/block/'):
+            p = str(t) + p
+        return orig_isfile(p)
+    def imsm_read(p):
+        p = str(p)
+        if p.startswith('/sys/block/'):
+            p = str(t) + p
+        return Path(p).read_text().strip()
+    def imsm_realpath(p):
+        if p == '/dev/md/imsm0':
+            return '/dev/md127'
+        return orig_realpath(p)
+    with patch.dict(client.SETTINGS, installer='autoinstall', bios_raid='yes'), patch.object(client, 'output', side_effect=imsm_output), patch.object(client.glob, 'glob', side_effect=imsm_glob), patch.object(client.os.path, 'isfile', side_effect=imsm_isfile), patch.object(client, 'read', side_effect=imsm_read), patch.object(client.os.path, 'realpath', side_effect=imsm_realpath):
+        vols = client.discover_bios_raid(phys, 'uefi')
+        assert len(vols) == 1 and vols[0]['name'] == 'md126' and vols[0]['serial'] == 'imsm:' + imsm_uuid
+        assert vols[0]['member_serials'] == ['MEMBER-A', 'MEMBER-B'] and vols[0]['blocked'] == ''
+        bios_vols = client.discover_bios_raid(phys, 'bios')
+        assert 'UEFI firmware' in bios_vols[0]['blocked']
+        # Ubuntu 20.04 (bios_raid='no') must block BIOS IMSM RAID.
+        with patch.dict(client.SETTINGS, bios_raid='no'):
+            u20_vols = client.discover_bios_raid(phys, 'uefi')
+            assert 'does not support automatic BIOS IMSM RAID' in u20_vols[0]['blocked']
+        # Linux md.c omits md/degraded for raid0; raid0 without degraded must be healthy, raid1 without degraded must be blocked.
+        (md126 / 'md/degraded').unlink()
+        (md126 / 'md/level').write_text('raid0\n')
+        r0_vols = client.discover_bios_raid(phys, 'uefi')
+        assert r0_vols[0]['blocked'] == '', r0_vols
+        (md126 / 'md/level').write_text('raid1\n')
+        r1_nodeg = client.discover_bios_raid(phys, 'uefi')
+        assert 'degraded' in r1_nodeg[0]['blocked'], r1_nodeg
+        (md126 / 'md/degraded').write_text('1\n')
+        deg_vols = client.discover_bios_raid(phys, 'uefi')
+        assert 'degraded' in deg_vols[0]['blocked']
+        (md126 / 'md/degraded').write_text('0\n')
+        # Multi-volume container and extra container spare must both be blocked.
+        md125 = t / 'sys/block/md125'
+        (md125 / 'md').mkdir(parents=True)
+        (md125 / 'size').write_text('890806272\n')
+        (md125 / 'md/metadata_version').write_text('external:/md127/1\n')
+        mv_vols = client.discover_bios_raid(phys, 'uefi')
+        assert 'Multi-volume' in mv_vols[0]['blocked'], mv_vols
+        (md125 / 'md/metadata_version').unlink()
+        (md125 / 'size').unlink()
+        (md125 / 'md').rmdir()
+        md125.rmdir()
+        sdc_d = t / 'sys/devices/pci0000:00/sdc'
+        sdc_d.mkdir(parents=True)
+        (md127 / 'slaves/sdc').symlink_to(sdc_d)
+        sp_vols = client.discover_bios_raid(phys, 'uefi')
+        assert 'Multi-volume' in sp_vols[0]['blocked'], sp_vols
+
+print('PXE wrappers, automatic single disk, local disk/RAID/BIOS-RAID selection, exact confirmation, cancellation and changed hardware verified')

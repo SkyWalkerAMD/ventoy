@@ -15,17 +15,16 @@ def ubuntu_version(path=Path('/etc/os-release')):
             values = shlex.split(value, comments=True)
             if len(values) == 1:
                 return values[0]
-    raise ValueError('Missing Ubuntu VERSION_ID; cannot select the installation mirror')
+    raise ValueError('Missing Ubuntu VERSION_ID')
 
 
-def prepare(path, release, packages, lock, version, cache=''):
+def prepare(path, release, packages, lock, version=''):
     path = Path(path)
     marker = path.parent / 'run/ventoy-manual-policy-config.json'
     if path.exists() or path.is_symlink():
         if not path.is_symlink() and marker.is_file() and path.read_bytes() == marker.read_bytes():
             return
         raise RuntimeError('Existing installation answers require review; not replacing them')
-    archived = version in ('24.10', '25.04')
     config = {
         'version': 1,
         # '*' would also make refresh-installer interactive and override its
@@ -37,29 +36,14 @@ def prepare(path, release, packages, lock, version, cache=''):
             'active-directory',
         ],
         'refresh-installer': {'update': False},
+        # Preserve stock Ubuntu ISO mirror and GeoIP behavior; only disable
+        # periodic APT tasks and apply the media-kernel pin / UU blacklist.
         'apt': {
-            'geoip': False,
-            # Match the automatic installer: HTTP country mirrors can serve
-            # their indexes but reject bootloader deb downloads with 403.
-            # The mirror page stays interactive for explicitly chosen mirrors.
-            'preserve_sources_list': False,
-            'primary': [{'arches': ['default'], 'uri':
-                         'https://%s.ubuntu.com/ubuntu' % ('old-releases' if archived else 'archive')}],
-            'security': [{'arches': ['default'], 'uri':
-                          'https://%s.ubuntu.com/ubuntu' % ('old-releases' if archived else 'security')}],
             'conf': 'APT::Periodic::Enable "0";\n',
         },
     }
-    if cache:
-        from urllib.parse import urlsplit
-        parsed = urlsplit(cache)
-        if parsed.scheme != 'http' or parsed.path != '/installer-cache' or parsed.username or parsed.query or parsed.fragment:
-            raise ValueError('Invalid deployment cache URL')
-        config['apt']['primary'][0]['uri'] = cache + ('/ubuntu-archive' if archived else '/ubuntu')
-        config['apt']['security'][0]['uri'] = cache + ('/ubuntu-archive' if archived else '/ubuntu-security')
-        config['apt']['conf'] += 'Acquire::Retries "10";\nAcquire::http::Timeout "1200";\nAcquire::AllowInsecureRepositories "false";\n'
     # Share the automatic installer's media-kernel pin and UU blacklist.
-    # No disk, identity, network, or automatic reboot answers are supplied.
+    # No disk, identity, network, mirror, or automatic reboot answers are supplied.
     with tempfile.TemporaryDirectory(prefix='ventoy-manual-kernel-') as tmp:
         pending = Path(tmp) / 'policy.json'
         pending.write_text(json.dumps(config))
@@ -85,7 +69,7 @@ if __name__ == '__main__':
     if not any(line.startswith('linux-image-' + release + '\t') and line.endswith('\tinstalled')
                for line in packages.splitlines()):
         packages += kernel.media_kernel_metadata(release)
-    # Keep manual Ubuntu installations on stock official APT mirrors (no center
-    # installer-cache rewrite) while still pinning the media kernel and blocking auto-upgrades.
-    prepare('/autoinstall.yaml', release, packages, kernel.lock_installer_kernel, ubuntu_version(), '')
-    print('Ventoy manual install: interactive screens retained; media kernel pinned; automatic package upgrades blocked.')
+    # Keep manual Ubuntu installations on stock ISO APT mirror / GeoIP defaults
+    # while still pinning the media kernel and blocking automatic upgrades.
+    prepare('/autoinstall.yaml', release, packages, kernel.lock_installer_kernel)
+    print('Ventoy manual install: interactive screens retained; stock APT mirror preserved; media kernel pinned; automatic package upgrades blocked.')

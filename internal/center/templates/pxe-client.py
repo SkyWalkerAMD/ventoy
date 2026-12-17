@@ -148,12 +148,162 @@ class Console(object):
         self.reader.close()
         self.writer.close()
 
+def discover_bios_raid(physical_disks, firmware):
+    by_name = dict((d['name'], d) for d in physical_disks)
+    volumes = []
+    for md_path in sorted(glob.glob('/sys/block/md*')):
+        name = os.path.basename(md_path)
+        if not re.match(r'^md[0-9]+$', name):
+            continue
+        size_path = md_path + '/size'
+        meta_path = md_path + '/md/metadata_version'
+        if not (os.path.isfile(size_path) and os.path.isfile(meta_path)):
+            continue
+        try:
+            sectors = int(read(size_path))
+        except (IOError, OSError, ValueError):
+            continue
+        if sectors <= 0:
+            continue
+        try:
+            meta = read(meta_path)
+        except (IOError, OSError):
+            continue
+        if not meta.startswith('external:'):
+            continue
+        container = meta[len('external:'):].lstrip('/-').split('/', 1)[0]
+        cont_meta_path = '/sys/block/' + container + '/md/metadata_version'
+        if (not re.match(r'^md[0-9]+$', container) or container == name or
+                not os.path.isfile(cont_meta_path)):
+            continue
+        try:
+            if read(cont_meta_path) != 'external:imsm':
+                continue
+        except (IOError, OSError):
+            continue
+        size_bytes = sectors * 512
+        blocked = ''
+        location = 'internal'
+        serial = ''
+        level = ''
+        member_serials = []
+        try:
+            vol_export = dict(line.split('=', 1) for line in output(['mdadm', '--detail', '--export', '/dev/' + name]).splitlines() if '=' in line)
+            cont_export = dict(line.split('=', 1) for line in output(['mdadm', '--detail', '--export', '/dev/' + container]).splitlines() if '=' in line)
+            md_uuid = vol_export.get('MD_UUID', '').strip().lower()
+            md_cont = vol_export.get('MD_CONTAINER', '').strip()
+            if md_uuid and re.match(r'^[0-9a-f:]{8,80}$', md_uuid):
+                serial = 'imsm:' + md_uuid
+            if cont_export.get('MD_METADATA', '').strip() != 'imsm':
+                blocked = 'BIOS RAID container is not Intel IMSM'
+            elif not md_cont or os.path.realpath(md_cont) != os.path.realpath('/dev/' + container):
+                blocked = 'BIOS RAID container identity mismatch'
+        except (IOError, OSError, subprocess.CalledProcessError):
+            blocked = 'Cannot inspect BIOS RAID metadata'
+        try:
+            ro = read(md_path + '/ro')
+            level = read(md_path + '/md/level')
+            array_state = read(md_path + '/md/array_state')
+            deg_path = md_path + '/md/degraded'
+            degraded = read(deg_path) if os.path.isfile(deg_path) else None
+        except (IOError, OSError):
+            ro, level, degraded, array_state = '1', '', '1', 'inactive'
+            blocked = blocked or 'Cannot read BIOS RAID status'
+        slaves = sorted(glob.glob(md_path + '/slaves/*'))
+        slave_names = []
+        if len(slaves) < 2:
+            location = 'unknown'
+            blocked = blocked or 'BIOS RAID requires at least two member disks'
+        else:
+            valid_members = True
+            for slave in slaves:
+                real = os.path.realpath(slave)
+                if os.path.isfile(real + '/partition'):
+                    valid_members = False
+                    continue
+                sname = os.path.basename(real)
+                slave_names.append(sname)
+                member = by_name.get(sname)
+                if member is None:
+                    valid_members = False
+                    continue
+                mserial = member.get('serial', '')
+                if not re.match(r'^[A-Za-z0-9_.:/-]{1,120}$', mserial) or mserial.startswith('imsm:'):
+                    valid_members = False
+                    continue
+                member_serials.append(mserial)
+                if (member.get('location') != 'internal' or
+                        member.get('blocked', '') not in ('', 'Unsupported storage metadata: isw_raid_member')):
+                    valid_members = False
+            member_serials = sorted(member_serials)
+            if not valid_members or len(member_serials) != len(slaves) or len(set(member_serials)) != len(member_serials):
+                location = 'unknown'
+                blocked = blocked or 'BIOS RAID member is external, read-only or unverified'
+        if not blocked:
+            cont_slaves = sorted(os.path.basename(os.path.realpath(s)) for s in glob.glob('/sys/block/' + container + '/slaves/*'))
+            if cont_slaves and cont_slaves != sorted(slave_names):
+                blocked = 'Multi-volume or spare-bearing BIOS RAID container is not supported'
+        if not blocked:
+            for other_path in sorted(glob.glob('/sys/block/md*')):
+                oname = os.path.basename(other_path)
+                if oname in (name, container):
+                    continue
+                ometa_path = other_path + '/md/metadata_version'
+                if not os.path.isfile(ometa_path):
+                    continue
+                try:
+                    ometa = read(ometa_path)
+                except (IOError, OSError):
+                    continue
+                if ometa.startswith('external:') and ometa[len('external:'):].lstrip('/-').split('/', 1)[0] == container:
+                    blocked = 'Multi-volume or spare-bearing BIOS RAID container is not supported'
+                    break
+        if not blocked:
+            if ro != '0':
+                blocked = 'Read-only BIOS RAID volume'
+            elif not serial:
+                blocked = 'Missing or unsupported BIOS RAID UUID'
+            elif level not in ('raid0', 'raid1', 'raid5', 'raid10'):
+                blocked = 'Unsupported BIOS RAID level: ' + (level or 'unknown')
+            elif (degraded is not None and degraded != '0') or (degraded is None and level != 'raid0') or array_state not in ('clean', 'active', 'active-idle', 'read-auto', 'write-pending'):
+                blocked = 'BIOS RAID volume is degraded or inactive'
+            elif size_bytes < 120000000000:
+                blocked = 'BIOS RAID volume is smaller than 120 GB'
+            elif SETTINGS.get('bios_raid', 'yes' if SETTINGS.get('installer') in ('autoinstall', 'kickstart', 'preseed') else 'no') != 'yes':
+                blocked = 'This OS version does not support automatic BIOS IMSM RAID'
+            elif SETTINGS.get('installer') == 'autoinstall' and firmware != 'uefi':
+                blocked = 'Ubuntu automatic installation on BIOS IMSM RAID requires UEFI firmware'
+            else:
+                mounts = output(['lsblk', '-nr', '-o', 'MOUNTPOINT', '/dev/' + name]).split()
+                try:
+                    signatures = set(output(['sh', '-c', STORAGE_PROBE + '\nvc_disk_signatures "$1"', 'storage-probe', name]).split())
+                except (OSError, subprocess.CalledProcessError):
+                    blocked = 'Cannot verify storage signatures'
+                else:
+                    bad_sigs = signatures & (UNSUPPORTED_STORAGE | frozenset(('linux_raid_member',)))
+                    if bad_sigs:
+                        blocked = 'Unsupported storage metadata: ' + ', '.join(sorted(bad_sigs))
+                    elif any(mount != '[SWAP]' for mount in mounts):
+                        blocked = 'Mounted disk'
+                    elif mounts:
+                        blocked = 'Active swap'
+                    elif 'LVM2_member' in signatures:
+                        blocked = 'Existing LVM/RAID: prepare storage separately'
+        model = 'Intel IMSM %s (%s; members: %s)' % ((level or 'RAID').upper(), name, ','.join(member_serials))
+        if len(member_serials) >= 2 and len(set(member_serials)) == len(member_serials):
+            volumes.append(dict(
+                name=name, serial=serial, model=model[:200], size=size_bytes,
+                blocked=blocked, location=location, kind='bios-raid-imsm',
+                member_serials=member_serials))
+    return volumes
+
 def inventory(mac):
     if not re.match(r'^[0-9a-f]{2}(:[0-9a-f]{2}){5}$', mac):
         raise RuntimeError('iVentoy did not supply a valid boot MAC')
     if mac not in [read(p) for p in glob.glob('/sys/class/net/*/address')]:
         raise RuntimeError('Boot MAC does not belong to this machine')
     subprocess.check_call(['udevadm', 'settle'])
+    firmware = 'uefi' if os.path.isdir('/sys/firmware/efi') else 'bios'
     disks = []
     for line in output(['lsblk', '-bdnP', '-o', 'NAME,TYPE,SIZE,SERIAL,MODEL,TRAN,RO,RM']).splitlines():
         row = dict(part.split('=', 1) for part in shlex.split(line))
@@ -201,19 +351,24 @@ def inventory(mac):
             except (OSError, subprocess.CalledProcessError):
                 blocked = 'Cannot verify storage signatures'
             else:
-                if signatures & UNSUPPORTED_STORAGE:
-                    blocked = 'Unsupported storage metadata: ' + ', '.join(sorted(signatures & UNSUPPORTED_STORAGE))
-                elif any(mount != '[SWAP]' for mount in mounts):
+                if any(mount != '[SWAP]' for mount in mounts):
                     blocked = 'Mounted disk'
                 elif mounts:
                     blocked = 'Active swap'
+                elif signatures & UNSUPPORTED_STORAGE:
+                    blocked = 'Unsupported storage metadata: ' + ', '.join(sorted(signatures & UNSUPPORTED_STORAGE))
                 elif signatures & {'LVM2_member', 'linux_raid_member'}:
                     blocked = 'Existing LVM/RAID: prepare storage separately'
         disks.append(dict(name=name,serial=serial,model=row['MODEL'],size=int(row['SIZE']),blocked=blocked,location=location))
     for disk in disks:
         if sum(d['serial'] == disk['serial'] for d in disks) != 1:
             disk['blocked'] = 'Duplicate disk serial'
-    return dict(version=2,mac=mac,firmware='uefi' if os.path.isdir('/sys/firmware/efi') else 'bios',disks=disks)
+    bios_raid = discover_bios_raid(disks, firmware)
+    all_disks = bios_raid + disks
+    for disk in all_disks:
+        if disk['serial'] and sum(d['serial'] == disk['serial'] for d in all_disks) != 1:
+            disk['blocked'] = 'Duplicate disk serial'
+    return dict(version=2,mac=mac,firmware=firmware,disks=all_disks)
 
 def wait_for_inventory(mac):
     for attempt in range(4):
@@ -234,6 +389,8 @@ def single_internal_disk(inv):
     if len(disks) != 1 or disks[0].get('location') != 'internal':
         raise RuntimeError('No verified internal disk available for automatic installation')
     disk = disks[0]
+    if disk.get('kind') == 'bios-raid-imsm':
+        raise RuntimeError('BIOS RAID volume requires local confirmation')
     if disk['blocked']:
         raise RuntimeError(disk['blocked'])
     if (not re.match(r'^[A-Za-z0-9_.:/-]{1,120}$', disk['serial']) or
@@ -246,6 +403,8 @@ def automatic_disk(inv, policy):
         return ''
     if policy == 'single-or-console':
         if len([d for d in inv['disks'] if d.get('location') != 'external']) > 1:
+            return ''
+        if any(d.get('kind') == 'bios-raid-imsm' for d in inv['disks']):
             return ''
         if any(d.get('location') == 'internal' and
                d['blocked'] in ('Existing LVM/RAID: prepare storage separately', 'Active swap') for d in inv['disks']):
@@ -330,17 +489,24 @@ def partition_preview(disks, filesystem, firmware):
     while capacity >= threshold:
         quarters *= 2
         threshold *= 2
-    sizes = [('UEFI /boot/efi (each disk)' if firmware == 'uefi' else 'BIOS boot (each disk)',
+    bios_raid = len(disks) == 1 and disks[0].get('kind') == 'bios-raid-imsm'
+    boot_label = 'UEFI /boot/efi' if firmware == 'uefi' else 'BIOS boot'
+    if len(disks) == 2:
+        boot_label += ' (each disk)'
+    sizes = [(boot_label,
               1024 if firmware == 'uefi' else 1, 'FAT32' if firmware == 'uefi' else 'bios_grub'),
              ('/boot', 2048, 'ext4'), ('/tmp', 1280*quarters, filesystem),
              ('SWAP', 8192*quarters, 'swap'), ('/var', 16384*quarters, filesystem),
              ('/', 32768*quarters, filesystem)]
     remaining = capacity // 1048576 - sum(row[1] for row in sizes)
+    layout_label = 'RAID1 mirror + LVM' if len(disks) == 2 else ('BIOS RAID (IMSM) single volume' if bios_raid else 'single disk')
     lines = ['\nPARTITION PREVIEW - no changes yet',
-             'Layout: ' + ('RAID1 mirror + LVM' if len(disks) == 2 else 'single disk'),
-             'Capacity basis: %.2f GiB (RAID1 uses the smaller disk)' % (capacity/float(1024**3))]
+             'Layout: ' + layout_label,
+             'Capacity basis: %.2f GiB%s' % (capacity/float(1024**3), ' (RAID1 uses the smaller disk)' if len(disks) == 2 else '')]
     for d in disks:
         lines.append('Target: /dev/%s  SERIAL=%s' % (d['name'], d['serial']))
+        if d.get('kind') == 'bios-raid-imsm' and d.get('member_serials'):
+            lines.append('Members (IMSM metadata preserved): ' + ', '.join(d['member_serials']))
     for mount, size, fs in sizes:
         lines.append('  %-30s %9.2f GiB  %s' % (mount, size/1024.0, fs))
     lines.append('  /home: remaining, approximately %.2f-%.2f GiB  %s' %
@@ -362,7 +528,7 @@ def choose_raid(inv, console, filesystem='ext4'):
             print('Choose two different disk numbers. Nothing has been erased.', file=console)
             continue
         members = [inv['disks'][int(n)-1] for n in numbers]
-        if any(d.get('location') != 'internal' or d['blocked'] not in allowed or d['size'] < 120000000000
+        if any(d.get('kind', '') != '' or d.get('location') != 'internal' or d['blocked'] not in allowed or d['size'] < 120000000000
                or not re.match(r'^[A-Za-z0-9_.:/-]{1,120}$', d['serial'])
                or sum(x['serial'] == d['serial'] for x in inv['disks']) != 1 for d in members):
             print('A selected member is unavailable, mounted, ambiguous, or smaller than 120 GB.', file=console)
@@ -382,13 +548,20 @@ def choose(inv, info, console, filesystem='ext4'):
     print('Kernel will be locked; automatic package updates will be disabled.\n', file=console)
     for index, disk in enumerate(inv['disks'], 1):
         status = disk['blocked']
-        if info.get('disk_policy') == 'single-or-console' and status == 'Existing LVM/RAID: prepare storage separately':
+        if disk.get('kind') == 'bios-raid-imsm':
+            if info.get('disk_policy') == 'single-or-console' and status == '':
+                status = 'BIOS RAID volume: select to install (preserves RAID metadata)'
+            elif info.get('disk_policy') == 'single-or-console' and status in ('Existing LVM/RAID: prepare storage separately', 'Active swap'):
+                status = 'BIOS RAID volume (old OS/swap): select to reinstall (preserves RAID metadata)'
+        elif info.get('disk_policy') == 'single-or-console' and status == 'Existing LVM/RAID: prepare storage separately':
             status = 'Existing LVM/RAID: select to rebuild after membership checks'
         elif info.get('disk_policy') == 'single-or-console' and status == 'Active swap':
             status = 'Old swap in use: select to release it and rebuild'
         print('%d. /dev/%s  %.1f GiB  %s  SERIAL=%s  %s' % (
             index,disk['name'],disk['size']/float(1024**3),disk['model'],disk['serial'],status),file=console)
     disk = None
+    bios_raid = False
+    rebuild = False
     raid = SETTINGS['installer'] in ('autoinstall', 'kickstart', 'preseed') and info.get('disk_policy') == 'single-or-console'
     for attempt in range(1, 4):
         print('\nSelect a disk number for single-disk installation%s, or q to stop. Attempt %d/3:' %
@@ -403,18 +576,41 @@ def choose(inv, info, console, filesystem='ext4'):
             print('Invalid disk number. Nothing has been erased.', file=console)
             continue
         candidate = inv['disks'][int(value)-1]
+        is_bios_raid = candidate.get('kind') == 'bios-raid-imsm'
+        if is_bios_raid:
+            if not raid or SETTINGS.get('bios_raid', 'yes' if SETTINGS.get('installer') in ('autoinstall', 'kickstart', 'preseed') else 'no') != 'yes':
+                print('This installer or policy does not support BIOS RAID volume installation.', file=console)
+                continue
+            if SETTINGS['installer'] == 'autoinstall' and inv.get('firmware') != 'uefi':
+                print('This disk cannot be selected: Ubuntu automatic installation on BIOS IMSM RAID requires UEFI firmware', file=console)
+                continue
+            can_use = (candidate.get('location') == 'internal' and
+                       candidate['blocked'] in ('', 'Existing LVM/RAID: prepare storage separately', 'Active swap') and
+                       len(candidate.get('member_serials') or []) >= 2)
+            if not can_use:
+                print('This disk cannot be selected: ' + (candidate['blocked'] or 'Unavailable BIOS RAID volume'), file=console)
+                continue
+            disk = candidate
+            bios_raid = True
+            rebuild = False
+            break
         rebuild = (info.get('disk_policy') == 'single-or-console' and
                    candidate['blocked'] in ('Existing LVM/RAID: prepare storage separately', 'Active swap'))
         if (candidate['blocked'] and not rebuild) or candidate.get('location') != 'internal':
             print('This disk cannot be selected: ' + (candidate['blocked'] or 'Unverified internal connection'), file=console)
             continue
         disk = candidate
+        bios_raid = False
         break
     if disk is None:
         raise RuntimeError('No usable disk selected after 3 attempts')
     print('\nSelected: /dev/%s  %.1f GiB  %s  SERIAL=%s' % (
         disk['name'], disk['size']/float(1024**3), disk['model'], disk['serial']), file=console)
-    print('ALL DATA ON THIS DISK WILL BE ERASED. Other disks will not be selected for installation.', file=console)
+    if bios_raid:
+        print('ALL DATA ON THIS BIOS RAID VOLUME WILL BE ERASED. The Intel IMSM RAID container and member metadata will be preserved.', file=console)
+        print('Member disks: ' + ', '.join(disk['member_serials']), file=console)
+    else:
+        print('ALL DATA ON THIS DISK WILL BE ERASED. Other disks will not be selected for installation.', file=console)
     print(partition_preview([disk], filesystem, inv.get('firmware', 'uefi')), file=console)
     if rebuild:
         print('Old partitions and LVM/RAID on this disk will be removed; its active swap will be released.\nIf the old storage also uses another disk, installation stops and lists that disk; select all members for a rebuild.', file=console)
@@ -426,6 +622,9 @@ def choose(inv, info, console, filesystem='ext4'):
             raise RuntimeError('Installation canceled at the console')
         if confirmation.lower() == 'yes':
             # The server still binds confirmation to the exact inventoried disk.
+            if bios_raid:
+                serials = [disk['serial']] + list(disk['member_serials'])
+                return disk['serial'], 'ERASE BIOSRAID ' + ' '.join(serials), dict(mode='bios-raid-imsm', disk_serials=serials)
             if rebuild:
                 return disk['serial'], 'ERASE REBUILD ' + disk['serial'], dict(mode='single-rebuild', disk_serials=[disk['serial']])
             return disk['serial'], 'ERASE ' + disk['serial'], None

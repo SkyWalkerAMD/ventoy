@@ -10,7 +10,11 @@ d-i partman-partitioning/default_label string gpt
 d-i partman-partitioning/choose_label string gpt
 d-i partman-auto/method string regular
 d-i partman-auto/choose_recipe select vc-sized
-{{if .StorageGuard}}d-i partman-lvm/device_remove_lvm boolean true
+{{if .BIOSRAID}}d-i partman-lvm/device_remove_lvm boolean true
+d-i partman-md/device_remove_md boolean false
+d-i partman-lvm/confirm boolean true
+d-i partman-lvm/confirm_nooverwrite boolean true
+{{else if .StorageGuard}}d-i partman-lvm/device_remove_lvm boolean true
 d-i partman-md/device_remove_md boolean true
 d-i partman-lvm/confirm boolean true
 d-i partman-lvm/confirm_nooverwrite boolean true

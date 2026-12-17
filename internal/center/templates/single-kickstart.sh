@@ -1,6 +1,6 @@
 # Explicit fixed filesystems; only /home consumes the remaining capacity.
 cat > /tmp/ventoy-center-partition.ks <<VC_SINGLE_KS
-ignoredisk --only-use=$disk
+ignoredisk --only-use=$disk{{if .BIOSRAID}},$vc_imsm_members_csv{{end}}
 clearpart --all --initlabel --disklabel=gpt --drives=$disk
 bootloader --boot-drive=$disk
 {{if eq .Machine.Firmware "uefi"}}part /boot/efi --fstype=efi --size=1024 --ondisk=$disk

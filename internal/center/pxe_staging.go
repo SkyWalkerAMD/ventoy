@@ -35,7 +35,11 @@ func (s *Server) renderPXEFiles(e PrivatePXEEntry) (map[string]string, error) {
 	if s.config.PXEIPv6URL != "" {
 		url6 = s.config.PXEIPv6URL + "/pxe/" + e.ID
 	}
-	settings, _ := json.Marshal(map[string]string{"url": s.config.PublicURL + "/pxe/" + e.ID, "url6": url6, "token": e.Token, "ca": string(s.ca), "iso": path.Base(e.ISO), "installer": p.Installer, "disk_policy": policy})
+	biosRAID := "no"
+	if biosRAIDInstaller(p) {
+		biosRAID = "yes"
+	}
+	settings, _ := json.Marshal(map[string]string{"url": s.config.PublicURL + "/pxe/" + e.ID, "url6": url6, "token": e.Token, "ca": string(s.ca), "iso": path.Base(e.ISO), "installer": p.Installer, "disk_policy": policy, "bios_raid": biosRAID})
 	d := renderData{Target: p, PXEMenu: true, PXEISO: path.Base(e.ISO), PXESettings: base64.StdEncoding.EncodeToString(settings), OfflineMedia: debianDVD(p, e.ISO)}
 	s.cacheRenderSettings(&d)
 	if p.Installer == "preseed" {

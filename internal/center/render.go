@@ -46,6 +46,8 @@ type renderData struct {
 	DataFilesystem  string
 	FilesystemCheck string
 	RAIDSetup       string
+	TwoDiskRAID     bool
+	BIOSRAID        bool
 	InstallFailure  string
 	FailureShell    string
 	NetworkKeyfiles string
@@ -173,15 +175,32 @@ func (s *Server) renderJobFiles(j PrivateJob, origin string, ipv6, includeMedia 
 		if err := validateStorageShape(j.Request.StoragePlan); err != nil {
 			return nil, err
 		}
-		if !rebuildInstaller(p) || (raidPlan(j.Request.StoragePlan) && !raidInstaller(p)) || j.Machine.DiskSerial != j.Request.StoragePlan.DiskSerials[0] {
+		if !rebuildInstaller(p) || (raidPlan(j.Request.StoragePlan) && !raidInstaller(p)) || (biosRAIDPlan(j.Request.StoragePlan) && !biosRAIDInstaller(p)) || j.Machine.DiskSerial != j.Request.StoragePlan.DiskSerials[0] {
 			return nil, fmt.Errorf("Storage rebuild does not match the installer or primary disk")
 		}
-		d.StorageGuard, err = render("storage-raid-guard.sh", d)
-		if err != nil {
-			return nil, err
+		if biosRAIDPlan(j.Request.StoragePlan) {
+			if p.Installer == "autoinstall" && j.Machine.Firmware != "uefi" {
+				return nil, fmt.Errorf("Ubuntu automatic installation on BIOS IMSM RAID requires UEFI firmware")
+			}
+			d.BIOSRAID = true
+			d.StorageGuard, err = render("bios-raid-guard.sh", d)
+			if err != nil {
+				return nil, err
+			}
+			d.RAIDSetup, err = render("bios-raid-installed.sh", d)
+			if err != nil {
+				return nil, err
+			}
+			files["raid-installed.sh"] = d.RAIDSetup
+		} else {
+			d.TwoDiskRAID = raidPlan(j.Request.StoragePlan)
+			d.StorageGuard, err = render("storage-raid-guard.sh", d)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
-	if raidPlan(j.Request.StoragePlan) {
+	if d.TwoDiskRAID {
 		d.RAIDSetup, err = render("raid-installed.sh", d)
 		if err != nil {
 			return nil, err
@@ -265,8 +284,10 @@ func (s *Server) renderJobFiles(j PrivateJob, origin string, ipv6, includeMedia 
 				return nil, err
 			}
 			storageTemplate := "ubuntu-storage.py"
-			if raidPlan(j.Request.StoragePlan) {
+			if d.TwoDiskRAID {
 				storageTemplate = "ubuntu-raid-storage.py"
+			} else if d.BIOSRAID {
+				storageTemplate = "ubuntu-bios-raid-storage.py"
 			}
 			d.UbuntuStorage, err = render(storageTemplate, d)
 			if err != nil {

@@ -51,7 +51,7 @@ alpha.33 起，首次执行新版 setup 会补齐 `user` 账户和 sudo 权限�
 
 完整安装或升级时，按 systemd 官方方式屏蔽生成 OSC 3008 登录钩子的 tmpfiles 规则并移除原厂链接。只清理内容与 alpha.74 一致的旧兼容脚本，保留自行修改的文件。重新登录 Bash 后生效。
 
-Ubuntu Server 普通手动入口从 alpha.35 起默认使用官方 HTTPS 主源和安全源，24.10 / 25.04 使用 HTTPS 归档源。镜像源页面仍可手动修改。安装 EFI 引导程序所需的包可能需要从源下载，这属于安装依赖；内核锁定和禁止自动升级仍生效。若手动改回不可用的 HTTP 源，仍可能在下载引导包时遇到 `403 Forbidden`，应检查安装日志里的实际失败地址。
+Ubuntu Server 普通手动入口保持原版 ISO 默认的官方 APT 镜像源与 GeoIP 行为（`manual-ubuntu-policy.py` 不再覆盖 `geoip`、`preserve_sources_list`、`primary` 或 `security`），仅保留禁用安装器自刷新（`refresh-installer: {update: False}`）、镜像内核固定（APT pin）及关闭 `APT::Periodic` 自动更新。镜像源页面仍可由操作员按需修改。
 
 ## 自动应用和检查
 

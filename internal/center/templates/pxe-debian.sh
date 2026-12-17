@@ -46,19 +46,22 @@ boot_mac() {
     case "$nic" in ''|*[!a-zA-Z0-9_.:-]*) fail 'Cannot determine deployment interface';; esac
     cat "/sys/class/net/$nic/address"
 }
+mdadm_assembled=no
 inventory() {
     udevadm settle
     internal_count=0
+    has_bios_raid=no
     only_serial=
     only_blocked=
     only_location=
     disk_count=0
     detected_internal=0
     verified_internal=0
-    mkdir -p "$work/disks"
-    rm -f "$work"/disks/[0-9]*
-    printf '{"version":2,"mac":"%s","firmware":"%s","disks":[' "$mac" "$firmware"
-    separator=
+    saw_isw=no
+    mkdir -p "$work/disks" "$work/phys" "$work/biosraid"
+    rm -f "$work"/disks/[0-9]* "$work"/phys/[0-9]* "$work"/biosraid/[0-9]* "$work/phys-by-name"
+    : > "$work/phys-by-name"
+    phys_count=0
     for block in /sys/block/*; do
         [ -r "$block/size" ] || continue
         name=${block##*/}
@@ -101,7 +104,10 @@ inventory() {
             for holder in "$node"/holders/*; do [ ! -e "$holder" ] || storage_blocked='Active RAID or LVM'; done
             if ! fs=$(vc_storage_signature "$dev"); then blocked='Cannot verify storage signatures'; continue; fi
             case "$fs" in
-                isw_raid_member|ddf_raid_member|zfs_member|bcache|btrfs|mpath_member)
+                isw_raid_member)
+                    saw_isw=yes
+                    [ -n "$blocked" ] || blocked="Unsupported storage metadata: $fs";;
+                ddf_raid_member|zfs_member|bcache|btrfs|mpath_member)
                     [ -n "$blocked" ] || blocked="Unsupported storage metadata: $fs";;
                 LVM2_member|linux_raid_member) storage_blocked='Existing LVM or RAID';;
             esac
@@ -109,27 +115,244 @@ inventory() {
         # A rebuild may replace old LVM/RAID, never a mounted/read-only disk.
         [ -n "$blocked" ] || blocked=$storage_blocked
         model=$(printf '%s\n' "$properties" | sed -n 's/^ID_MODEL=//p' | cut -c1-120)
-        disk_count=$((disk_count + 1))
+        phys_count=$((phys_count + 1))
         # Fixed lines are data only, never sourced or evaluated as shell code.
-        printf '%s\n' "$name" "$disk_serial" "$((sectors / 2097152))" "$model" "$blocked" "$location" "$((sectors * 512))" > "$work/disks/$disk_count"
-        if [ "$location" != external ]; then
-            internal_count=$((internal_count + 1))
-            only_serial=$disk_serial
-            only_blocked=$blocked
-            only_location=$location
-        fi
-        if [ "$location" = internal ]; then
-            detected_internal=$((detected_internal + 1))
-            if [ -n "$disk_serial" ]; then
-                verified_internal=$((verified_internal + 1))
+        printf '%s\n' "$name" "$disk_serial" "$((sectors / 2097152))" "$model" "$blocked" "$location" "$((sectors * 512))" "" "" > "$work/phys/$phys_count"
+        printf '%s|%s|%s|%s\n' "$name" "$disk_serial" "$location" "$blocked" >> "$work/phys-by-name"
+    done
+    if [ "$saw_isw" = yes ] && [ "$mdadm_assembled" != yes ]; then
+        have_imsm=no
+        for md_check in /sys/block/md*; do
+            [ -r "$md_check/md/metadata_version" ] || continue
+            if [ "$(cat "$md_check/md/metadata_version" 2>/dev/null || true)" = external:imsm ]; then
+                have_imsm=yes
+                break
+            fi
+        done
+        if [ "$have_imsm" = no ]; then
+            if ! command -v mdadm >/dev/null 2>&1; then
+                anna-install mdadm-udeb >/dev/null 2>&1 || true
+            fi
+            if command -v mdadm >/dev/null 2>&1; then
+                mkdir -p /dev/md
+                mdadm --assemble --scan >/dev/null 2>&1 || true
+                udevadm settle >/dev/null 2>&1 || true
             fi
         fi
-        printf '%s{"name":"%s","serial":' "$separator" "$name"
-        json_string "$disk_serial"
-        printf ',"model":'; json_string "$model"
-        printf ',"size":%s,"blocked":' "$((sectors * 512))"; json_string "$blocked"
-        printf ',"location":"%s"}' "$location"
-        separator=,
+        mdadm_assembled=yes
+    fi
+    bios_count=0
+    for block in /sys/block/md*; do
+        [ -d "$block/md" ] && [ -r "$block/size" ] && [ -r "$block/md/metadata_version" ] || continue
+        name=${block##*/}
+        case "$name" in md[0-9]*) ;; *) continue;; esac
+        sectors=$(cat "$block/size")
+        case "$sectors" in ''|0|*[!0-9]*) continue;; esac
+        meta=$(cat "$block/md/metadata_version")
+        case "$meta" in external:*) ;; *) continue;; esac
+        cont=${meta#external:}; cont=${cont#/}; cont=${cont#-}; cont=${cont%%/*}
+        case "$cont" in md[0-9]*) ;; *) continue;; esac
+        [ "$cont" != "$name" ] && [ -r "/sys/block/$cont/md/metadata_version" ] || continue
+        [ "$(cat "/sys/block/$cont/md/metadata_version")" = external:imsm ] || continue
+        if ! command -v mdadm >/dev/null 2>&1; then
+            anna-install mdadm-udeb >/dev/null 2>&1 || true
+        fi
+        command -v mdadm >/dev/null 2>&1 || continue
+        size_bytes=$((sectors * 512))
+        blocked=
+        storage_blocked=
+        location=internal
+        disk_serial=
+        level=$(cat "$block/md/level" 2>/dev/null || true)
+        degraded=
+        if [ -r "$block/md/degraded" ]; then degraded=$(cat "$block/md/degraded" 2>/dev/null || echo 1); fi
+        array_state=$(cat "$block/md/array_state" 2>/dev/null || true)
+        if LC_ALL=C mdadm --detail --export "/dev/$name" > "$work/md-export" 2>/dev/null && \
+           LC_ALL=C mdadm --detail --export "/dev/$cont" > "$work/cont-export" 2>/dev/null; then
+            md_uuid=$(sed -n 's/^MD_UUID=//p' "$work/md-export" | tr A-F a-f)
+            md_cont=$(sed -n 's/^MD_CONTAINER=//p' "$work/md-export")
+            cont_meta=$(sed -n 's/^MD_METADATA=//p' "$work/cont-export")
+            case "$md_uuid" in
+                ''|*[!0-9a-f:]*) ;;
+                *) if [ "${#md_uuid}" -ge 8 ] && [ "${#md_uuid}" -le 80 ]; then disk_serial="imsm:$md_uuid"; fi;;
+            esac
+            if [ "$cont_meta" != imsm ]; then
+                blocked='BIOS RAID container is not Intel IMSM'
+            elif [ -z "$md_cont" ] || [ "$(readlink -f "$md_cont")" != "$(readlink -f "/dev/$cont")" ]; then
+                blocked='BIOS RAID container identity mismatch'
+            fi
+        else
+            blocked='Cannot inspect BIOS RAID metadata'
+        fi
+        : > "$work/md-members"
+        : > "$work/md-slave-names"
+        member_ok=yes
+        member_count=0
+        slave_count=0
+        for slave in "$block"/slaves/*; do
+            if [ ! -e "$slave" ]; then member_ok=no; break; fi
+            slave_count=$((slave_count + 1))
+            sreal=$(readlink -f "$slave") || { member_ok=no; continue; }
+            if [ -f "$sreal/partition" ]; then member_ok=no; continue; fi
+            sname=${sreal##*/}
+            printf '%s\n' "$sname" >> "$work/md-slave-names"
+            m_matched=no
+            while IFS='|' read -r pn ps pl pb; do
+                if [ "$pn" = "$sname" ]; then
+                    m_matched=yes
+                    case "$ps" in
+                        ''|imsm:*|*[!A-Za-z0-9_.:/-]*) member_ok=no;;
+                        *)
+                            if [ "${#ps}" -le 120 ]; then
+                                printf '%s\n' "$ps" >> "$work/md-members"
+                                member_count=$((member_count + 1))
+                            else
+                                member_ok=no
+                            fi;;
+                    esac
+                    if [ "$pl" != internal ]; then member_ok=no; fi
+                    case "$pb" in ''|'Unsupported storage metadata: isw_raid_member') ;; *) member_ok=no;; esac
+                    break
+                fi
+            done < "$work/phys-by-name"
+            [ "$m_matched" = yes ] || member_ok=no
+        done
+        LC_ALL=C sort -u "$work/md-members" > "$work/md-members.sorted"
+        LC_ALL=C sort -u "$work/md-slave-names" > "$work/md-slave-names.sorted"
+        uniq_count=$(wc -l < "$work/md-members.sorted" | tr -d ' ')
+        if [ "$member_ok" != yes ] || [ "$slave_count" -lt 2 ] || [ "$member_count" != "$slave_count" ] || [ "$uniq_count" != "$member_count" ]; then
+            location=unknown
+            [ -n "$blocked" ] || blocked='BIOS RAID member is external, read-only or unverified'
+        fi
+        if [ -z "$blocked" ]; then
+            : > "$work/cont-slave-names"
+            has_cont_slaves=no
+            for cslave in "/sys/block/$cont"/slaves/*; do
+                [ -e "$cslave" ] || continue
+                has_cont_slaves=yes
+                creal=$(readlink -f "$cslave") || continue
+                printf '%s\n' "${creal##*/}" >> "$work/cont-slave-names"
+            done
+            if [ "$has_cont_slaves" = yes ]; then
+                LC_ALL=C sort -u "$work/cont-slave-names" > "$work/cont-slave-names.sorted"
+                cmp -s "$work/md-slave-names.sorted" "$work/cont-slave-names.sorted" || blocked='Multi-volume or spare-bearing BIOS RAID container is not supported'
+            fi
+        fi
+        if [ -z "$blocked" ]; then
+            for other_md in /sys/block/md*; do
+                [ -r "$other_md/md/metadata_version" ] || continue
+                oname=${other_md##*/}
+                [ "$oname" != "$name" ] && [ "$oname" != "$cont" ] || continue
+                ometa=$(cat "$other_md/md/metadata_version" 2>/dev/null || true)
+                case "$ometa" in external:*) ;; *) continue;; esac
+                orest=${ometa#external:}; orest=${orest#/}; orest=${orest#-}
+                if [ "${orest%%/*}" = "$cont" ]; then
+                    blocked='Multi-volume or spare-bearing BIOS RAID container is not supported'
+                    break
+                fi
+            done
+        fi
+        if [ -z "$blocked" ]; then
+            if [ "$(cat "$block/ro")" != 0 ]; then blocked='Read-only BIOS RAID volume';
+            elif [ -z "$disk_serial" ]; then blocked='Missing or unsupported BIOS RAID UUID';
+            else
+                case "$level" in raid0|raid1|raid5|raid10) ;; *) blocked="Unsupported BIOS RAID level: ${level:-unknown}";; esac
+            fi
+        fi
+        if [ -z "$blocked" ]; then
+            if [ -n "$degraded" ] && [ "$degraded" != 0 ]; then
+                blocked='BIOS RAID volume is degraded or inactive'
+            elif [ -z "$degraded" ] && [ "$level" != raid0 ]; then
+                blocked='BIOS RAID volume is degraded or inactive'
+            else
+                case "$array_state" in clean|active|active-idle|read-auto|write-pending) ;; *) blocked='BIOS RAID volume is degraded or inactive';; esac
+            fi
+        fi
+        if [ -z "$blocked" ] && [ "$size_bytes" -lt 120000000000 ]; then
+            blocked='BIOS RAID volume is smaller than 120 GB'
+        fi
+        if [ -z "$blocked" ]; then
+            for node in "$block" "$block"/"$name"*; do
+                [ "$node" = "$block" ] || [ -f "$node/partition" ] || continue
+                if [ ! -r "$node/dev" ]; then blocked='Cannot verify storage device'; continue; fi
+                minor=$(cat "$node/dev")
+                while read -r mount_id parent_id mounted_dev mount_rest; do
+                    [ "$mounted_dev" != "$minor" ] || blocked='Mounted disk'
+                done < /proc/self/mountinfo
+                dev="/dev/${node##*/}"
+                sed '1d;s/[[:space:]].*//' /proc/swaps > "$work/swaps"
+                while read -r swap; do
+                    [ "$(readlink -f "$swap")" != "$dev" ] || printf '%s\n' "$dev" > "$work/active-swap"
+                done < "$work/swaps"
+                if [ -f "$work/active-swap" ]; then storage_blocked='Active swap'; rm -f "$work/active-swap"; fi
+                for holder in "$node"/holders/*; do [ ! -e "$holder" ] || storage_blocked='Active RAID or LVM'; done
+                if ! fs=$(vc_storage_signature "$dev"); then blocked='Cannot verify storage signatures'; continue; fi
+                case "$fs" in
+                    isw_raid_member|ddf_raid_member|zfs_member|bcache|btrfs|mpath_member|linux_raid_member)
+                        [ -n "$blocked" ] || blocked="Unsupported storage metadata: $fs";;
+                    LVM2_member) storage_blocked='Existing LVM or RAID';;
+                esac
+            done
+            [ -n "$blocked" ] || blocked=$storage_blocked
+        fi
+        if [ "$uniq_count" -ge 2 ] && [ "$uniq_count" = "$member_count" ]; then
+            members_space=$(tr '\n' ' ' < "$work/md-members.sorted" | sed 's/[[:space:]]*$//')
+            members_csv=$(tr '\n' ',' < "$work/md-members.sorted" | sed 's/,$//')
+            level_upper=$(printf '%s' "${level:-raid}" | tr a-z A-Z)
+            model=$(printf 'Intel IMSM %s (%s; members: %s)' "$level_upper" "$name" "$members_csv" | cut -c1-120)
+            bios_count=$((bios_count + 1))
+            printf '%s\n' "$name" "$disk_serial" "$((sectors / 2097152))" "$model" "$blocked" "$location" "$size_bytes" "bios-raid-imsm" "$members_space" > "$work/biosraid/$bios_count"
+        fi
+    done
+    printf '{"version":2,"mac":"%s","firmware":"%s","disks":[' "$mac" "$firmware"
+    separator=
+    for group in biosraid phys; do
+        g_idx=1
+        g_max=$phys_count
+        [ "$group" != biosraid ] || g_max=$bios_count
+        while [ "$g_idx" -le "$g_max" ]; do
+            src="$work/$group/$g_idx"
+            g_idx=$((g_idx + 1))
+            disk_count=$((disk_count + 1))
+            cp "$src" "$work/disks/$disk_count"
+            name=$(sed -n '1p' "$src")
+            disk_serial=$(sed -n '2p' "$src")
+            model=$(sed -n '4p' "$src")
+            blocked=$(sed -n '5p' "$src")
+            location=$(sed -n '6p' "$src")
+            size_bytes=$(sed -n '7p' "$src")
+            kind=$(sed -n '8p' "$src")
+            members_space=$(sed -n '9p' "$src")
+            if [ "$kind" = bios-raid-imsm ]; then has_bios_raid=yes; fi
+            if [ "$location" != external ]; then
+                internal_count=$((internal_count + 1))
+                only_serial=$disk_serial
+                only_blocked=$blocked
+                only_location=$location
+            fi
+            if [ "$location" = internal ]; then
+                detected_internal=$((detected_internal + 1))
+                if [ -n "$disk_serial" ]; then
+                    verified_internal=$((verified_internal + 1))
+                fi
+            fi
+            printf '%s{"name":"%s","serial":' "$separator" "$name"
+            json_string "$disk_serial"
+            printf ',"model":'; json_string "$model"
+            printf ',"size":%s,"blocked":' "$size_bytes"; json_string "$blocked"
+            printf ',"location":"%s"' "$location"
+            if [ "$kind" = bios-raid-imsm ]; then
+                printf ',"kind":"bios-raid-imsm","member_serials":['
+                m_sep=
+                for ms in $members_space; do
+                    printf '%s' "$m_sep"; json_string "$ms"
+                    m_sep=,
+                done
+                printf ']'
+            fi
+            printf '}'
+            separator=,
+        done
     done
     printf ']}\n'
 }
@@ -181,11 +404,21 @@ choose_disk() {
     while [ "$index" -le "$disk_count" ]; do
         row="$work/disks/$index"
         status=$(sed -n '5p' "$row")
-        case "$status" in 'Existing LVM or RAID'|'Active RAID or LVM'|'Active swap') status='Old storage: select to rebuild after membership checks';; esac
+        row_kind=$(sed -n '8p' "$row")
+        if [ "$row_kind" = bios-raid-imsm ]; then
+            case "$status" in
+                '') status='BIOS RAID volume: select to install (preserves RAID metadata)';;
+                'Existing LVM or RAID'|'Active RAID or LVM'|'Active swap') status='BIOS RAID volume (old OS/swap): select to reinstall (preserves RAID metadata)';;
+            esac
+        else
+            case "$status" in 'Existing LVM or RAID'|'Active RAID or LVM'|'Active swap') status='Old storage: select to rebuild after membership checks';; esac
+        fi
         printf '%s. /dev/%s  %s GiB  %s  SERIAL=%s  %s\n' "$index" "$(sed -n '1p' "$row")" "$(sed -n '3p' "$row")" "$(sed -n '4p' "$row")" "$(sed -n '2p' "$row")" "$status" >&9
         index=$((index + 1))
     done
     serial=
+    bios_raid=no
+    bios_members=
     attempt=1
     while [ "$attempt" -le 3 ]; do
         printf '\nSelect disk number, r for TWO-DISK RAID1 + LVM, or q to cancel. Attempt %s/3: ' "$attempt" >&9
@@ -201,7 +434,19 @@ choose_disk() {
         done
         if [ -z "$selected" ]; then printf 'Invalid disk number. Nothing has been erased.\n' >&9; continue; fi
         blocked=$(sed -n '5p' "$selected")
+        sel_kind=$(sed -n '8p' "$selected")
         rebuild=no
+        bios_raid=no
+        if [ "$sel_kind" = bios-raid-imsm ]; then
+            case "$blocked" in ''|'Existing LVM or RAID'|'Active RAID or LVM'|'Active swap') bios_raid=yes;; esac
+            bios_members=$(sed -n '9p' "$selected")
+            if [ "$bios_raid" != yes ] || [ "$(sed -n '6p' "$selected")" != internal ] || [ -z "$bios_members" ]; then
+                printf 'This disk cannot be selected: %s\n' "${blocked:-Unavailable BIOS RAID volume}" >&9
+                continue
+            fi
+            serial=$(sed -n '2p' "$selected")
+            break
+        fi
         case "$blocked" in 'Existing LVM or RAID'|'Active RAID or LVM'|'Active swap') rebuild=yes;; esac
         if { [ -n "$blocked" ] && [ "$rebuild" != yes ]; } || [ "$(sed -n '6p' "$selected")" != internal ]; then
             printf 'This disk cannot be selected: %s\n' "$(sed -n '5p' "$selected")" >&9
@@ -211,8 +456,13 @@ choose_disk() {
         break
     done
     [ -n "$serial" ] || fail 'No usable disk selected after 3 attempts'
-    vc_preview "$(sed -n '7p' "$selected")" "$filesystem" "$firmware" single-disk >&9 || fail 'Cannot fit the partition layout'
-    printf '\nSelected: /dev/%s  %s GiB  %s  SERIAL=%s\nALL DATA ON THIS DISK WILL BE ERASED. Other disks will not be selected for installation.\n' "$(sed -n '1p' "$selected")" "$(sed -n '3p' "$selected")" "$(sed -n '4p' "$selected")" "$serial" >&9
+    if [ "$bios_raid" = yes ]; then
+        vc_preview "$(sed -n '7p' "$selected")" "$filesystem" "$firmware" BIOS-RAID-IMSM >&9 || fail 'Cannot fit the partition layout'
+        printf '\nSelected BIOS RAID volume: /dev/%s  %s GiB  %s  SERIAL=%s\nALL DATA ON THIS BIOS RAID VOLUME WILL BE ERASED. The Intel IMSM RAID container and member metadata will be preserved.\nMembers: %s\n' "$(sed -n '1p' "$selected")" "$(sed -n '3p' "$selected")" "$(sed -n '4p' "$selected")" "$serial" "$bios_members" >&9
+    else
+        vc_preview "$(sed -n '7p' "$selected")" "$filesystem" "$firmware" single-disk >&9 || fail 'Cannot fit the partition layout'
+        printf '\nSelected: /dev/%s  %s GiB  %s  SERIAL=%s\nALL DATA ON THIS DISK WILL BE ERASED. Other disks will not be selected for installation.\n' "$(sed -n '1p' "$selected")" "$(sed -n '3p' "$selected")" "$(sed -n '4p' "$selected")" "$serial" >&9
+    fi
     if [ "$rebuild" = yes ]; then
         printf 'Old partitions, swap and LVM/RAID on this disk will be removed after membership checks. Storage spanning other disks will stop and list the affected disk; select all members for a rebuild.\n' >&9
     fi
@@ -224,7 +474,14 @@ choose_disk() {
         case "$value" in
             yes)
                 confirmation="ERASE $serial"
-                if [ "$rebuild" = yes ]; then
+                if [ "$bios_raid" = yes ]; then
+                    confirmation="ERASE BIOSRAID $serial $bios_members"
+                    members_json=$(json_string "$serial")
+                    for ms in $bios_members; do
+                        members_json="$members_json,$(json_string "$ms")"
+                    done
+                    storage_plan=$(printf ',"storage_plan":{"mode":"bios-raid-imsm","disk_serials":[%s]}' "$members_json")
+                elif [ "$rebuild" = yes ]; then
                     confirmation="ERASE REBUILD $serial"
                     storage_plan=$(printf ',"storage_plan":{"mode":"single-rebuild","disk_serials":["%s"]}' "$serial")
                 fi
@@ -258,6 +515,7 @@ VC_MEMBERS
         fi
         raid_valid=yes
         for row in "$first_row" "$second_row"; do
+            [ -z "$(sed -n '8p' "$row")" ] || raid_valid=no
             case "$(sed -n '5p' "$row")" in ''|'Existing LVM or RAID'|'Active RAID or LVM'|'Active swap') ;; *) raid_valid=no;; esac
             [ "$(sed -n '6p' "$row")" = internal ] && [ "$(sed -n '7p' "$row")" -ge 120000000000 ] || raid_valid=no
             member=$(sed -n '2p' "$row")
@@ -354,10 +612,13 @@ case "$filesystem" in ext4|xfs) ;; *) fail 'Invalid authorized filesystem';; esa
 if [ -z "$serial" ]; then
     old_storage=no
     case "$only_blocked" in 'Existing LVM or RAID'|'Active RAID or LVM'|'Active swap') old_storage=yes;; esac
-    if [ "$policy" = single-or-console ] && { [ "$internal_count" -gt 1 ] || [ "$old_storage" = yes ]; }; then
+    if [ "$policy" = single-or-console ] && { [ "$internal_count" -gt 1 ] || [ "$old_storage" = yes ] || [ "$has_bios_raid" = yes ]; }; then
         [ -z "$automatic" ] || fail 'Controller and client selected different disks'
         choose_disk
     else
+        if [ "$has_bios_raid" = yes ]; then
+            fail 'BIOS RAID volume requires local confirmation'
+        fi
         if [ "$internal_count" -eq 1 ] && [ "$only_location" = internal ] && [ -n "$only_blocked" ]; then
             fail "$only_blocked"
         fi

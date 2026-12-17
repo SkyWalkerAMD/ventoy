@@ -51,12 +51,14 @@ func (e PrivatePXEEntry) view() pxeEntryView {
 }
 
 type PXEDisk struct {
-	Name     string `json:"name"`
-	Serial   string `json:"serial"`
-	Model    string `json:"model"`
-	Size     int64  `json:"size"`
-	Blocked  string `json:"blocked"`
-	Location string `json:"location,omitempty"`
+	Name          string   `json:"name"`
+	Serial        string   `json:"serial"`
+	Model         string   `json:"model"`
+	Size          int64    `json:"size"`
+	Blocked       string   `json:"blocked"`
+	Location      string   `json:"location,omitempty"`
+	Kind          string   `json:"kind,omitempty"`
+	MemberSerials []string `json:"member_serials,omitempty"`
 }
 type PXEInventory struct {
 	Version  int       `json:"version,omitempty"`
@@ -387,6 +389,25 @@ func validateInventory(inv *PXEInventory) error {
 		if d.Size <= 0 || len(d.Serial) > 120 || len(d.Model) > 200 || len(d.Blocked) > 200 {
 			return errors.New("磁盘信息无效")
 		}
+		switch d.Kind {
+		case "":
+			if len(d.MemberSerials) != 0 {
+				return errors.New("磁盘信息无效")
+			}
+		case storageBIOSRAIDIMSM:
+			if len(d.MemberSerials) < 2 || len(d.MemberSerials) > 16 || !slices.IsSorted(d.MemberSerials) {
+				return errors.New("磁盘信息无效")
+			}
+			seenMembers := map[string]bool{}
+			for _, member := range d.MemberSerials {
+				if !serialRE.MatchString(member) || strings.HasPrefix(member, "imsm:") || seenMembers[member] {
+					return errors.New("磁盘信息无效")
+				}
+				seenMembers[member] = true
+			}
+		default:
+			return errors.New("磁盘信息无效")
+		}
 	}
 	return nil
 }
@@ -398,6 +419,9 @@ func eligibleDisk(inv PXEInventory, serial string) error {
 	for _, d := range inv.Disks {
 		if d.Serial == serial {
 			count++
+			if d.Kind != "" {
+				return errors.New("BIOS RAID volume requires local confirmation")
+			}
 			if inv.Version == pxeInventoryVersion && d.Location != "internal" {
 				return errors.New("目标必须是已识别的内置磁盘")
 			}
@@ -446,9 +470,12 @@ func automaticPXEDisk(inv PXEInventory, policy string) (string, error) {
 		if count > 1 {
 			return "", nil
 		}
-		// Old storage needs local confirmation and a full membership guard,
-		// even when this is the only internal disk. Do not implicitly erase it.
+		// Old storage and BIOS RAID logical volumes always require local
+		// confirmation and a full membership guard, never implicit erase.
 		for _, d := range inv.Disks {
+			if d.Kind == storageBIOSRAIDIMSM {
+				return "", nil
+			}
 			if d.Location == "internal" && existingStorage(d.Blocked) {
 				return "", nil
 			}
@@ -681,8 +708,11 @@ func (s *Server) pxeInstall(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.StoragePlan != nil {
 			p, err := pxeProfile(e.Profile)
-			if err != nil || !rebuildInstaller(p) || (raidPlan(req.StoragePlan) && !raidInstaller(p)) {
+			if err != nil || !rebuildInstaller(p) || (raidPlan(req.StoragePlan) && !raidInstaller(p)) || (biosRAIDPlan(req.StoragePlan) && !biosRAIDInstaller(p)) {
 				return errors.New("This installer does not support the selected storage rebuild")
+			}
+			if biosRAIDPlan(req.StoragePlan) && p.Installer == "autoinstall" && inv.Firmware != "uefi" {
+				return errors.New("Ubuntu automatic installation on BIOS IMSM RAID requires UEFI firmware")
 			}
 			if policy != pxeLocalSelection || inv.Version != pxeInventoryVersion {
 				return errors.New("Storage rebuild requires the current local-selection menu")

@@ -26,11 +26,12 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not {'*', 'refresh-installer'} & set(config['interactive-sections'])
     assert config['kernel'] == {'package': 'linux-image-' + release}
     assert config['refresh-installer'] == {'update': False}
+    assert 'APT::Periodic::Enable "0";' in config['apt']['conf']
     assert 'Package-Blacklist { ".*"; }' in config['apt']['conf']
     assert config['apt']['preferences'][-1]['pin-priority'] == -1
-    assert config['apt']['primary'][0]['uri'] == 'https://archive.ubuntu.com/ubuntu'
-    assert config['apt']['security'][0]['uri'] == 'https://security.ubuntu.com/ubuntu'
-    assert config['apt']['preserve_sources_list'] is False
+    assert set(config['apt']) == {'conf', 'preferences'}
+    for forbidden in ('geoip', 'primary', 'security', 'mirror-selection', 'preserve_sources_list', 'sources_list'):
+        assert forbidden not in config['apt'], forbidden
     manual.prepare(path, release, packages, kernel['lock_installer_kernel'], '22.04')
     assert path.read_bytes() == before
     for kind in ('external', 'changed', 'symlink', 'missing-kernel'):
@@ -57,8 +58,5 @@ with tempfile.TemporaryDirectory() as tmp:
         answer = target / 'autoinstall.yaml'
         manual.prepare(answer, release, packages, kernel['lock_installer_kernel'], version)
         apt = yaml.safe_load(answer.read_text())['apt']
-        archived = version in ('24.10', '25.04')
-        for section, live_host in (('primary', 'archive'), ('security', 'security')):
-            assert apt[section] == [{'arches': ['default'], 'uri':
-                                   'https://%s.ubuntu.com/ubuntu' % ('old-releases' if archived else live_host)}]
-print('PASS: all manual screens remain interactive, exact kernel policy, idempotency and external answer preservation')
+        assert set(apt) == {'conf', 'preferences'}
+print('PASS: all manual screens remain interactive, stock APT mirror preserved, exact kernel policy, idempotency and external answer preservation')

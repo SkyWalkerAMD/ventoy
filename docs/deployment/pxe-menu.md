@@ -92,16 +92,31 @@ Ubuntu 安装器发生致命错误时，使用本次任务专属凭据回报 `fa
 
 单盘使用 GPT 直接分区；双盘保留 RAID1 + LVM 结构，只有 home 使用余下空间。UEFI 双盘各有独立 1 GiB ESP；传统 BIOS 使用 BIOS 引导分区，不挂载 `/boot/efi`。普通 ISO 手动分区仍由用户在安装器中选择，setup 不会改变分区。发布新规则不会重分区已经安装的机器。
 
+### 主板板载 Intel IMSM BIOS RAID 逻辑卷（`bios-raid-imsm`）
+
+主板 BIOS 开启 Intel VMD / RSTe / IMSM 板载 RAID 并创建单一逻辑卷后，安装环境会将底层物理盘识别为 `isw_raid_member`，并由 Linux `mdadm` 组装出外部 IMSM 容器（如 `/dev/md127`，`external:imsm`）与逻辑卷（如 `/dev/md126`，`external:/md127/0`）。
+
+- **展示与选择**：健康且满足条件的 Intel IMSM 逻辑卷会显示在 `tty9` 选盘菜单首位（`1`），同时列出逻辑卷设备名、RAID 级别、IMSM UUID 与全部底层成员盘序列号；底层物理成员盘继续保留 `isw_raid_member` 阻止状态，不能直接对单块成员盘写盘，也不能被选入 `r` 双盘软件 RAID1 模式。
+- **始终人工确认（绝不静默清盘）**：即便机器上只有这一个 BIOS RAID 逻辑卷，也不会在 `single-or-console` 策略下自动清空，必须经过 `tty9` 选盘并输入 `yes`（服务端校验精确确认串 `ERASE BIOSRAID <imsm:uuid> <sorted-member-serials>`）；`single-internal` 策略同样拒绝无确认安装。
+- **保留阵列元数据、直接分区逻辑卷**：安装前仅在逻辑卷（及其分区/上层 LVM）范围内核对挂载、活动 swap 与旧卷组，不破坏 IMSM 容器及阵列元数据；由原生安装器按既有容量档位与所选文件系统（`ext4` / `xfs`）在逻辑卷上重建分区。安装收尾脚本 `raid-installed.sh` 核对根/引导挂载点与成员序列号、写入包含 IMSM 条目的 `mdadm.conf`、重建 initramfs，并在 UEFI 补齐 `EFI/BOOT/{BOOTX64.EFI,grubx64.efi}`、在 Legacy BIOS 安装 `i386-pc` GRUB 并检查 `grub.cfg`。
+- **支持范围与拒绝边界**：
+  - **Ubuntu Server 22.04 / 24.04 / 24.10 / 25.04 / 26.04**：仅支持 **UEFI**（Subiquity/Curtin 仅支持 UEFI + IMSM 引导；Ubuntu 20.04 及 Legacy BIOS 明确拒绝）。
+  - **CentOS / Rocky / AlmaLinux / RHEL 7–10**：支持 **UEFI 与 Legacy BIOS**（Anaconda `ignoredisk --only-use=<md>,<members>` + `clearpart`/`bootloader`/`part` 限定于 `<md>`）。
+  - **Debian 10–13**：支持 **UEFI 与 Legacy BIOS**（d-i 缺失 IMSM 时按需加载 `mdadm-udeb` 执行 `mdadm --assemble --scan`，并强制 `partman-md/device_remove_md boolean false` 保护阵列）。
+  - **严格拒绝**：仅支持单容器单逻辑卷（容器成员与逻辑卷成员 1:1 严格一致）的 `raid0` / `raid1` / `raid5` / `raid10` 且容量 >= 120 GB；多逻辑卷容器、含额外热备盘容器、降级或非活动阵列、外置/只读/已挂载或含活动 swap 的成员盘、以及嵌套 MD/btrfs 或跨盘旧 LVM 均 fail-closed 停止。
+- **验收边界**：模板渲染、Curtin JSON Schema（Ubuntu 22.04 / 24.04 / 26.04 原版 ISO）、Kickstart 解析、Debian 原生客户端、安装前保护与安装后校验及变异测试已自动化验证；物理机板载 Intel IMSM BIOS RAID 实装与硬盘重启仍待实机验收。
+
 ## 磁盘未识别或发现旧存储
 
 自动安装在未识别到内置盘或磁盘序列号时最多再探测三次。若仍没有内置盘，
 检查固件是否能识别磁盘、安装镜像是否带有当前控制器的驱动，以及磁盘连接。
-硬件 RAID 控制器已创建的逻辑盘按安装器看到的单盘处理。
+硬件 RAID 控制器已创建的逻辑盘按安装器看到的单盘处理；Intel IMSM 板载
+BIOS RAID 逻辑卷按上节 `bios-raid-imsm` 流程选盘并确认。
 
-旧 LVM 和 Linux MD RAID 仍走选盘、成员核对和清盘确认流程。发现 Intel
-或 DDF RAID、ZFS、bcache 元数据时，当前安装器会指出具体类型并停止写盘；
-这些类型需要先核对原阵列或存储池的成员。挂载中、只读、外置或身份不明的
-磁盘不能作为自动安装目标。
+旧 LVM 和 Linux MD RAID 仍走选盘、成员核对和清盘确认流程。发现非 IMSM
+的 DDF RAID、ZFS、bcache 元数据，或未被组装为健康单卷容器的 `isw_raid_member`
+时，安装器会指出具体类型并停止写盘；这些类型需要先核对原阵列或存储池的成员。
+挂载中、只读、外置或身份不明的磁盘不能作为自动安装目标。
 
 ## 实现与验证
 
