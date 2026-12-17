@@ -1,6 +1,11 @@
 # Ventoy Center 当前进度
 
-## 2026-12-17 · alpha.80 待发布校验
+## 2026-12-17 · alpha.80 已发布
+
+生产中心 `192.168.1.2` 已更新至 `0.3.0-alpha.80`（发布提交 [`3da7cfc`](https://github.com/SkyWalkerAMD/ventoy/commit/3da7cfc5271a88783678a9b4a71e77629adc9bd6)，发布名 `alpha80-bios-raid-20261217`）。`ventoy-center.service` 与 `iventoy.service` 均为 `active`，`/healthz` 返回 `200 {"status":"ok","version":"0.3.0-alpha.80"}`，54/54 个启用 PXE 入口全部通过原生绑定复核、`/api/operations/audit` 及磁盘注入归档逐字节核验（21 份 `.deb` + 33 份 `.rpm`，权限 `0600`，零 `.run`；线上已核对 Ubuntu 22.04 `bios_raid=yes` 且 `manual-ubuntu-policy.py` 无镜像源覆写、Ubuntu 20.04 `bios_raid=no`、Rocky 9 `bios_raid=yes`、Debian 12 含 `bios-raid-imsm` 与 `have_imsm`），`/api/linux-manual-setup?format=run` 返回 `400`，回滚至 `0.3.0-alpha.79` 只读预检已验证就绪。运行中的 `ventoy-center` 摘要为 `7371dd355a590b41443f7f2a4acaa57d1b2b8f35a31f523365cbb4f1f9165c6a`（`16,304,864` 字节）；线上接口与中心 `tools/` 目录一致：
+
+- `ventoy-linux-setup.deb`（`ventoy-linux-setup_0.3.0~alpha.80-1_all.deb`）：`47,009,496` 字节，SHA-256 `28151bb31d4996e5f50c184ddf59949aa90d80b5233a70f409114cccbaab3021`
+- `ventoy-linux-setup.rpm`（`ventoy-linux-setup-0.3.0~alpha.80-1.noarch.rpm`）：`47,139,094` 字节，SHA-256 `57bbb8b3863c8fef5efa4e013b48ae393c11d040c6e1a13f6a82614eb38ee97b`
 
 - **Intel IMSM 板载 BIOS RAID 自动 PXE 原生支持（1A + 2C + 3A）**：新增 `storage_plan.mode = "bios-raid-imsm"` 完整链路，覆盖 Ubuntu Server 22.04+（仅 UEFI；`ubuntu-20.04` 与 Legacy BIOS fail-closed 拒绝）、EL7–10（CentOS / Rocky / AlmaLinux / RHEL，UEFI & Legacy BIOS）与 Debian 10–13（UEFI & Legacy BIOS）。`tty9` 菜单将健康单容器单逻辑卷 Intel IMSM（`external:imsm` + `external:/md*/<n>`，`raid0/raid1/raid5/raid10`，≥ 120 GB，容器与逻辑卷成员 1:1 严格一致）排在首位（`1`），展示逻辑卷身份与全部底层成员盘序列号；底层 `isw_raid_member` 物理盘继续保持阻止；绝不静默清盘（强制 `tty9` 选盘 + `yes` 与精确确认串 `ERASE BIOSRAID <imsm:uuid> <sorted-member-serials>`）；保留 IMSM 容器及阵列元数据，按容量档位与所选 `ext4/xfs` 直接在逻辑卷上分区；安装收尾脚本 `bios-raid-installed.sh` 核对根/引导/EFI 挂载与成员序列号、写入 `mdadm.conf`、重建 initramfs 并校验 UEFI fallback 或 Legacy BIOS GRUB；`acceptance.sh` 豁免非活动 `super external:imsm` 容器并输出 `bios_raid_target_members`。
 - **手动 Ubuntu PXE 恢复原版官方 APT 镜像源（4A）**：精简 `internal/center/assets/manual-preload/manual-ubuntu-policy.py`，移除 `geoip: False`、`preserve_sources_list`、`primary`、`security` 与镜像改写逻辑，保留 `refresh-installer: {update: False}`、介质内核固定与禁自动更新。
