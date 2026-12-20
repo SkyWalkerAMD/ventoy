@@ -487,36 +487,82 @@ propose_auto_raid() {
         ar_status='Unverified or unknown-location storage detected; select target manually.'
     elif [ "$ar_onboard_meta" = yes ]; then
         ar_status='Onboard RAID metadata detected without a healthy logical volume; check BIOS RAID settings.'
-    elif [ "$ar_phys_count" -gt 2 ]; then
-        ar_status="No onboard BIOS RAID detected ($ar_phys_count internal disks found; auto software RAID1 applies only to 2 matching disks)."
-    elif [ "$ar_phys_count" -eq 2 ]; then
-        ar_rok=yes
-        for ar_pr in "$ar_phys1" "$ar_phys2"; do
-            ar_pser=$(sed -n '2p' "$ar_pr")
-            ar_pblk=$(sed -n '5p' "$ar_pr")
-            ar_psize=$(sed -n '7p' "$ar_pr")
-            case "$ar_pblk" in ''|'Existing LVM or RAID'|'Active RAID or LVM'|'Active swap') ;; *) ar_rok=no;; esac
-            case "$ar_pser" in ''|imsm:*|*[!A-Za-z0-9_.:/-]*) ar_rok=no;; esac
-            case "$ar_psize" in ''|*[!0-9]*) ar_rok=no;; *) if [ "$ar_psize" -lt 120000000000 ]; then ar_rok=no; fi;; esac
-            if [ "${#ar_pser}" -gt 120 ]; then ar_rok=no; fi
-            if [ -n "$ar_pser" ] && [ "$(grep -Fxc -- "$ar_pser" "$work/ar-serials" || true)" != 1 ]; then ar_rok=no; fi
-        done
-        ar_ser1=$(sed -n '2p' "$ar_phys1")
-        ar_ser2=$(sed -n '2p' "$ar_phys2")
-        if [ "$ar_ser1" = "$ar_ser2" ]; then ar_rok=no; fi
-        if [ "$ar_rok" != yes ]; then
-            ar_status='No onboard BIOS RAID detected (2 internal disks are not both eligible for automatic software RAID1).'
-        else
-            ar_s1=$(sed -n '7p' "$ar_phys1")
-            ar_s2=$(sed -n '7p' "$ar_phys2")
-            ar_lo=$ar_s1; ar_hi=$ar_s2
-            if [ "$ar_lo" -gt "$ar_hi" ]; then ar_lo=$ar_s2; ar_hi=$ar_s1; fi
-            if [ "$((ar_hi - ar_lo))" -le "$((ar_lo / 10))" ]; then
-                ar_mode=raid1-lvm
-                ar_disks="$ar_ser1 $ar_ser2"
-                ar_status='No onboard BIOS RAID detected; 2 matching internal disks eligible for automatic software RAID1 + LVM.'
+    elif [ "$ar_phys_count" -ge 2 ]; then
+        ar_data_count=0
+        ar_pair_ok=yes
+        if [ "$ar_phys_count" -gt 2 ]; then
+            : > "$work/ar-phys-sorted"
+            ar_j=1
+            while [ "$ar_j" -le "$disk_count" ]; do
+                ar_pr="$work/disks/$ar_j"
+                if [ -z "$(sed -n '8p' "$ar_pr")" ] && [ "$(sed -n '6p' "$ar_pr")" = internal ]; then
+                    ar_psz=$(sed -n '7p' "$ar_pr")
+                    case "$ar_psz" in ''|*[!0-9]*) ar_psz=0;; esac
+                    printf '%020d %04d %s\n' "$ar_psz" "$ar_j" "$ar_pr" >> "$work/ar-phys-sorted"
+                fi
+                ar_j=$((ar_j + 1))
+            done
+            LC_ALL=C sort "$work/ar-phys-sorted" > "$work/ar-phys-sorted.out"
+            read -r ar_z0 ar_i0 ar_r0 <<VC_AR0
+$(sed -n '1p' "$work/ar-phys-sorted.out")
+VC_AR0
+            read -r ar_z1 ar_i1 ar_r1 <<VC_AR1
+$(sed -n '2p' "$work/ar-phys-sorted.out")
+VC_AR1
+            read -r ar_z2 ar_i2 ar_r2 <<VC_AR2
+$(sed -n '3p' "$work/ar-phys-sorted.out")
+VC_AR2
+            # Strip leading zeros safely so POSIX arithmetic never treats sizes as octal.
+            ar_s0=$(printf '%s' "$ar_z0" | sed 's/^0*//'); ar_s0=${ar_s0:-0}
+            ar_s1=$(printf '%s' "$ar_z1" | sed 's/^0*//'); ar_s1=${ar_s1:-0}
+            ar_s2=$(printf '%s' "$ar_z2" | sed 's/^0*//'); ar_s2=${ar_s2:-0}
+            ar_n0=$(printf '%s' "$ar_i0" | sed 's/^0*//'); ar_n0=${ar_n0:-0}
+            ar_n1=$(printf '%s' "$ar_i1" | sed 's/^0*//'); ar_n1=${ar_n1:-0}
+            if [ "$ar_s0" -le 0 ] || [ "$ar_s1" -le 0 ] || [ "$((ar_s1 - ar_s0))" -gt "$((ar_s0 / 10))" ] || [ "$ar_s2" -le "$ar_s1" ] || [ "$((ar_s2 - ar_s1))" -le "$((ar_s1 / 2))" ]; then
+                ar_pair_ok=no
+                ar_status="No onboard BIOS RAID detected ($ar_phys_count internal disks found without a unique smallest OS pair; select target manually)."
             else
-                ar_status='No onboard BIOS RAID detected (2 internal disks differ in capacity by >10%; select manually or press r for RAID1 + LVM).'
+                if [ "$ar_n0" -lt "$ar_n1" ]; then
+                    ar_phys1=$ar_r0; ar_phys2=$ar_r1
+                else
+                    ar_phys1=$ar_r1; ar_phys2=$ar_r0
+                fi
+                ar_data_count=$((ar_phys_count - 2))
+            fi
+        fi
+        if [ "$ar_pair_ok" = yes ]; then
+            ar_rok=yes
+            for ar_pr in "$ar_phys1" "$ar_phys2"; do
+                ar_pser=$(sed -n '2p' "$ar_pr")
+                ar_pblk=$(sed -n '5p' "$ar_pr")
+                ar_psize=$(sed -n '7p' "$ar_pr")
+                case "$ar_pblk" in ''|'Existing LVM or RAID'|'Active RAID or LVM'|'Active swap') ;; *) ar_rok=no;; esac
+                case "$ar_pser" in ''|imsm:*|*[!A-Za-z0-9_.:/-]*) ar_rok=no;; esac
+                case "$ar_psize" in ''|*[!0-9]*) ar_rok=no;; *) if [ "$ar_psize" -lt 120000000000 ]; then ar_rok=no; fi;; esac
+                if [ "${#ar_pser}" -gt 120 ]; then ar_rok=no; fi
+                if [ -n "$ar_pser" ] && [ "$(grep -Fxc -- "$ar_pser" "$work/ar-serials" || true)" != 1 ]; then ar_rok=no; fi
+            done
+            ar_ser1=$(sed -n '2p' "$ar_phys1")
+            ar_ser2=$(sed -n '2p' "$ar_phys2")
+            if [ "$ar_ser1" = "$ar_ser2" ]; then ar_rok=no; fi
+            if [ "$ar_rok" != yes ]; then
+                ar_status='No onboard BIOS RAID detected (candidate OS pair is not eligible for automatic software RAID1).'
+            else
+                ar_s1=$(sed -n '7p' "$ar_phys1")
+                ar_s2=$(sed -n '7p' "$ar_phys2")
+                ar_lo=$ar_s1; ar_hi=$ar_s2
+                if [ "$ar_lo" -gt "$ar_hi" ]; then ar_lo=$ar_s2; ar_hi=$ar_s1; fi
+                if [ "$ar_phys_count" -eq 2 ] && [ "$((ar_hi - ar_lo))" -gt "$((ar_lo / 10))" ]; then
+                    ar_status='No onboard BIOS RAID detected (2 internal disks differ in capacity by >10%; select manually or press r for RAID1 + LVM).'
+                else
+                    ar_mode=raid1-lvm
+                    ar_disks="$ar_ser1 $ar_ser2"
+                    if [ "$ar_data_count" -gt 0 ]; then
+                        ar_status="No onboard BIOS RAID detected; 2 smallest matching OS disks eligible for software RAID1 + LVM ($ar_data_count larger data disk(s) left untouched)."
+                    else
+                        ar_status='No onboard BIOS RAID detected; 2 matching internal disks eligible for automatic software RAID1 + LVM.'
+                    fi
+                fi
             fi
         fi
     fi
@@ -526,7 +572,11 @@ propose_auto_raid() {
             ar_mode=
             ar_disks=
             if [ -z "${server_rec_mode:-}" ]; then
-                if [ -n "${server_raid_status:-}" ]; then ar_status=$server_raid_status; fi
+                if [ -n "${server_raid_status:-}" ]; then
+                    ar_status=$server_raid_status
+                else
+                    ar_status='Controller and client RAID recommendation differed; select target manually.'
+                fi
             elif [ -n "$ar_orig_mode" ] || [ -z "$ar_status" ]; then
                 ar_status='Controller and client RAID recommendation differed; select target manually.'
             fi
@@ -551,6 +601,16 @@ propose_auto_raid() {
         printf 'Proposed Plan: Software RAID1 mirror + LVM (2 matching internal disks)\n' >&9
         printf 'Member 1: /dev/%s  %s GiB  %s  SERIAL=%s  %s\n' "$(sed -n '1p' "$ar_phys1")" "$(sed -n '3p' "$ar_phys1")" "$(sed -n '4p' "$ar_phys1")" "$ar_ser1" "$(sed -n '5p' "$ar_phys1")" >&9
         printf 'Member 2: /dev/%s  %s GiB  %s  SERIAL=%s  %s\n' "$(sed -n '1p' "$ar_phys2")" "$(sed -n '3p' "$ar_phys2")" "$(sed -n '4p' "$ar_phys2")" "$ar_ser2" "$(sed -n '5p' "$ar_phys2")" >&9
+        if [ "${ar_data_count:-0}" -gt 0 ]; then
+            ar_k=1
+            while [ "$ar_k" -le "$disk_count" ]; do
+                ar_dr="$work/disks/$ar_k"
+                if [ "$ar_dr" != "$ar_phys1" ] && [ "$ar_dr" != "$ar_phys2" ] && [ -z "$(sed -n '8p' "$ar_dr")" ] && [ "$(sed -n '6p' "$ar_dr")" = internal ]; then
+                    printf 'Data disk left untouched: /dev/%s  %s GiB  SERIAL=%s\n' "$(sed -n '1p' "$ar_dr")" "$(sed -n '3p' "$ar_dr")" "$(sed -n '2p' "$ar_dr")" >&9
+                fi
+                ar_k=$((ar_k + 1))
+            done
+        fi
         vc_preview "$ar_cap" "$filesystem" "$firmware" RAID1-LVM >&9 || fail 'Cannot fit the partition layout'
         printf '\nALL DATA ON BOTH SELECTED DISKS WILL BE ERASED.\nRebuild RAID1 mirror + LVM; capacity approximately the smaller disk.\n' >&9
     fi

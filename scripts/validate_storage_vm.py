@@ -21,6 +21,13 @@ def extract_guard(path, single=True):
     return source[start:end]
 
 
+def extract_bios_raid_guard(path):
+    source = path.read_text()
+    start = source.index('# Read-only storage verification for an explicitly authorized Intel IMSM BIOS')
+    end = source.index('\n', source.index('echo "Ventoy storage: BIOS IMSM RAID scope verified:', start)) + 1
+    return source[start:end]
+
+
 def run(args):
     kernel = Path(args.kernel).resolve(strict=True)
     version = kernel.name.removeprefix('vmlinuz-')
@@ -37,6 +44,10 @@ def run(args):
         (qa / 'raid.sh').write_text(extract_guard(fixtures / 'raid/ubuntu-22.04/uefi/preinstall.sh', single=False))
         (qa / 'prepare.sh').write_text((qa / 'single.sh').read_text() + '\nvc_storage_prepare\n')
         (qa / 'raid-prepare.sh').write_text((qa / 'raid.sh').read_text() + '\nvc_storage_prepare\n')
+        bios_raid_fixture = fixtures / 'bios-raid/ubuntu-22.04/uefi/preinstall.sh'
+        if not bios_raid_fixture.exists():
+            raise RuntimeError('Missing BIOS IMSM RAID fixture: ' + str(bios_raid_fixture))
+        (qa / 'bios-raid.sh').write_text(extract_bios_raid_guard(bios_raid_fixture))
         if args.baseline:
             (qa / 'baseline.sh').write_text(extract_guard(Path(args.baseline).resolve() / 'single-rebuild/centos-7.9/bios/preinstall.sh'))
         shutil.copyfile(Path(__file__).with_name('storage_vm_guest.sh'), qa / 'init.sh')
@@ -52,9 +63,9 @@ set -eu
 case "${1:-}" in prereqs) exit 0;; esac
 . /usr/share/initramfs-tools/hook-functions
 mkdir -p "$DESTDIR/qa/bin"
-for tool in sh bash dd chmod grep sed sort tr mktemp readlink sha256sum \
+for tool in sh bash dd chmod grep sed sort tr cmp wc mktemp readlink sha256sum \
     udevadm sfdisk partx lsblk blkid mkfs.ext4 mkfs.btrfs btrfs mkswap swapon swapoff \
-    pvs pvcreate pvremove vgcreate vgchange vgextend vgrename vgremove lvcreate mdadm; do
+    pvs pvcreate pvremove vgcreate vgchange vgextend vgrename vgremove lvcreate mdadm mdmon; do
     copy_exec "$(readlink -f "$(command -v "$tool")")" "/qa/bin/$tool"
 done
 copy_exec /lib/systemd/systemd-udevd

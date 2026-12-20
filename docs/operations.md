@@ -127,6 +127,18 @@ python3 deploy/maintenance.py --releases /home/ventoy-center/releases --apply --
 
 管理端显示快照时间，以及 85%/95% 用量提示；目录占用可现场重新核对，实际文件系统余量由维护命令更新。没有默认周期删除任务。
 
+可使用仓库提供的只读周度快照定时器定期刷新 `/var/lib/ventoy-center/data/storage-status.json`（仅 `--report`，不执行删除）：
+
+```bash
+install -d -m 0755 /usr/local/lib/ventoy-center-ops
+install -m 0755 deploy/maintenance.py deploy/release.py /usr/local/lib/ventoy-center-ops/
+install -m 0644 deploy/ventoy-maintenance-report.service deploy/ventoy-maintenance-report.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now ventoy-maintenance-report.timer
+```
+
+若需补齐 Windows WinPE 自动安装组件（`WinPE-WMI`、`WinPE-Scripting`、`WinPE-NetFX`、`WinPE-PowerShell`、`WinPE-StorageWMI`），须在装有 Microsoft Windows ADK 与 WinPE Add-on 的 Windows 主机上以管理员 PowerShell 5.1 运行 `deploy/inject-winpe-components.ps1` 生成新 ISO 副本（不覆盖原盘）。
+
 ## 验收记录
 
 “实机验收”按系统、手动/自动、Intel/AMD/VM、单盘/硬 RAID/软件 RAID1+LVM 保存操作员确认。登记实际 setup 版本，不能用新管理端版本冒充旧安装的验收版本。通过需确认首次硬盘启动、再次重启、SSH、带外登录、DHCP、内核/更新策略、分区和 setup 八项。

@@ -175,6 +175,16 @@ func (s *Server) auditRelease(w http.ResponseWriter, r *http.Request) {
 			resp[item.errKey] = ""
 		}
 	}
+	allEntriesOK := true
+	for _, row := range rows {
+		if row["passed"] != true {
+			allEntriesOK = false
+			break
+		}
+	}
+	resp["ok"] = allEntriesOK &&
+		resp["tools_deb_matches"] == true && resp["tools_deb_error"] == "" &&
+		resp["tools_rpm_matches"] == true && resp["tools_rpm_error"] == ""
 	respond(w, 200, resp)
 }
 

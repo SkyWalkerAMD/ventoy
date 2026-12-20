@@ -662,6 +662,31 @@ with patch.dict(client.SETTINGS, installer='autoinstall', auto_raid='no'):
     assert client.detect_auto_raid(pair_inv, {'disk_policy': 'single-or-console'})[0] == ''
     assert client.detect_auto_raid(imsm_inv, {'disk_policy': 'single-or-console'})[0] == ''
 
+# Reverse disagreement with empty server raid_status must show disagreement (never client's positive message).
+with patch.dict(client.SETTINGS, installer='autoinstall'), patch.object(client, 'prompt', side_effect=['2', 'yes']):
+    out = io.StringIO()
+    serial, conf, plan = client.choose(pair_inv, {'disk_policy': 'single-or-console', 'recommended_mode': '', 'recommended_disks': '', 'raid_status': ''}, out, 'ext4')
+    assert serial == 'PAIR-B' and plan is None and 'differed' in out.getvalue() and 'eligible' not in out.getvalue()
+
+# "2 smallest OS SSDs + N larger data disks" (>1.5x separation) auto-proposes OS pair in original order and lists untouched data disks.
+os_data_inv = dict(version=2, mac=mac, firmware='uefi', disks=[
+    dict(name='sda', serial='DATA-1', model='HDD-4T', size=4000000000000, blocked='', location='internal'),
+    dict(name='nvme0n1', serial='OS-A', model='SSD-480', size=480000000000, blocked='', location='internal'),
+    dict(name='sdb', serial='DATA-2', model='HDD-4T', size=4000000000000, blocked='', location='internal'),
+    dict(name='nvme1n1', serial='OS-B', model='SSD-500', size=500000000000, blocked='', location='internal'),
+    external,
+])
+with patch.dict(client.SETTINGS, installer='autoinstall'), patch.object(client, 'prompt', side_effect=['yes']):
+    out = io.StringIO()
+    serial, conf, plan = client.choose(os_data_inv, {'disk_policy': 'single-or-console', 'recommended_mode': 'raid1-lvm', 'recommended_disks': 'OS-A OS-B'}, out, 'ext4')
+    assert serial == 'OS-A' and conf == 'ERASE RAID1 OS-A OS-B'
+    assert plan == {'mode': 'raid1-lvm', 'disk_serials': ['OS-A', 'OS-B']}
+    assert 'Data disk(s) left untouched:' in out.getvalue() and 'DATA-1' in out.getvalue() and 'DATA-2' in out.getvalue()
+# Ambiguous 2x480G + 1x512G must NOT auto-propose.
+ambig_3 = copy.deepcopy(pair_inv)
+ambig_3['disks'].append(dict(name='sdc', serial='PAIR-C', model='SSD', size=512000000000, blocked='', location='internal'))
+assert client.detect_auto_raid(ambig_3, {'disk_policy': 'single-or-console'})[0] == ''
+
 # >10% capacity spread, 3 internal disks, unknown-location 3rd disk, and unassembled isw_raid_member
 # must NOT auto-propose software RAID1.
 assert client.detect_auto_raid(mismatch_pair, {'disk_policy': 'single-or-console'})[0] == ''

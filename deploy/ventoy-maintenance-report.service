@@ -1,0 +1,11 @@
+[Unit]
+Description=Ventoy Center storage usage report snapshot (no release deletion)
+After=local-fs.target
+ConditionPathExists=/var/lib/ventoy-center/config.json
+ConditionPathExists=/home/ventoy-center/releases
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/ventoy-center-ops/maintenance.py --config /var/lib/ventoy-center/config.json --releases /home/ventoy-center/releases --report
+StandardOutput=journal
+StandardError=journal

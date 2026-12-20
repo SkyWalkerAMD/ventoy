@@ -1,5 +1,14 @@
 # 开发记录
 
+## 0.3.0-alpha.82 — 2026-12-20
+
+- Extend automatic software RAID1 + LVM detection (`storage_plan.go`, `pxe-client.py`, `pxe-debian.sh`) to recognize unambiguous **"2 smallest OS SSDs + N much larger data disks"** topologies (`>= 3` internal physical disks where the 2 smallest disks are eligible, differ by `<= 10%`, and the 3rd smallest disk is strictly `> 1.5x` the larger OS disk: `d3 - d2 > d2 / 2`). Preserves original inventory order, explicitly lists untouched data disks on `tty9`, and continues requiring `yes` confirmation (with `m` to switch to manual menu). Ambiguous layouts (e.g., 3x480G or 2x480G + 1x512G) still fall back to the manual menu.
+- Fix the non-blocking empty-`raid_status` cosmetic fallback in `pxe-client.py` and `pxe-debian.sh` so a stale cached client facing an empty server rejection never retains a positive local eligibility message.
+- Add top-level `"ok"` boolean to `POST /api/operations/audit` (`operations.go`, `operations_test.go`).
+- Add `TestDebianEarlyCommandArgumentBudget` (`filesystem_test.go`) guarding both `preseed.cfg` and `pxe-preseed.cfg` `partman/early_command` lines (Debian 10–13, IPv6 + 2048-bit CA) under 120 KiB (`MAX_ARG_STRLEN` 128 KiB headroom).
+- Wire `TestBIOSRAIDInstallerFiles` and real kernel `IMSM_NO_PLATFORM=1` Intel IMSM RAID1 guard checks into GitHub Actions `storage-vm` (`ci.yml`, `validate_storage_vm.py`, `storage_vm_guest.sh`); align CI `setup-go` to `go-version: '1.27.x'`.
+- Add read-only weekly storage snapshot systemd units (`deploy/ventoy-maintenance-report.{service,timer}`) and a Windows PowerShell 5.1 ADK/DISM WinPE Optional Components injector helper (`deploy/inject-winpe-components.ps1`). Document intentional dual-disk Legacy BIOS `biosboot` Kickstart warning and deferred multi-volume IMSM container scope in `docs/deployment/pxe-menu.md` and `docs/operations.md`.
+
 ## 0.3.0-alpha.81 — 2026-12-20
 
 - Add automatic RAID status detection and confirmation-gated auto-proposal across all `single-or-console` Linux Server PXE entries (Ubuntu Server, EL7–10, Debian 10–13; all Ubuntu Desktop profiles including `ubuntu-26.04-desktop` excluded via `p.Desktop` / `auto_raid="no"`):

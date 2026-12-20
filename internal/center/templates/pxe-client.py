@@ -608,23 +608,32 @@ def detect_auto_raid(inv, info):
         return '', [], 'Unverified or unknown-location storage detected; select target manually.'
     if has_onboard_meta:
         return '', [], 'Onboard RAID metadata detected without a healthy logical volume; check BIOS RAID settings.'
-    if len(internal_phys) == 1:
+    if len(internal_phys) <= 1:
         return '', [], ''
-    if len(internal_phys) > 2:
-        return '', [], 'No onboard BIOS RAID detected (%d internal disks found; auto software RAID1 applies only to 2 matching disks).' % len(internal_phys)
-    if len(internal_phys) != 2:
-        return '', [], ''
-    d1, d2 = internal_phys[0], internal_phys[1]
+    skipped = []
+    if len(internal_phys) == 2:
+        d1, d2 = internal_phys[0], internal_phys[1]
+    else:
+        ordered = sorted(enumerate(internal_phys), key=lambda pair: (pair[1].get('size', 0), pair[0]))
+        s0, s1, s2 = ordered[0], ordered[1], ordered[2]
+        if (not similar_disk_capacity(s0[1].get('size', 0), s1[1].get('size', 0)) or
+                s2[1].get('size', 0) <= s1[1].get('size', 0) or
+                (s2[1].get('size', 0) - s1[1].get('size', 0)) <= (s1[1].get('size', 0) // 2)):
+            return '', [], 'No onboard BIOS RAID detected (%d internal disks found without a unique smallest OS pair; select target manually).' % len(internal_phys)
+        d1, d2 = (s0[1], s1[1]) if s0[0] < s1[0] else (s1[1], s0[1])
+        skipped = [item[1] for item in ordered[2:]]
     for d in (d1, d2):
         ms = d.get('serial', '')
         if (d.get('blocked', '') not in allowed or d.get('size', 0) < 120000000000 or
                 not re.match(r'^[A-Za-z0-9_.:/-]{1,120}$', ms) or ms.startswith('imsm:') or
                 serial_counts.get(ms, 0) != 1):
-            return '', [], 'No onboard BIOS RAID detected (2 internal disks are not both eligible for automatic software RAID1).'
+            return '', [], 'No onboard BIOS RAID detected (candidate OS pair is not eligible for automatic software RAID1).'
     if d1['serial'] == d2['serial']:
-        return '', [], 'No onboard BIOS RAID detected (2 internal disks lack distinct verified serials).'
-    if not similar_disk_capacity(d1['size'], d2['size']):
+        return '', [], 'No onboard BIOS RAID detected (candidate OS pair lacks distinct verified serials).'
+    if len(internal_phys) == 2 and not similar_disk_capacity(d1['size'], d2['size']):
         return '', [], 'No onboard BIOS RAID detected (2 internal disks differ in capacity by >10%; select manually or press r for RAID1 + LVM).'
+    if skipped:
+        return 'raid1-lvm', [d1, d2], 'No onboard BIOS RAID detected; 2 smallest matching OS disks eligible for software RAID1 + LVM (%d larger data disk(s) left untouched).' % len(skipped)
     return 'raid1-lvm', [d1, d2], 'No onboard BIOS RAID detected; 2 matching internal disks eligible for automatic software RAID1 + LVM.'
 
 def resolve_auto_raid(inv, info):
@@ -642,7 +651,7 @@ def resolve_auto_raid(inv, info):
             orig_mode = mode
             mode, disks = '', []
             if not srv_mode:
-                status = info.get('raid_status') or status or 'Controller and client RAID recommendation differed; select target manually.'
+                status = info.get('raid_status') or 'Controller and client RAID recommendation differed; select target manually.'
             elif not orig_mode and status:
                 pass
             else:
@@ -675,6 +684,10 @@ def confirm_auto_raid(inv, info, console, filesystem='ext4'):
             note = ('  [' + d['blocked'] + ']') if d.get('blocked') else ''
             print('Member: /dev/%s  %.1f GiB  %s  SERIAL=%s%s' % (
                 d['name'], d['size']/float(1024**3), d['model'], d['serial'], note), file=console)
+        selected_names = set(d['name'] for d in disks)
+        untouched = [d for d in inv['disks'] if d.get('kind', '') == '' and d.get('location') == 'internal' and d['name'] not in selected_names]
+        if untouched:
+            print('Data disk(s) left untouched: ' + ', '.join('/dev/%s (%.1f GiB, SERIAL=%s)' % (d['name'], d['size']/float(1024**3), d['serial']) for d in untouched), file=console)
         print(partition_preview(disks, filesystem, inv.get('firmware', 'uefi')), file=console)
         print('ALL DATA ON BOTH SELECTED DISKS WILL BE ERASED.\nRebuild: RAID1 mirror + LVM. Usable capacity is approximately the smaller disk.\nStorage spanning any unselected disk will stop this installation.', file=console)
         ask = 'Type yes to erase BOTH disks and install RAID1 + LVM, m for manual disk menu, or no / q to cancel. Attempt %d/3:'

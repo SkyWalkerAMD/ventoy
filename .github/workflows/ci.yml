@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with:
-          go-version: '1.25.x'
+          go-version: '1.27.x'
           cache: false
       - run: go vet ./...
       - run: go test ./...
@@ -82,7 +82,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with:
-          go-version: '1.25.x'
+          go-version: '1.27.x'
           cache: false
       - name: Verify setup and preload with the published E610 r4 archive
         env:
@@ -133,12 +133,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with:
-          go-version: '1.25.x'
+          go-version: '1.27.x'
           cache: false
-      - name: Render single-disk rebuild and RAID installation guards
+      - name: Render single-disk rebuild, RAID and BIOS IMSM RAID installation guards
         env:
           VENTOY_TEST_OUTPUT: ${{ runner.temp }}/storage-fixtures
-        run: go test -count=1 -run '^(TestSingleRebuildInstallerFiles|TestRAIDInstallerFiles)$' ./internal/center
+        run: go test -count=1 -run '^(TestSingleRebuildInstallerFiles|TestRAIDInstallerFiles|TestBIOSRAIDInstallerFiles)$' ./internal/center
       - name: Test storage guards in a networkless QEMU guest
         run: |
           sudo apt-get update -qq
@@ -161,7 +161,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with:
-          go-version: '1.25.x'
+          go-version: '1.27.x'
           cache: false
       - run: go test ./internal/center -run TestEveryProfileProducesInstallationBundle
         env:
@@ -223,7 +223,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with:
-          go-version: '1.25.x'
+          go-version: '1.27.x'
           cache: false
       - run: CGO_ENABLED=0 go build -trimpath -o dist/ventoy-center ./cmd/ventoy-center
       - name: Export native DEB/RPM setup packages for multi-distro offline install check

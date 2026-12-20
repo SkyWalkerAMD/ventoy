@@ -163,6 +163,42 @@ partx -d --nr 2 /dev/vdb
 udevadm settle
 [ ! -b /dev/vdb2 ]
 check unmounted-btrfs-missing-member deny single 'Unsupported storage metadata'
+# Exercise the rendered Intel IMSM BIOS RAID guard against a real kernel IMSM container + RAID1 volume.
+[ -f /qa/bios-raid.sh ]
+[ -x /qa/bin/mdmon ]
+if [ ! -e /sbin/mdmon ]; then mkdir -p /sbin; ln -s /qa/bin/mdmon /sbin/mdmon; fi
+partx -d /dev/vda 2>/dev/null || true
+partx -d /dev/vdb 2>/dev/null || true
+udevadm settle
+mdadm --zero-superblock /dev/vda1 /dev/vda2 /dev/vdb1 /dev/vdb2 2>/dev/null || true
+dd if=/dev/zero of=/dev/vda bs=1048576 count=4
+dd if=/dev/zero of=/dev/vdb bs=1048576 count=4
+dd if=/dev/zero of=/dev/vda bs=1048576 seek=$((131072 - 4)) count=4
+dd if=/dev/zero of=/dev/vdb bs=1048576 seek=$((131072 - 4)) count=4
+partx -u /dev/vda /dev/vdb 2>/dev/null || true
+udevadm settle
+mkdir -p /dev/md /run/mdadm
+IMSM_NO_PLATFORM=1 mdadm --create /dev/md/imsm0 -e imsm -n 2 /dev/vda /dev/vdb --run
+IMSM_NO_PLATFORM=1 mdadm --create /dev/md/Volume0 -l 1 -n 2 /dev/md/imsm0 --assume-clean --run
+udevadm settle
+imsm_vol=$(readlink -f /dev/md/Volume0)
+imsm_uuid=$(LC_ALL=C mdadm --detail --export "$imsm_vol" | sed -n 's/^MD_UUID=//p' | tr A-F a-f)
+[ -n "$imsm_uuid" ]
+sed "s/^vc_expected_vol=.*/vc_expected_vol='imsm:$imsm_uuid'/" /qa/bios-raid.sh > /qa/bios-raid-match.sh
+printf '%s\nvc_storage_prepare\n' "$(cat /qa/bios-raid-match.sh)" > /qa/bios-raid-prepare.sh
+# Unmodified fixture carries a synthetic UUID and must fail closed.
+check imsm-uuid-mismatch deny bios-raid 'missing or ambiguous'
+# Matching live kernel IMSM container + RAID1 volume must pass both preflight and post-claim prepare.
+check imsm-healthy-preflight allow bios-raid-match
+check imsm-healthy-prepare allow bios-raid-prepare
+# Mounted IMSM volume must be rejected.
+mkfs.ext4 -q "$imsm_vol"
+mount "$imsm_vol" /target
+check imsm-mounted-deny deny bios-raid-match 'Selected BIOS RAID volume is mounted'
+umount /target
+udevadm settle
+mdadm --stop "$imsm_vol"
+mdadm --stop /dev/md/imsm0
 echo "VC_STORAGE_VM_PASS $passed"
 trap - EXIT
 finish

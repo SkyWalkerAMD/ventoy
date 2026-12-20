@@ -223,6 +223,50 @@ func similarDiskCapacity(a, b int64) bool {
 	return hi-lo <= lo/10
 }
 
+// distinctOSPair detects the unambiguous "2 smallest OS SSDs + N much larger data
+// disks" topology. The 3rd smallest disk must be strictly > 1.5x the larger OS
+// disk (overflow-free: d3 - d2 > d2 / 2) so 3x identical disks never match.
+func distinctOSPair(internalPhys []PXEDisk) (d1, d2 PXEDisk, skipped []PXEDisk, ok bool) {
+	if len(internalPhys) < 3 {
+		return d1, d2, nil, false
+	}
+	type indexedDisk struct {
+		idx  int
+		disk PXEDisk
+	}
+	ordered := make([]indexedDisk, len(internalPhys))
+	for i, d := range internalPhys {
+		ordered[i] = indexedDisk{idx: i, disk: d}
+	}
+	slices.SortFunc(ordered, func(a, b indexedDisk) int {
+		if a.disk.Size != b.disk.Size {
+			if a.disk.Size < b.disk.Size {
+				return -1
+			}
+			return 1
+		}
+		return a.idx - b.idx
+	})
+	s0, s1, s2 := ordered[0], ordered[1], ordered[2]
+	if !similarDiskCapacity(s0.disk.Size, s1.disk.Size) {
+		return d1, d2, nil, false
+	}
+	if s2.disk.Size <= s1.disk.Size || s2.disk.Size-s1.disk.Size <= s1.disk.Size/2 {
+		return d1, d2, nil, false
+	}
+	// Preserve original inventory ordering for the recommended OS pair.
+	if s0.idx < s1.idx {
+		d1, d2 = s0.disk, s1.disk
+	} else {
+		d1, d2 = s1.disk, s0.disk
+	}
+	skipped = make([]PXEDisk, 0, len(ordered)-2)
+	for _, item := range ordered[2:] {
+		skipped = append(skipped, item.disk)
+	}
+	return d1, d2, skipped, true
+}
+
 // recommendedStoragePlan automatically detects onboard Intel IMSM BIOS RAID vs
 // bare internal disks and returns an advisory plan that still requires explicit
 // operator yes confirmation on tty9 (never silent auto-erase).
@@ -303,27 +347,39 @@ func recommendedStoragePlan(inv PXEInventory, p Profile, policy string) (*Storag
 	if len(internalPhys) == 1 {
 		return nil, ""
 	}
-	if len(internalPhys) > 2 {
-		return nil, fmt.Sprintf("No onboard BIOS RAID detected (%d internal disks found; auto software RAID1 applies only to 2 matching disks).", len(internalPhys))
-	}
-	if len(internalPhys) != 2 {
+	if len(internalPhys) == 0 {
 		return nil, ""
 	}
-	d1, d2 := internalPhys[0], internalPhys[1]
+	var d1, d2 PXEDisk
+	var dataDiskCount int
+	if len(internalPhys) == 2 {
+		d1, d2 = internalPhys[0], internalPhys[1]
+	} else {
+		var skipped []PXEDisk
+		var ok bool
+		d1, d2, skipped, ok = distinctOSPair(internalPhys)
+		if !ok {
+			return nil, fmt.Sprintf("No onboard BIOS RAID detected (%d internal disks found without a unique smallest OS pair; select target manually).", len(internalPhys))
+		}
+		dataDiskCount = len(skipped)
+	}
 	if d1.Serial == "" || d2.Serial == "" || d1.Serial == d2.Serial ||
 		strings.HasPrefix(d1.Serial, "imsm:") || strings.HasPrefix(d2.Serial, "imsm:") ||
 		serialCount[d1.Serial] != 1 || serialCount[d2.Serial] != 1 {
-		return nil, "No onboard BIOS RAID detected (2 internal disks lack distinct verified serials)."
+		return nil, "No onboard BIOS RAID detected (candidate OS pair lacks distinct verified serials)."
 	}
 	plan := &StoragePlan{
 		Mode:        storageRAID1LVM,
 		DiskSerials: []string{d1.Serial, d2.Serial},
 	}
 	if err := validateStoragePlan(plan, inv.Disks); err != nil {
-		return nil, "No onboard BIOS RAID detected (2 internal disks are not both eligible for automatic software RAID1)."
+		return nil, "No onboard BIOS RAID detected (candidate OS pair is not eligible for automatic software RAID1)."
 	}
-	if !similarDiskCapacity(d1.Size, d2.Size) {
+	if len(internalPhys) == 2 && !similarDiskCapacity(d1.Size, d2.Size) {
 		return nil, "No onboard BIOS RAID detected (2 internal disks differ in capacity by >10%; select manually or press r for RAID1 + LVM)."
+	}
+	if dataDiskCount > 0 {
+		return plan, fmt.Sprintf("No onboard BIOS RAID detected; 2 smallest matching OS disks eligible for software RAID1 + LVM (%d larger data disk(s) left untouched).", dataDiskCount)
 	}
 	return plan, "No onboard BIOS RAID detected; 2 matching internal disks eligible for automatic software RAID1 + LVM."
 }

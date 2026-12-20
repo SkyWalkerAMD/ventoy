@@ -44,6 +44,86 @@ func TestDebianLateCommandArgumentBudget(t *testing.T) {
 	}
 }
 
+func TestDebianEarlyCommandArgumentBudget(t *testing.T) {
+	// Keep both job preseed.cfg and PXE pxe-preseed.cfg partman/early_command
+	// lines safely below Linux's 128 KiB MAX_ARG_STRLEN (debconf logger/exec).
+	ca := strings.Repeat("certificate-fixture\n", 140)
+	for _, profileID := range []string{"debian-10", "debian-11", "debian-12", "debian-13"} {
+		p, err := pxeProfile(profileID)
+		if err != nil {
+			t.Fatal(profileID, err)
+		}
+		s := &Server{
+			config: Config{
+				PublicURL:  "https://controller.invalid",
+				PXEIPv6URL: "https://[2001:db8::2]:26080",
+			},
+			ca: []byte(ca),
+		}
+		hash := "$6$test$" + strings.Repeat("a", 86)
+		j := PrivateJob{
+			Job:     Job{ID: strings.Repeat("a", 24), OS: "debian", Profile: profileID, PXEEntryID: "test", Machine: Machine{Name: "QA-EARLY", MAC: "52:54:00:25:01:02", DiskSerial: "imsm:1a2b3c4d:5e6f7081:92a3b4c5:d6e7f809", Firmware: "uefi"}},
+			Request: JobRequest{Username: "user", PasswordHash: hash, RootPasswordHash: hash, Filesystem: "ext4", StoragePlan: &StoragePlan{Mode: storageBIOSRAIDIMSM, DiskSerials: []string{"imsm:1a2b3c4d:5e6f7081:92a3b4c5:d6e7f809", "QA-FIRST", "QA-SECOND"}}},
+			Token:   strings.Repeat("b", 64),
+		}
+		files, err := s.renderFiles(j)
+		if err != nil {
+			t.Fatal(profileID, err)
+		}
+		foundPreseed := false
+		for _, line := range strings.Split(strings.ReplaceAll(files["preseed.cfg"], "\\\n", " "), "\n") {
+			if strings.HasPrefix(line, "d-i partman/early_command string ") {
+				foundPreseed = true
+				t.Logf("%s preseed.cfg early_command: %d bytes (%.1f%% of 128 KiB)", profileID, len(line), float64(len(line))*100/float64(128*1024))
+				if len(line) >= 120*1024 {
+					t.Fatalf("%s preseed.cfg early_command too large: %d bytes", profileID, len(line))
+				}
+			}
+		}
+		if !foundPreseed {
+			t.Fatalf("%s missing partman/early_command in preseed.cfg", profileID)
+		}
+
+		preview, err := render("storage-preview.sh", renderData{Target: p, PXEMenu: true})
+		if err != nil {
+			t.Fatal(profileID, err)
+		}
+		d := renderData{
+			Target:         p,
+			PXEMenu:        true,
+			PXEISO:         profileID + "-amd64-DVD-1.iso",
+			OfflineMedia:   true,
+			StoragePreview: preview,
+			Base:           "https://controller.invalid/pxe/" + strings.Repeat("e", 24),
+			PXEBase6:       "https://[2001:db8::2]:26080/pxe/" + strings.Repeat("e", 24),
+			CA:             ca,
+		}
+		d.Token = strings.Repeat("t", 64)
+		client, err := render("pxe-debian.sh", d)
+		if err != nil {
+			t.Fatal(profileID, err)
+		}
+		d.PXECommand = client
+		pxePreseed, err := render("pxe-preseed.cfg", d)
+		if err != nil {
+			t.Fatal(profileID, err)
+		}
+		found := false
+		for _, line := range strings.Split(strings.ReplaceAll(pxePreseed, "\\\n", " "), "\n") {
+			if strings.HasPrefix(line, "d-i partman/early_command string ") {
+				found = true
+				t.Logf("%s pxe-preseed.cfg early_command: %d bytes (%.1f%% of 128 KiB)", profileID, len(line), float64(len(line))*100/float64(128*1024))
+				if len(line) >= 120*1024 {
+					t.Fatalf("%s pxe-preseed.cfg early_command too large: %d bytes", profileID, len(line))
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("%s missing partman/early_command in pxe-preseed.cfg", profileID)
+		}
+	}
+}
+
 func TestPXEFilesystemSelection(t *testing.T) {
 	for _, fs := range []string{"", "ext4", "xfs"} {
 		t.Run("selected-"+fs, func(t *testing.T) {

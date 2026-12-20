@@ -1,5 +1,12 @@
 # Ventoy Center 当前进度
 
+## 2026-12-20 · alpha.82 待发布校验
+
+- **2+N 系统盘自动软 RAID1 识别（Go / Python / Debian 三端对称）**：扩展 `storage_plan.go`、`pxe-client.py`、`pxe-debian.sh`，支持 ≥ 3 块内置物理盘中"最小 2 块 OS 盘（合格、容量差 ≤ 10%）+ 其余容量明显更大（`d3 - d2 > d2 / 2`，严格 > 1.5×）的数据盘"场景自动推荐 `raid1-lvm`，保留原始盘序、`tty9` 明确列出保持不变的数据盘，并继续强制 `yes` 确认（`m` 切回手动菜单）；`3×480G`、`2×480G+512G` 等模糊拓扑仍回退手动菜单。同时修复 `pxe-client.py` 与 `pxe-debian.sh` 中空 `raid_status` 不一致回退时的正向提示残留。
+- **审计接口与安装器预算守卫**：`POST /api/operations/audit` 新增顶层布尔字段 `"ok"`；新增 `TestDebianEarlyCommandArgumentBudget` 守护 Debian 10–13 `preseed.cfg` 与 `pxe-preseed.cfg` 的 `partman/early_command` 行长度（含 IPv6 与 2048-bit CA）低于 120 KiB（Linux `MAX_ARG_STRLEN` 128 KiB 余量）。
+- **CI / 存储虚拟机 / 运维辅助**：`.github/workflows/ci.yml` 全部 4 个 job 统一升级 `go-version: '1.27.x'`（`go.mod` 保持 `go 1.25.0`），并在 `storage-vm` 中接入 `TestBIOSRAIDInstallerFiles` 与真实内核 `IMSM_NO_PLATFORM=1` Intel IMSM RAID1 守卫实测；新增只读每周存储快照 systemd 单元 `deploy/ventoy-maintenance-report.{service,timer}`（不删发布）与 Windows PowerShell 5.1 ADK/DISM WinPE 注入脚本 `deploy/inject-winpe-components.ps1`；补充双盘 Legacy BIOS `biosboot` Kickstart 预期警告与多卷 IMSM 容器暂缓说明。
+- **验证与红队审计**：Rocky Linux 9.8 隔离环境已通过 `go vet ./...`、`go test -race -count=1 ./...`（104.5s）、`TestDebianEarlyCommandArgumentBudget`（最重 `debian-12/13 pxe-preseed.cfg` 78,512 B = 59.9%）、`sh -n scripts/storage_vm_guest.sh` 与 `extract_bios_raid_guard()`（23,285 B）、全部 15 项官方 Python 验证器（含 `validate_operations.py` 52/52）、4/4 变异验证与 Windows PowerShell 5.1 AST 语法检查；两轮独立只读红队审计清零 `inject-winpe-components.ps1` 3 处 P1 及若干 P2，二轮零 P0/P1。待部署 `192.168.1.2`（含 Go 1.27.2 迁移 `/usr/local/go` 与启用每周只读快照定时器）并推送 GitHub 后检查 `storage-vm` CI。
+
 ## 2026-12-20 · alpha.81 已发布
 
 生产中心 `192.168.1.2` 已更新至 `0.3.0-alpha.81`（发布提交 [`6dcf9e0`](https://github.com/SkyWalkerAMD/ventoy/commit/6dcf9e09febf61d0fb21ae8248e736d1ea55975b)，发布名 `alpha81-auto-raid-20261220`）。`ventoy-center.service` 与 `iventoy.service` 均为 `active`，`/healthz` 返回 `200 {"status":"ok","version":"0.3.0-alpha.81"}`，54/54 个启用 PXE 入口全部通过原生绑定复核、`POST /api/operations/audit` 及磁盘注入归档逐字节核验（21 份 `.deb` + 33 份 `.rpm`，权限 `0600`，零 `.run`；线上已核对 Ubuntu Server 22.04 `auto_raid=yes` / `bios_raid=yes`、Ubuntu Desktop 26.04 `auto_raid=no`、Rocky 9 `auto_raid=yes`、Debian 12 含 `propose_auto_raid` 与 `ar_accepted=yes`），`/api/linux-manual-setup?format=run` 返回 `400`，回滚至 `0.3.0-alpha.80` 只读预检已验证就绪。运行中的 `ventoy-center` 摘要为 `aceac20f63cbeaf643b6c545d82b6fdef8b7030cc8dece8d9ce6a9c9fbeadad4`（`16,335,782` 字节）；线上接口与中心 `tools/` 目录一致：

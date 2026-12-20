@@ -472,13 +472,28 @@ func TestRecommendedStoragePlanAndDiscover(t *testing.T) {
 		{"size-mismatch-480g-vs-960g", barePair(480*gb, 960*gb, "", ""), ">10%"},
 		{"unassembled-isw-raid", barePair(480*gb, 480*gb, "Unsupported storage metadata: isw_raid_member", "Unsupported storage metadata: isw_raid_member"), "Onboard RAID metadata"},
 		{"ddf-raid", barePair(480*gb, 480*gb, "Unsupported storage metadata: ddf_raid_member", ""), "Onboard RAID metadata"},
-		{"mounted-disk", barePair(480*gb, 480*gb, "Mounted disk", ""), "not both eligible"},
-		{"small-disk", barePair(100*gb, 100*gb, "", ""), "not both eligible"},
+		{"mounted-disk", barePair(480*gb, 480*gb, "Mounted disk", ""), "not eligible"},
+		{"small-disk", barePair(100*gb, 100*gb, "", ""), "not eligible"},
 		{"three-internal-disks", func() PXEInventory {
 			i := barePair(480*gb, 480*gb, "", "")
 			i.Disks = append(i.Disks, PXEDisk{Name: "nvme0n1", Serial: "DISK-C", Size: 480 * gb, Location: "internal"})
 			return i
-		}(), "only to 2 matching disks"},
+		}(), "without a unique smallest OS pair"},
+		{"two-480g-plus-512g-ambiguous", func() PXEInventory {
+			i := barePair(480*gb, 480*gb, "", "")
+			i.Disks = append(i.Disks, PXEDisk{Name: "sdc", Serial: "DISK-C", Size: 512 * gb, Location: "internal"})
+			return i
+		}(), "without a unique smallest OS pair"},
+		{"two-480g-plus-exact-1.5x-720g", func() PXEInventory {
+			i := barePair(480*gb, 480*gb, "", "")
+			i.Disks = append(i.Disks, PXEDisk{Name: "sdc", Serial: "DISK-C", Size: 720 * gb, Location: "internal"})
+			return i
+		}(), "without a unique smallest OS pair"},
+		{"os-pair-with-mounted-member", func() PXEInventory {
+			i := barePair(480*gb, 480*gb, "Mounted disk", "")
+			i.Disks = append(i.Disks, PXEDisk{Name: "sdd", Serial: "DATA-1", Size: 4000 * gb, Location: "internal"})
+			return i
+		}(), "not eligible"},
 		{"unknown-location-third-disk", func() PXEInventory {
 			i := barePair(480*gb, 480*gb, "", "")
 			i.Disks = append(i.Disks, PXEDisk{Name: "sdd", Serial: "ISCSI-D", Size: 480 * gb, Location: "unknown"})
@@ -502,6 +517,49 @@ func TestRecommendedStoragePlanAndDiscover(t *testing.T) {
 			}
 			if tc.wantStatus != "" && !strings.Contains(status, tc.wantStatus) {
 				t.Fatalf("%s status=%q, want substring %q", tc.name, status, tc.wantStatus)
+			}
+		})
+	}
+
+	// 3b. "2 smallest OS SSDs + N larger data disks" (> 1.5x separation) auto-proposes the OS pair
+	// while preserving original inventory order and leaving all larger data disks untouched.
+	for _, tc := range []struct {
+		name      string
+		disks     []PXEDisk
+		wantPair  string
+		wantCount string
+	}{
+		{
+			name: "2x480g-plus-4x4tb",
+			disks: []PXEDisk{
+				{Name: "sda", Serial: "DATA-1", Size: 4000 * gb, Location: "internal"},
+				{Name: "sdb", Serial: "DATA-2", Size: 4000 * gb, Location: "internal"},
+				{Name: "nvme0n1", Serial: "OS-1", Size: 480 * gb, Location: "internal"},
+				{Name: "nvme1n1", Serial: "OS-2", Size: 500 * gb, Location: "internal"},
+				{Name: "sdc", Serial: "DATA-3", Size: 4000 * gb, Location: "internal"},
+			},
+			wantPair:  "OS-1 OS-2",
+			wantCount: "3 larger data disk(s) left untouched",
+		},
+		{
+			name: "2x480g-plus-720g-plus-1byte",
+			disks: []PXEDisk{
+				{Name: "sda", Serial: "OS-1", Size: 480 * gb, Location: "internal"},
+				{Name: "sdb", Serial: "DATA-1", Size: 720*gb + 1, Location: "internal"},
+				{Name: "sdc", Serial: "OS-2", Size: 480 * gb, Location: "internal"},
+			},
+			wantPair:  "OS-1 OS-2",
+			wantCount: "1 larger data disk(s) left untouched",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inv := PXEInventory{Version: pxeInventoryVersion, MAC: "52:54:00:44:55:77", Firmware: "uefi", Disks: tc.disks}
+			plan, status := recommendedStoragePlan(inv, u22, pxeLocalSelection)
+			if plan == nil || plan.Mode != storageRAID1LVM || strings.Join(plan.DiskSerials, " ") != tc.wantPair {
+				t.Fatalf("%s: got plan=%+v status=%q, want %s", tc.name, plan, status, tc.wantPair)
+			}
+			if !strings.Contains(status, tc.wantCount) {
+				t.Fatalf("%s: status=%q missing %q", tc.name, status, tc.wantCount)
 			}
 		})
 	}

@@ -98,9 +98,10 @@ Ubuntu 安装器发生致命错误时，使用本次任务专属凭据回报 `fa
 
 - **检测到健康板载 Intel IMSM BIOS RAID 单卷（且无额外内置物理盘、无未知位置磁盘）**：直接在 `tty9` 展示识别结果、逻辑卷与全部底层成员盘序列号及分区预览；输入 `yes` 保留板载 RAID 元数据直接安装，无需手动输盘号。
 - **未检测到板载 RAID，且恰好存在 2 块合格内置物理盘（均 ≥ 120 GB、序列号唯一且非 `imsm:`、无挂载/只读/板载 RAID/ZFS/btrfs 等不安全元数据、容量相差 ≤ 10% 即 `hi - lo <= lo / 10`，兼容 480 GB vs 500/512 GB、960 GB vs 1 TB）**：直接在 `tty9` 推荐双盘软 **RAID1 + LVM** 并展示两盘型号、序列号与分区预览；输入 `yes` 直接创建双盘软 RAID1 + LVM 安装（无需手动输入 `r` 与 `1 2`），输入 `m` 切回手动选盘菜单。
+- **未检测到板载 RAID，且为“2 块最小同规格系统盘 + N 块明显更大（> 1.5×）数据盘”**（例如 2×480/500 GB 系统 SSD + 3×4 TB 数据盘，且第 3 小盘满足 `d3 - d2 > d2 / 2`）：按原始枚举顺序推荐这 2 块最小系统盘做双盘软 **RAID1 + LVM**，在 `tty9` 明确列出 `Data disk(s) left untouched`；输入 `yes` 后仅擦除该系统盘对，其余数据盘完全不动；输入 `m` 可切回手动选盘菜单。
 - **单块可用内置盘（含独立硬件 RAID 卡呈现的单逻辑卷）**：继续沿用原单盘自动安装规则，不叠加软 RAID。
 - **以下场景不自动推荐，自动输出明确 `RAID Status` 原因并进入完整手动 `tty9` 菜单**：
-  - 检测到 ≥ 3 块内置物理盘（防止误清数据盘）；
+  - 检测到 ≥ 3 块内置物理盘且不存在与其余盘严格分离（`> 1.5×`）的唯一最小系统盘对（如 3×480 GB 或 2×480 GB + 1×512 GB）；
   - 2 块内置盘容量差距超过 10%（如 480 GB + 960 GB / 4 TB）；
   - 板载 RAID 卷旁边还有额外内置盘、多卷/降级/异常 IMSM、或仅检测到未组装的 `isw_raid_member` / `ddf_raid_member` 元数据（含同时存在活动 swap 的情况，元数据优先级高于 `Active swap`）；
   - 存在位置不明（`unknown`）的磁盘、外置盘与内置盘序列号冲突、Ubuntu 20.04 / Legacy BIOS 下的 IMSM 卷，或服务端与客户端推荐结果不一致（双端不一致自动 fail-safe 回退手动菜单）。
@@ -117,7 +118,7 @@ Ubuntu 安装器发生致命错误时，使用本次任务专属凭据回报 `fa
   - **CentOS / Rocky / AlmaLinux / RHEL 7–10**：支持 **UEFI 与 Legacy BIOS**（Anaconda `ignoredisk --only-use=<md>,<members>` + `clearpart`/`bootloader`/`part` 限定于 `<md>`）。
   - **Debian 10–13**：支持 **UEFI 与 Legacy BIOS**（d-i 缺失 IMSM 时按需加载 `mdadm-udeb` 执行 `mdadm --assemble --scan`，并强制 `partman-md/device_remove_md boolean false` 保护阵列）。
   - **严格拒绝**：仅支持单容器单逻辑卷（容器成员与逻辑卷成员 1:1 严格一致）的 `raid0` / `raid1` / `raid5` / `raid10` 且容量 >= 120 GB；多逻辑卷容器、含额外热备盘容器、降级或非活动阵列、外置/只读/已挂载或含活动 swap 的成员盘、以及嵌套 MD/btrfs 或跨盘旧 LVM 均 fail-closed 停止。
-- **验收边界**：模板渲染、Curtin JSON Schema（Ubuntu 22.04 / 24.04 / 26.04 原版 ISO）、Kickstart 解析、Debian 原生客户端、安装前保护与安装后校验及变异测试已自动化验证；物理机板载 Intel IMSM BIOS RAID 实装与硬盘重启仍待实机验收。
+- **验收边界**：模板渲染、Curtin JSON Schema（Ubuntu 22.04 / 24.04 / 26.04 原版 ISO）、Kickstart 解析（注：双盘 Legacy BIOS `raid-kickstart.sh` 故意在两盘各建一个 `biosboot` 分区以实现双盘引导冗余，`pykickstart` 输出的重复挂载点警告属预期现象）、Debian 原生客户端与 `early_command` 参数体积预算（`TestDebianEarlyCommandArgumentBudget`）、安装前保护与安装后校验及变异测试已自动化验证；`bios-raid-guard.sh` 已纳入 GitHub Actions `storage-vm` QEMU 访客验证（使用 `IMSM_NO_PLATFORM=1`）；物理机板载 Intel IMSM BIOS RAID 实装与硬盘重启仍待实机验收。多逻辑卷/含热备盘 IMSM 容器因存在误触同容器数据卷风险，仍保持 fail-closed 拒绝，待有真实多卷测试环境后单独立项。
 
 ## 磁盘未识别或发现旧存储
 

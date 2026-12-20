@@ -191,7 +191,7 @@ func TestSetupReleaseCapabilityAndAudit(t *testing.T) {
 	if _, hasLegacy := a["tools_setup_matches"]; hasLegacy {
 		t.Fatal("retired tools_setup_matches must not appear in audit response", a)
 	}
-	if a["tools_deb_matches"] != true || a["tools_rpm_matches"] != true || a["entries"].([]any)[0].(map[string]any)["passed"] != true {
+	if a["ok"] != true || a["tools_deb_matches"] != true || a["tools_rpm_matches"] != true || a["entries"].([]any)[0].(map[string]any)["passed"] != true {
 		t.Fatal(a)
 	}
 	source := filepath.Join(s.config.ISODir, e.ISO)
@@ -218,18 +218,19 @@ func TestSetupReleaseCapabilityAndAudit(t *testing.T) {
 	if err := os.Chtimes(source, e.Preparation.SourceModified, e.Preparation.SourceModified); err != nil {
 		t.Fatal(err)
 	}
-	if audit()["entries"].([]any)[0].(map[string]any)["passed"] != true {
+	if audit()["ok"] != true || audit()["entries"].([]any)[0].(map[string]any)["passed"] != true {
 		t.Fatal("restoring the verified ISO did not restore audit status")
 	}
 	if err := os.Remove(filepath.Join(s.config.SoftwareDir, "ventoy-linux-setup.deb")); err != nil {
 		t.Fatal(err)
 	}
 	missing := audit()
-	if missing["tools_deb_matches"] != false || missing["tools_deb_error"] == "" || missing["tools_rpm_matches"] != true {
+	if missing["ok"] != false || missing["tools_deb_matches"] != false || missing["tools_deb_error"] == "" || missing["tools_rpm_matches"] != true {
 		t.Fatal("missing/unreadable deb setup must be distinguished from a checksum mismatch", missing)
 	}
 	os.WriteFile(filepath.Join(s.config.IVentoyRoot, e.Preparation.ScriptPath), []byte("tampered"), 0600)
-	if audit()["entries"].([]any)[0].(map[string]any)["passed"] != false {
+	tampered := audit()
+	if tampered["ok"] != false || tampered["entries"].([]any)[0].(map[string]any)["passed"] != false {
 		t.Fatal("tampered entry accepted")
 	}
 }
