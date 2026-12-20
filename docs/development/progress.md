@@ -1,5 +1,10 @@
 # Ventoy Center 当前进度
 
+## 2026-12-20 · alpha.81 待发布校验
+
+- **自动识别 RAID 状态与软 RAID1 自动推荐（1A + 2A + 3A + 4A）**：在 `single-or-console` 策略下对所有 Linux Server 自动入口（Ubuntu Server、EL7–10、Debian 10–13；全部 Ubuntu Desktop 含 `ubuntu-26.04-desktop` 通过 `p.Desktop` / `auto_raid="no"` 排除）启用服务端 `/discover` 与 Python / Debian PXE 客户端双端协同识别。检测到健康单卷 Intel IMSM 板载 RAID（无额外内置盘、无 `unknown` 盘）自动推荐 `bios-raid-imsm`；未做板载 RAID 且恰好 2 块合格内置物理盘（≥ 120 GB、全局唯一序列号、容量差 ≤ 10% 即 `hi - lo <= lo / 10`、无 `isw_raid_member`/`ddf_raid_member` 等不安全元数据）自动推荐双盘软 `raid1-lvm`；单块内置盘（含硬 RAID 单卷）沿用原单盘规则。`tty9` 直接展示状态、成员型号/序列号与分区预览，始终要求 `yes` 确认（`m` 切回手动菜单，`no`/`q`/空回车不擦盘），双端不一致自动 fail-safe 回退手动菜单，`state.json` 零改动以保持与 `alpha.80` 完整回滚兼容。
+- **验证与独立红队审计**：Rocky Linux 9.8 隔离环境通过 `go vet`、`go test -race -count=1 ./...`、全部 15 项官方 Python 验证器（含 `validate_pxe_debian.py` 4×75 场景）、以及 4 项新增守卫变异验证（Go/Python/Debian 10% 容量边界 + `isw_raid_member` 排除）；两轮独立只读红队审计首轮 2 P1（`Active swap` 遮蔽 `isw_raid_member`、`ubuntu-26.04-desktop` 排除）+ 3 P2 全部清零，二轮零新增 P0/P1。物理机实装与重启验收仍为 `pending`。
+
 ## 2026-12-17 · alpha.80 已发布
 
 生产中心 `192.168.1.2` 已更新至 `0.3.0-alpha.80`（发布提交 [`3da7cfc`](https://github.com/SkyWalkerAMD/ventoy/commit/3da7cfc5271a88783678a9b4a71e77629adc9bd6)，发布名 `alpha80-bios-raid-20261217`）。`ventoy-center.service` 与 `iventoy.service` 均为 `active`，`/healthz` 返回 `200 {"status":"ok","version":"0.3.0-alpha.80"}`，54/54 个启用 PXE 入口全部通过原生绑定复核、`/api/operations/audit` 及磁盘注入归档逐字节核验（21 份 `.deb` + 33 份 `.rpm`，权限 `0600`，零 `.run`；线上已核对 Ubuntu 22.04 `bios_raid=yes` 且 `manual-ubuntu-policy.py` 无镜像源覆写、Ubuntu 20.04 `bios_raid=no`、Rocky 9 `bios_raid=yes`、Debian 12 含 `bios-raid-imsm` 与 `have_imsm`），`/api/linux-manual-setup?format=run` 返回 `400`，回滚至 `0.3.0-alpha.79` 只读预检已验证就绪。运行中的 `ventoy-center` 摘要为 `7371dd355a590b41443f7f2a4acaa57d1b2b8f35a31f523365cbb4f1f9165c6a`（`16,304,864` 字节）；线上接口与中心 `tools/` 目录一致：

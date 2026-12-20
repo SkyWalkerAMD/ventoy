@@ -231,6 +231,16 @@ with patch.object(client, "output", side_effect=fake_output), patch.object(clien
             return mounts if 'MOUNTPOINT' in args else fake_output(args)
         with patch.object(client, 'output', side_effect=with_swap):
             assert client.inventory(mac)['disks'][0]['blocked'] == reason
+    # Unsupported onboard RAID metadata must take precedence over Active swap so
+    # an unassembled isw_raid_member disk with swap is never misclassified as bare.
+    def isw_with_swap(args):
+        if 'MOUNTPOINT' in args:
+            return '[SWAP]'
+        if 'storage-probe' in args:
+            return 'isw_raid_member'
+        return fake_output(args)
+    with patch.object(client, 'output', side_effect=isw_with_swap):
+        assert client.inventory(mac)['disks'][0]['blocked'] == 'Unsupported storage metadata: isw_raid_member'
 
     # Real RHEL 9 installer inventory contains zram0 TYPE=disk. Ignore only
     # verified RAM-backed nodes; an NBD or an unrecognized disk still blocks
@@ -564,23 +574,30 @@ except RuntimeError:
 else:
     raise AssertionError('BIOS RAID volume auto-selected under single-internal')
 
-with patch.dict(client.SETTINGS, installer='autoinstall'), patch.object(client, 'prompt', side_effect=['1', 'yes']):
+with patch.dict(client.SETTINGS, installer='autoinstall', bios_raid='yes', auto_raid='yes'), patch.object(client, 'prompt', side_effect=['yes']):
     out = io.StringIO()
-    serial, conf, plan = client.choose(imsm_inv, {'disk_policy': 'single-or-console'}, out, 'ext4')
+    serial, conf, plan = client.choose(imsm_inv, {'disk_policy': 'single-or-console', 'recommended_mode': 'bios-raid-imsm', 'recommended_disks': 'imsm:' + imsm_uuid + ' MEMBER-A MEMBER-B'}, out, 'ext4')
     assert serial == 'imsm:' + imsm_uuid
     assert conf == 'ERASE BIOSRAID imsm:' + imsm_uuid + ' MEMBER-A MEMBER-B'
     assert plan == {'mode': 'bios-raid-imsm', 'disk_serials': ['imsm:' + imsm_uuid, 'MEMBER-A', 'MEMBER-B']}
-    assert 'IMSM metadata preserved' in out.getvalue()
+    assert 'Onboard Intel IMSM BIOS RAID detected' in out.getvalue() and 'IMSM metadata preserved' in out.getvalue()
 
-# Ubuntu autoinstall must reject Legacy BIOS for BIOS IMSM RAID; Kickstart allows BIOS.
-with patch.dict(client.SETTINGS, installer='autoinstall'), patch.object(client, 'prompt', side_effect=['1', '1', '1']):
+# Operator can press m at the auto-proposed BIOS RAID prompt to enter the manual disk menu.
+with patch.dict(client.SETTINGS, installer='autoinstall', bios_raid='yes'), patch.object(client, 'prompt', side_effect=['m', '1', 'yes']):
+    out = io.StringIO()
+    serial, conf, plan = client.choose(imsm_inv, {'disk_policy': 'single-or-console'}, out, 'ext4')
+    assert plan == {'mode': 'bios-raid-imsm', 'disk_serials': ['imsm:' + imsm_uuid, 'MEMBER-A', 'MEMBER-B']}
+    assert 'Switching to manual disk selection menu' in out.getvalue()
+
+# Ubuntu autoinstall must reject Legacy BIOS for BIOS IMSM RAID; Kickstart allows BIOS (auto-proposed).
+with patch.dict(client.SETTINGS, installer='autoinstall', bios_raid='yes'), patch.object(client, 'prompt', side_effect=['1', '1', '1']):
     try:
         client.choose(dict(imsm_inv, firmware='bios'), {'disk_policy': 'single-or-console'}, io.StringIO(), 'ext4')
     except RuntimeError:
         pass
     else:
         raise AssertionError('Ubuntu autoinstall accepted Legacy BIOS IMSM RAID')
-with patch.dict(client.SETTINGS, installer='kickstart'), patch.object(client, 'prompt', side_effect=['1', 'yes']):
+with patch.dict(client.SETTINGS, installer='kickstart', bios_raid='yes'), patch.object(client, 'prompt', side_effect=['yes']):
     serial, conf, plan = client.choose(dict(imsm_inv, firmware='bios'), {'disk_policy': 'single-or-console'}, io.StringIO(), 'xfs')
     assert plan['mode'] == 'bios-raid-imsm'
 
@@ -592,13 +609,92 @@ with patch.object(client, 'prompt', side_effect=['1 2'] * 3):
         pass
     else:
         raise AssertionError('BIOS RAID volume accepted in software RAID1 mode')
-with patch.dict(client.SETTINGS, installer='autoinstall'), patch.object(client, 'prompt', side_effect=['2', '3', '4']):
+with patch.dict(client.SETTINGS, installer='autoinstall', bios_raid='yes'), patch.object(client, 'prompt', side_effect=['m', '2', '3', '4']):
     try:
         client.choose(imsm_inv, {'disk_policy': 'single-or-console'}, io.StringIO())
     except RuntimeError:
         pass
     else:
         raise AssertionError('isw_raid_member physical disk accepted for direct install')
+
+# Auto-detection of software RAID1 + LVM when no onboard BIOS RAID exists:
+# 2 matching internal disks (<= 10% capacity spread) auto-propose RAID1 + LVM with yes/m/no/q.
+pair_inv = dict(version=2, mac=mac, firmware='uefi', disks=[
+    dict(name='sda', serial='PAIR-A', model='SSD-480', size=480000000000, blocked='', location='internal'),
+    dict(name='sdb', serial='PAIR-B', model='SSD-500', size=500000000000, blocked='', location='internal'),
+    external,
+])
+with patch.dict(client.SETTINGS, installer='autoinstall'), patch.object(client, 'prompt', side_effect=['yes']):
+    out = io.StringIO()
+    serial, conf, plan = client.choose(pair_inv, {'disk_policy': 'single-or-console', 'recommended_mode': 'raid1-lvm', 'recommended_disks': 'PAIR-A PAIR-B'}, out, 'ext4')
+    assert serial == 'PAIR-A' and conf == 'ERASE RAID1 PAIR-A PAIR-B'
+    assert plan == {'mode': 'raid1-lvm', 'disk_serials': ['PAIR-A', 'PAIR-B']}
+    assert 'Software RAID1 mirror + LVM' in out.getvalue()
+
+# Pressing m at the auto-proposed software RAID1 prompt drops cleanly into the manual disk menu.
+with patch.dict(client.SETTINGS, installer='autoinstall'), patch.object(client, 'prompt', side_effect=['m', '2', 'yes']):
+    serial, conf, plan = client.choose(pair_inv, {'disk_policy': 'single-or-console'}, io.StringIO(), 'ext4')
+    assert serial == 'PAIR-B' and conf == 'ERASE PAIR-B' and plan is None
+
+# Canceling or leaving empty Enter at the auto-proposed prompt erases nothing.
+for bad_answers in (['no'], ['q'], ['', '', '']):
+    with patch.dict(client.SETTINGS, installer='autoinstall'), patch.object(client, 'prompt', side_effect=bad_answers):
+        try:
+            client.choose(pair_inv, {'disk_policy': 'single-or-console'}, io.StringIO(), 'ext4')
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError('Auto RAID1 accepted cancel/empty: ' + repr(bad_answers))
+
+# Server/client disagreement on recommended_mode must fail safe to manual menu (never auto-propose).
+with patch.dict(client.SETTINGS, installer='autoinstall'), patch.object(client, 'prompt', side_effect=['2', 'yes']):
+    serial, conf, plan = client.choose(pair_inv, {'disk_policy': 'single-or-console', 'recommended_mode': '', 'recommended_disks': ''}, io.StringIO(), 'ext4')
+    assert serial == 'PAIR-B' and conf == 'ERASE PAIR-B' and plan is None
+# Reverse disagreement (server proposes while client rejects >10% spread) keeps client's rejection status.
+mismatch_pair = copy.deepcopy(pair_inv)
+mismatch_pair['disks'][1]['size'] = 960000000000
+with patch.dict(client.SETTINGS, installer='autoinstall'), patch.object(client, 'prompt', side_effect=['2', 'yes']):
+    out = io.StringIO()
+    serial, conf, plan = client.choose(mismatch_pair, {'disk_policy': 'single-or-console', 'recommended_mode': 'raid1-lvm', 'recommended_disks': 'PAIR-A PAIR-B', 'raid_status': 'eligible'}, out, 'ext4')
+    assert serial == 'PAIR-B' and plan is None and '>10%' in out.getvalue() and 'eligible' not in out.getvalue()
+# Desktop profiles (auto_raid='no', e.g. ubuntu-26.04-desktop) must never auto-propose RAID.
+with patch.dict(client.SETTINGS, installer='autoinstall', auto_raid='no'):
+    assert client.detect_auto_raid(pair_inv, {'disk_policy': 'single-or-console'})[0] == ''
+    assert client.detect_auto_raid(imsm_inv, {'disk_policy': 'single-or-console'})[0] == ''
+
+# >10% capacity spread, 3 internal disks, unknown-location 3rd disk, and unassembled isw_raid_member
+# must NOT auto-propose software RAID1.
+assert client.detect_auto_raid(mismatch_pair, {'disk_policy': 'single-or-console'})[0] == ''
+three_disks = copy.deepcopy(pair_inv)
+three_disks['disks'].append(dict(name='nvme0n1', serial='PAIR-C', model='SSD', size=480000000000, blocked='', location='internal'))
+assert client.detect_auto_raid(three_disks, {'disk_policy': 'single-or-console'})[0] == ''
+unknown_third = copy.deepcopy(pair_inv)
+unknown_third['disks'].append(dict(name='sdd', serial='ISCSI-1', model='SAN', size=480000000000, blocked='', location='unknown'))
+assert client.detect_auto_raid(unknown_third, {'disk_policy': 'single-or-console'})[0] == ''
+broken_isw = copy.deepcopy(pair_inv)
+broken_isw['disks'][0]['blocked'] = 'Unsupported storage metadata: isw_raid_member'
+broken_isw['disks'][1]['blocked'] = 'Unsupported storage metadata: isw_raid_member'
+m_mode, _, m_status = client.detect_auto_raid(broken_isw, {'disk_policy': 'single-or-console'})
+assert m_mode == '' and 'Onboard RAID metadata' in m_status
+# Extra internal disk alongside BIOS RAID must NOT auto-propose.
+imsm_extra = copy.deepcopy(imsm_inv)
+imsm_extra['disks'].append(dict(name='nvme0n1', serial='EXTRA-NVME', model='SSD', size=480000000000, blocked='', location='internal'))
+assert client.detect_auto_raid(imsm_extra, {'disk_policy': 'single-or-console'})[0] == ''
+
+# End-to-end client.main() with auto-proposed software RAID1 + LVM (only filesystem Enter + single yes).
+auto_calls = []
+def auto_raid_api(work, endpoint, body):
+    auto_calls.append(endpoint)
+    if endpoint == 'discover':
+        return dict(ticket='ticket', preset_disk='', disk_policy='single-or-console', automatic_disk='',
+                    recommended_mode='raid1-lvm', recommended_disks='PAIR-A PAIR-B')
+    assert body['disk_serial'] == 'PAIR-A' and body['confirmation'] == 'ERASE RAID1 PAIR-A PAIR-B'
+    assert body['storage_plan'] == {'mode': 'raid1-lvm', 'disk_serials': ['PAIR-A', 'PAIR-B']}
+    return dict(installer='autoinstall', config=selected_source, preinstall='raid1-guard', install_failure='pass\n')
+with patch.dict(client.SETTINGS, disk_policy='single-or-console', installer='autoinstall'), patch.object(client, 'boot_mac', return_value=mac), patch.object(client, 'inventory', side_effect=[pair_inv]*3), patch.object(client.tempfile, 'mkdtemp', return_value='/mock'), patch.object(client, 'write'), patch.object(client, 'api', side_effect=auto_raid_api), patch.object(client.subprocess, 'check_call') as execute, patch.object(client.subprocess, 'call'), patch.object(client.os, 'unlink'), patch.object(client.os, 'umask'), patch.object(client, 'Console', return_value=io.StringIO()), patch.object(client, 'prompt', side_effect=['', 'yes']), patch.object(client, 'announce_console'), patch.object(client, 'reserve_console'):
+    client.main()
+    assert auto_calls == ['discover', 'install']
+    assert execute.call_args_list[-1].args[0] == ['/bin/bash', '/mock/preinstall.sh']
 
 # Exercise real discover_bios_raid() against synthetic sysfs and mocked mdadm.
 with tempfile.TemporaryDirectory() as tmp:

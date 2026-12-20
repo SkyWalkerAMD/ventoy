@@ -22,7 +22,7 @@ def check_debian_client(wrapper):
     source = debian_client_source(wrapper)
     if os.name == "nt":
         return
-    for scenario in ("single", "xfs", "bad-fs", "cancel-fs", "usb", "multiple", "second-blocked", "unknown", "fc-path", "fc-udev", "multipath", "busybox-blkid", "probe-empty-zero", "probe-error", "probe-ambiguous", "btrfs-single", "btrfs-multi", "no-disk", "late-disk", "unsupported-storage", "mounted", "swap", "swap-mounted", "swap-readonly", "swap-cancel", "readonly", "raid", "preset", "changed", "mismatch", "select-second", "bad-choice", "cancel", "blank", "blocked-choice", "local-changed", "local-mismatch", "legacy-multiple", "no-stty", "raid-pair", "raid-duplicate", "raid-cancel", "raid-small", "raid-readonly", "single-rebuild", "rebuild-cancel", "rebuild-changed", "rebuild-usb", "slow-choice", "auth-changed", "install-unreachable", "bios-raid", "bios-raid-raid0", "bios-raid-assemble", "bios-raid-multi-volume", "bios-raid-cancel", "bios-raid-degraded", "bios-raid-changed", "bios-raid-swap", "bios-raid-external-member", "bios-raid-mounted", "bios-raid-legacy-single-internal"):
+    for scenario in ("single", "xfs", "bad-fs", "cancel-fs", "usb", "multiple", "second-blocked", "unknown", "fc-path", "fc-udev", "multipath", "busybox-blkid", "probe-empty-zero", "probe-error", "probe-ambiguous", "btrfs-single", "btrfs-multi", "no-disk", "late-disk", "unsupported-storage", "mounted", "swap", "swap-mounted", "swap-readonly", "swap-cancel", "readonly", "raid", "preset", "changed", "mismatch", "select-second", "bad-choice", "cancel", "blank", "blocked-choice", "local-changed", "local-mismatch", "legacy-multiple", "no-stty", "raid-pair", "raid-duplicate", "raid-cancel", "raid-small", "raid-readonly", "single-rebuild", "rebuild-cancel", "rebuild-changed", "rebuild-usb", "slow-choice", "auth-changed", "install-unreachable", "auto-raid1", "auto-raid1-similar", "auto-raid1-cancel", "auto-raid1-blank", "auto-raid1-size-mismatch", "auto-raid1-three-disks", "auto-raid1-unknown-third", "auto-raid1-dup-usb-serial", "auto-raid1-isw-blocked", "auto-raid1-server-mismatch", "auto-raid1-reverse-mismatch", "bios-raid", "bios-raid-manual", "bios-raid-extra-disk", "bios-raid-raid0", "bios-raid-assemble", "bios-raid-multi-volume", "bios-raid-cancel", "bios-raid-degraded", "bios-raid-changed", "bios-raid-swap", "bios-raid-external-member", "bios-raid-mounted", "bios-raid-legacy-single-internal"):
         with tempfile.TemporaryDirectory(prefix="vc-debian-") as directory:
             root = Path(directory)
             devices = root / "devices/pci0000:00"
@@ -43,7 +43,7 @@ def check_debian_client(wrapper):
                 if scenario == 'fc-path':
                     p = devices / 'host2/rport-2:0-3/target2:0:3/block' / name
                 p.mkdir(parents=True)
-                for field, value in {"size":"268435456", "dev":"8:0" if name == "sda" else "8:16", "removable":"1" if external else "0", "ro":"0", "serial":serial}.items():
+                for field, value in {"size":"268435456", "dev":"8:0" if name == "sda" else ("8:16" if name == "sdb" else "8:32"), "removable":"1" if external else "0", "ro":"0", "serial":serial}.items():
                     (p / field).write_text(value+"\n")
                 (blocks / name).symlink_to(p)
                 (root/'dev'/name).touch()
@@ -51,10 +51,23 @@ def check_debian_client(wrapper):
             first = disk("sda", "FIRST")
             if scenario in ("no-disk", "late-disk"):
                 (blocks / "sda").unlink()
-            multi = scenario.startswith(('raid-', 'bios-raid')) or scenario in ("multiple", "second-blocked", "preset", "usb", "select-second", "bad-choice", "cancel", "blank", "blocked-choice", "local-changed", "local-mismatch", "legacy-multiple", "no-stty", "rebuild-usb", "slow-choice", "auth-changed")
+            multi = scenario.startswith(('raid-', 'bios-raid', 'auto-raid1')) or scenario in ("multiple", "second-blocked", "preset", "usb", "select-second", "bad-choice", "cancel", "blank", "blocked-choice", "local-changed", "local-mismatch", "legacy-multiple", "no-stty", "rebuild-usb", "slow-choice", "auth-changed")
             if multi:
                 second = disk("sdb", "SECOND", scenario in ("usb", "rebuild-usb", "bios-raid-external-member"))
                 if scenario in ("second-blocked", "blocked-choice"): (second / "ro").write_text("1\n")
+                if scenario == "auto-raid1-similar": (second / "size").write_text("280000000\n")
+                if scenario in ("auto-raid1-size-mismatch", "auto-raid1-reverse-mismatch"): (second / "size").write_text("536870912\n")
+            if scenario in ("auto-raid1-three-disks", "bios-raid-extra-disk"):
+                disk("sdc", "THIRD")
+            if scenario == "auto-raid1-unknown-third":
+                third = disk("sdc", "THIRD")
+                (blocks / "sdc").unlink()
+                unk = root / "unknown/sdc"
+                unk.parent.mkdir(parents=True, exist_ok=True)
+                third.rename(unk)
+                (blocks / "sdc").symlink_to(unk)
+            if scenario == "auto-raid1-dup-usb-serial":
+                disk("sdc", "FIRST", external=True)
             if scenario.startswith('bios-raid'):
                 (root / 'dev/md').mkdir(exist_ok=True)
                 md127 = root / 'devices/virtual/block/md127'
@@ -116,7 +129,7 @@ case "$SCENARIO" in fc-udev) echo ID_BUS=scsi; echo ID_PATH=pci-0000:01:00.0-fc-
 [ "$1" != -V ] || { echo 'blkid from util-linux 2.33'; exit 0; }
 if [ "$2" = -i ]; then test "$SCENARIO" = probe-empty-zero || echo LOGICAL_SECTOR_SIZE=512; exit 0; fi
 for arg; do last=$arg; done
-case "$SCENARIO" in probe-error) exit 4;; probe-ambiguous) exit 8;; btrfs-*) echo btrfs;; unsupported-storage) echo isw_raid_member;; raid) echo linux_raid_member;; bios-raid*) case "$last" in */sda|*/sdb) echo isw_raid_member;; esac;; single-rebuild|rebuild-*) case "$last" in */sda) echo LVM2_member;; esac;; esac''',
+case "$SCENARIO" in probe-error) exit 4;; probe-ambiguous) exit 8;; btrfs-*) echo btrfs;; unsupported-storage|auto-raid1-isw-blocked) echo isw_raid_member;; raid) echo linux_raid_member;; bios-raid*) case "$last" in */sda|*/sdb) echo isw_raid_member;; esac;; single-rebuild|rebuild-*) case "$last" in */sda) echo LVM2_member;; esac;; esac''',
                 "mdadm":'''if [ "$1" = --assemble ]; then
   if [ "$SCENARIO" = bios-raid-assemble ]; then
     ln -sf "$ROOT/devices/virtual/block/md127" "$ROOT/sys/block/md127"
@@ -160,6 +173,16 @@ if [ "$endpoint" = discover ]; then
   touch "$ROOT/discovered"
   case "$SCENARIO" in slow-choice|auth-changed) printf '1001.50 0.00\\n' > "$ROOT/proc/uptime";; esac
   printf 'ticket=%s\\npreset_disk=%s\\nautomatic_disk=%s\\ndisk_policy=%s\\n' "$ticket" "$PRESET" "$AUTOMATIC" "$POLICY" > "$response"
+  case "$SCENARIO" in
+    auto-raid1|auto-raid1-similar|auto-raid1-cancel|auto-raid1-blank)
+      printf 'recommended_mode=raid1-lvm\\nrecommended_disks=FIRST SECOND\\nraid_status=auto-soft-raid1\\n' >> "$response";;
+    bios-raid|bios-raid-manual|bios-raid-raid0|bios-raid-assemble|bios-raid-swap|bios-raid-cancel|bios-raid-changed)
+      printf 'recommended_mode=bios-raid-imsm\\nrecommended_disks=imsm:1a2b3c4d:5e6f7081:92a3b4c5:d6e7f809 FIRST SECOND\\nraid_status=onboard-imsm\\n' >> "$response";;
+    auto-raid1-server-mismatch)
+      printf 'recommended_mode=\\nrecommended_disks=\\nraid_status=server-manual\\n' >> "$response";;
+    auto-raid1-reverse-mismatch)
+      printf 'recommended_mode=raid1-lvm\\nrecommended_disks=FIRST SECOND\\nraid_status=server-eligible\\n' >> "$response";;
+  esac
   if [ "$SCENARIO" = changed ]; then echo 1 > "$ROOT/sys/block/sda/ro"; fi
 else
   printf 'd-i partman-auto/disk string /dev/ventoy-center-not-authorized\\n' > "$response"
@@ -180,16 +203,22 @@ fi''',
                 (bindir/'stty').write_text('#!/bin/sh\nexit 89\n')
                 script=script.replace('command -v chvt', 'command -v missing-ssi-chvt')
                 (bindir/'chvt').write_text('#!/bin/sh\nexit 89\n')
-            answers = '2\nyes\n' if scenario in ('select-second','local-changed','local-mismatch') else '1\nyes\n'
-            if scenario == 'bad-choice': answers='\n99\n2\nyes\n'
-            if scenario == 'cancel': answers='2\nno\n'
-            if scenario in ('rebuild-cancel', 'swap-cancel', 'bios-raid-cancel'): answers='1\nno\n'
-            if scenario in ('bios-raid-degraded', 'bios-raid-external-member', 'bios-raid-mounted', 'bios-raid-multi-volume'): answers='1\n1\n1\n'
-            if scenario == 'blank': answers='2\n\n\n\n'
+            answers = '2\nyes\n' if scenario in ('select-second','local-changed','local-mismatch','auto-raid1-size-mismatch','auto-raid1-server-mismatch','auto-raid1-reverse-mismatch','auto-raid1-unknown-third','auto-raid1-dup-usb-serial') else '1\nyes\n'
+            if scenario in ('multiple', 'select-second', 'local-changed', 'local-mismatch', 'slow-choice', 'auth-changed', 'no-stty'):
+                answers = 'm\n' + answers
+            if scenario == 'bad-choice': answers='m\n\n99\n2\nyes\n'
+            if scenario == 'cancel': answers='m\n2\nno\n'
+            if scenario in ('rebuild-cancel', 'swap-cancel'): answers='1\nno\n'
+            if scenario in ('auto-raid1', 'auto-raid1-similar', 'bios-raid', 'bios-raid-raid0', 'bios-raid-assemble', 'bios-raid-swap', 'bios-raid-changed'): answers='yes\n'
+            if scenario in ('auto-raid1-cancel', 'bios-raid-cancel'): answers='no\n'
+            if scenario == 'auto-raid1-blank': answers='\n\n\n'
+            if scenario == 'bios-raid-manual': answers='m\n1\nyes\n'
+            if scenario in ('bios-raid-degraded', 'bios-raid-external-member', 'bios-raid-mounted', 'bios-raid-multi-volume', 'auto-raid1-isw-blocked'): answers='1\n1\n1\n'
+            if scenario == 'blank': answers='m\n2\n\n\n\n'
             if scenario == 'blocked-choice': answers='2\n2\n2\n'
-            if scenario=='raid-pair':answers='r\n1 2\nyes\n'
-            if scenario=='raid-cancel':answers='r\n1 2\nno\n'
-            if scenario=='raid-duplicate':answers='r\n1 1\n1 1\n1 1\n'
+            if scenario=='raid-pair':answers='m\nr\n1 2\nyes\n'
+            if scenario=='raid-cancel':answers='m\nr\n1 2\nno\n'
+            if scenario=='raid-duplicate':answers='m\nr\n1 1\n1 1\n1 1\n'
             if scenario in ('raid-small','raid-readonly'):answers='r\n1 2\n1 2\n1 2\n'
             answers = '\n' + answers
             if scenario == 'xfs': answers='2\n'
@@ -198,7 +227,7 @@ fi''',
             (root/'console-in').write_text(answers)
             script=script.replace('8</dev/tty9 9>/dev/tty9', '8<"%s" 9>"%s"' % (root/'console-in',root/'console-out'))
             automatic = '' if multi and scenario not in ('usb','preset','local-mismatch') else 'FIRST'
-            if scenario=='single-rebuild' or scenario.startswith(('rebuild-', 'swap', 'bios-raid')): automatic=''
+            if scenario=='single-rebuild' or scenario.startswith(('rebuild-', 'swap', 'bios-raid', 'auto-raid1')): automatic=''
             if scenario == 'mismatch': automatic='WRONG'
             env=dict(os.environ,ROOT=str(root),SCENARIO=scenario,PRESET="FIRST" if scenario=="preset" else "",AUTOMATIC=automatic,POLICY='single-internal' if scenario in ('legacy-multiple','bios-raid-legacy-single-internal') else 'single-or-console',PATH=str(bindir)+os.pathsep+os.environ['PATH'])
             (root/'client.sh').write_text(script+'\nprintf "CLIENT_DONE\\n" >&3\n')
@@ -219,7 +248,7 @@ fi''',
                 assert inv['disks'][0]['member_serials']==['FIRST','SECOND'], inv
             else:
                 assert inv['disks'][0]['serial']=='FIRST' and inv['disks'][0]['model']=='Model "quoted"', inv
-            success=scenario in ('single','btrfs-single','late-disk','xfs','usb','preset','multiple','second-blocked','select-second','bad-choice','no-stty','raid-pair','single-rebuild','rebuild-usb','swap','slow-choice','bios-raid','bios-raid-raid0','bios-raid-assemble','bios-raid-swap')
+            success=scenario in ('single','btrfs-single','late-disk','xfs','usb','preset','multiple','second-blocked','select-second','bad-choice','no-stty','raid-pair','single-rebuild','rebuild-usb','swap','slow-choice','auto-raid1','auto-raid1-similar','auto-raid1-size-mismatch','auto-raid1-three-disks','auto-raid1-unknown-third','auto-raid1-dup-usb-serial','auto-raid1-server-mismatch','auto-raid1-reverse-mismatch','bios-raid','bios-raid-manual','bios-raid-extra-disk','bios-raid-raid0','bios-raid-assemble','bios-raid-swap')
             if scenario == 'auth-changed':
                 assert 'authorization changed' in result.stderr and not (root/'install.json').exists(), result
             if scenario == 'install-unreachable':
@@ -240,14 +269,17 @@ fi''',
                 installed=json.loads((root/'install.json').read_text())
                 assert installed['ticket'] == ('b' if scenario == 'slow-choice' else 'a') * 48
                 assert installed['filesystem'] == ('xfs' if scenario == 'xfs' else 'ext4')
-                if scenario in ('bios-raid', 'bios-raid-raid0', 'bios-raid-assemble', 'bios-raid-swap'):
+                if scenario in ('bios-raid', 'bios-raid-manual', 'bios-raid-extra-disk', 'bios-raid-raid0', 'bios-raid-assemble', 'bios-raid-swap'):
                     vol_serial = 'imsm:1a2b3c4d:5e6f7081:92a3b4c5:d6e7f809'
                     assert installed['disk_serial'] == vol_serial
                     assert installed['confirmation'] == 'ERASE BIOSRAID ' + vol_serial + ' FIRST SECOND'
                     assert installed['storage_plan'] == {'mode': 'bios-raid-imsm', 'disk_serials': [vol_serial, 'FIRST', 'SECOND']}
                 else:
-                    assert installed['disk_serial']==('SECOND' if scenario in ('select-second','bad-choice') else 'FIRST')
-                    if scenario=='raid-pair':
+                    assert installed['disk_serial']==('SECOND' if scenario in ('select-second','bad-choice','auto-raid1-size-mismatch','auto-raid1-server-mismatch','auto-raid1-reverse-mismatch','auto-raid1-unknown-third','auto-raid1-dup-usb-serial') else 'FIRST')
+                    if scenario == 'auto-raid1-reverse-mismatch':
+                        out_txt = (root/'console-out').read_text()
+                        assert '>10%' in out_txt and 'server-eligible' not in out_txt, out_txt
+                    if scenario in ('raid-pair', 'auto-raid1', 'auto-raid1-similar'):
                         assert installed['confirmation']=='ERASE RAID1 FIRST SECOND'
                         assert installed['storage_plan']=={'mode':'raid1-lvm','disk_serials':['FIRST','SECOND']}
                     elif scenario in ('single-rebuild','rebuild-usb','swap'):

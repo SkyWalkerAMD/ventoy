@@ -397,8 +397,210 @@ choose_filesystem() {
     done
     fail 'No valid filesystem selected after 3 attempts'
 }
+propose_auto_raid() {
+    ar_accepted=no
+    ar_mode=
+    ar_disks=
+    ar_status=
+    if [ "$policy" != single-or-console ]; then return 0; fi
+    ar_bios_count=0
+    ar_bios_row=
+    ar_phys_count=0
+    ar_phys1=
+    ar_phys2=
+    ar_unknown_count=0
+    ar_onboard_meta=no
+    : > "$work/ar-serials"
+    ar_i=1
+    while [ "$ar_i" -le "$disk_count" ]; do
+        ar_row="$work/disks/$ar_i"
+        ar_ser=$(sed -n '2p' "$ar_row")
+        ar_blk=$(sed -n '5p' "$ar_row")
+        ar_loc=$(sed -n '6p' "$ar_row")
+        ar_kind=$(sed -n '8p' "$ar_row")
+        if [ -n "$ar_ser" ]; then printf '%s\n' "$ar_ser" >> "$work/ar-serials"; fi
+        if [ "$ar_kind" = bios-raid-imsm ]; then
+            ar_bios_count=$((ar_bios_count + 1))
+            ar_bios_row=$ar_row
+        elif [ -n "$ar_kind" ]; then
+            ar_unknown_count=$((ar_unknown_count + 1))
+        elif [ "$ar_loc" = internal ]; then
+            ar_phys_count=$((ar_phys_count + 1))
+            if [ "$ar_phys_count" -eq 1 ]; then ar_phys1=$ar_row; fi
+            if [ "$ar_phys_count" -eq 2 ]; then ar_phys2=$ar_row; fi
+            case "$ar_blk" in *isw_raid_member*|*ddf_raid_member*) ar_onboard_meta=yes;; esac
+        elif [ "$ar_loc" != external ]; then
+            ar_unknown_count=$((ar_unknown_count + 1))
+        fi
+        ar_i=$((ar_i + 1))
+    done
+    if [ "$ar_bios_count" -gt 0 ]; then
+        if [ "$ar_bios_count" -gt 1 ]; then
+            ar_status='Multiple BIOS RAID volumes detected; select target manually.'
+        elif [ "$ar_unknown_count" -gt 0 ]; then
+            ar_status='BIOS RAID detected alongside unverified storage; select target manually.'
+        else
+            ar_bser=$(sed -n '2p' "$ar_bios_row")
+            ar_bblk=$(sed -n '5p' "$ar_bios_row")
+            ar_bloc=$(sed -n '6p' "$ar_bios_row")
+            ar_bsize=$(sed -n '7p' "$ar_bios_row")
+            ar_bmem=$(sed -n '9p' "$ar_bios_row")
+            ar_bok=yes
+            case "$ar_bblk" in ''|'Existing LVM or RAID'|'Active RAID or LVM'|'Active swap') ;; *) ar_bok=no;; esac
+            case "$ar_bser" in imsm:*) ;; *) ar_bok=no;; esac
+            case "$ar_bsize" in ''|*[!0-9]*) ar_bok=no;; *) if [ "$ar_bsize" -lt 120000000000 ]; then ar_bok=no; fi;; esac
+            if [ "$ar_bloc" != internal ] || [ -z "$ar_bmem" ]; then ar_bok=no; fi
+            if [ -n "$ar_bser" ] && [ "$(grep -Fxc -- "$ar_bser" "$work/ar-serials" || true)" != 1 ]; then ar_bok=no; fi
+            ar_mcount=0
+            for ar_ms in $ar_bmem; do
+                ar_mcount=$((ar_mcount + 1))
+            done
+            if [ "$ar_mcount" -lt 2 ] || [ "$ar_mcount" -gt 16 ]; then ar_bok=no; fi
+            if [ "$ar_bok" != yes ]; then
+                ar_status='BIOS RAID detected, but target is not eligible for automatic selection.'
+            elif [ "$ar_phys_count" -ne "$ar_mcount" ]; then
+                ar_status='BIOS RAID detected with additional internal disk(s); select target manually.'
+            else
+                ar_pm_ok=yes
+                ar_j=1
+                while [ "$ar_j" -le "$disk_count" ]; do
+                    ar_pr="$work/disks/$ar_j"
+                    if [ -z "$(sed -n '8p' "$ar_pr")" ] && [ "$(sed -n '6p' "$ar_pr")" = internal ]; then
+                        ar_pser=$(sed -n '2p' "$ar_pr")
+                        ar_pblk=$(sed -n '5p' "$ar_pr")
+                        case " $ar_bmem " in *" $ar_pser "*) ;; *) ar_pm_ok=no;; esac
+                        case "$ar_pblk" in ''|'Unsupported storage metadata: isw_raid_member') ;; *) ar_pm_ok=no;; esac
+                        if [ -z "$ar_pser" ] || [ "$(grep -Fxc -- "$ar_pser" "$work/ar-serials" || true)" != 1 ]; then ar_pm_ok=no; fi
+                    fi
+                    ar_j=$((ar_j + 1))
+                done
+                if [ "$ar_pm_ok" = yes ]; then
+                    ar_mode=bios-raid-imsm
+                    ar_disks="$ar_bser $ar_bmem"
+                    ar_status='Onboard Intel IMSM BIOS RAID detected; will preserve RAID metadata.'
+                else
+                    ar_status='BIOS RAID detected, but physical member verification failed; select target manually.'
+                fi
+            fi
+        fi
+    elif [ "$ar_unknown_count" -gt 0 ]; then
+        ar_status='Unverified or unknown-location storage detected; select target manually.'
+    elif [ "$ar_onboard_meta" = yes ]; then
+        ar_status='Onboard RAID metadata detected without a healthy logical volume; check BIOS RAID settings.'
+    elif [ "$ar_phys_count" -gt 2 ]; then
+        ar_status="No onboard BIOS RAID detected ($ar_phys_count internal disks found; auto software RAID1 applies only to 2 matching disks)."
+    elif [ "$ar_phys_count" -eq 2 ]; then
+        ar_rok=yes
+        for ar_pr in "$ar_phys1" "$ar_phys2"; do
+            ar_pser=$(sed -n '2p' "$ar_pr")
+            ar_pblk=$(sed -n '5p' "$ar_pr")
+            ar_psize=$(sed -n '7p' "$ar_pr")
+            case "$ar_pblk" in ''|'Existing LVM or RAID'|'Active RAID or LVM'|'Active swap') ;; *) ar_rok=no;; esac
+            case "$ar_pser" in ''|imsm:*|*[!A-Za-z0-9_.:/-]*) ar_rok=no;; esac
+            case "$ar_psize" in ''|*[!0-9]*) ar_rok=no;; *) if [ "$ar_psize" -lt 120000000000 ]; then ar_rok=no; fi;; esac
+            if [ "${#ar_pser}" -gt 120 ]; then ar_rok=no; fi
+            if [ -n "$ar_pser" ] && [ "$(grep -Fxc -- "$ar_pser" "$work/ar-serials" || true)" != 1 ]; then ar_rok=no; fi
+        done
+        ar_ser1=$(sed -n '2p' "$ar_phys1")
+        ar_ser2=$(sed -n '2p' "$ar_phys2")
+        if [ "$ar_ser1" = "$ar_ser2" ]; then ar_rok=no; fi
+        if [ "$ar_rok" != yes ]; then
+            ar_status='No onboard BIOS RAID detected (2 internal disks are not both eligible for automatic software RAID1).'
+        else
+            ar_s1=$(sed -n '7p' "$ar_phys1")
+            ar_s2=$(sed -n '7p' "$ar_phys2")
+            ar_lo=$ar_s1; ar_hi=$ar_s2
+            if [ "$ar_lo" -gt "$ar_hi" ]; then ar_lo=$ar_s2; ar_hi=$ar_s1; fi
+            if [ "$((ar_hi - ar_lo))" -le "$((ar_lo / 10))" ]; then
+                ar_mode=raid1-lvm
+                ar_disks="$ar_ser1 $ar_ser2"
+                ar_status='No onboard BIOS RAID detected; 2 matching internal disks eligible for automatic software RAID1 + LVM.'
+            else
+                ar_status='No onboard BIOS RAID detected (2 internal disks differ in capacity by >10%; select manually or press r for RAID1 + LVM).'
+            fi
+        fi
+    fi
+    if [ "${server_has_rec:-no}" = yes ]; then
+        if [ "${server_rec_mode:-}" != "$ar_mode" ] || [ "${server_rec_disks:-}" != "$ar_disks" ]; then
+            ar_orig_mode=$ar_mode
+            ar_mode=
+            ar_disks=
+            if [ -z "${server_rec_mode:-}" ]; then
+                if [ -n "${server_raid_status:-}" ]; then ar_status=$server_raid_status; fi
+            elif [ -n "$ar_orig_mode" ] || [ -z "$ar_status" ]; then
+                ar_status='Controller and client RAID recommendation differed; select target manually.'
+            fi
+        fi
+    fi
+    if [ -z "$ar_mode" ]; then return 0; fi
+    printf '\nRAID Status: %s\n' "$ar_status" >&9
+    if [ "$ar_mode" = bios-raid-imsm ]; then
+        ar_bser=$(sed -n '2p' "$ar_bios_row")
+        ar_bmem=$(sed -n '9p' "$ar_bios_row")
+        printf 'Proposed Plan: BIOS RAID (Intel IMSM) volume (preserves RAID metadata)\n' >&9
+        printf 'Target: /dev/%s  %s GiB  %s  SERIAL=%s\nMembers: %s\n' "$(sed -n '1p' "$ar_bios_row")" "$(sed -n '3p' "$ar_bios_row")" "$(sed -n '4p' "$ar_bios_row")" "$ar_bser" "$ar_bmem" >&9
+        if [ -n "$(sed -n '5p' "$ar_bios_row")" ]; then
+            printf 'Old partitions, swap and LVM/RAID on this BIOS RAID volume will be removed after membership checks.\n' >&9
+        fi
+        vc_preview "$(sed -n '7p' "$ar_bios_row")" "$filesystem" "$firmware" BIOS-RAID-IMSM >&9 || fail 'Cannot fit the partition layout'
+        printf '\nALL DATA ON THIS BIOS RAID VOLUME WILL BE ERASED. The Intel IMSM RAID container and member metadata will be preserved.\n' >&9
+    else
+        ar_s1=$(sed -n '7p' "$ar_phys1"); ar_s2=$(sed -n '7p' "$ar_phys2")
+        ar_cap=$ar_s1
+        if [ "$ar_s2" -lt "$ar_cap" ]; then ar_cap=$ar_s2; fi
+        printf 'Proposed Plan: Software RAID1 mirror + LVM (2 matching internal disks)\n' >&9
+        printf 'Member 1: /dev/%s  %s GiB  %s  SERIAL=%s  %s\n' "$(sed -n '1p' "$ar_phys1")" "$(sed -n '3p' "$ar_phys1")" "$(sed -n '4p' "$ar_phys1")" "$ar_ser1" "$(sed -n '5p' "$ar_phys1")" >&9
+        printf 'Member 2: /dev/%s  %s GiB  %s  SERIAL=%s  %s\n' "$(sed -n '1p' "$ar_phys2")" "$(sed -n '3p' "$ar_phys2")" "$(sed -n '4p' "$ar_phys2")" "$ar_ser2" "$(sed -n '5p' "$ar_phys2")" >&9
+        vc_preview "$ar_cap" "$filesystem" "$firmware" RAID1-LVM >&9 || fail 'Cannot fit the partition layout'
+        printf '\nALL DATA ON BOTH SELECTED DISKS WILL BE ERASED.\nRebuild RAID1 mirror + LVM; capacity approximately the smaller disk.\n' >&9
+    fi
+    attempt=1
+    while [ "$attempt" -le 3 ]; do
+        if [ "$ar_mode" = bios-raid-imsm ]; then
+            printf 'Type yes to erase this BIOS RAID volume and install, m for manual disk menu, or no / q to cancel. Attempt %s/3: ' "$attempt" >&9
+        else
+            printf 'Type yes to erase BOTH disks and install RAID1 + LVM, m for manual disk menu, or no / q to cancel. Attempt %s/3: ' "$attempt" >&9
+        fi
+        IFS= read -r value <&8 || fail 'Console input closed; no erase confirmation'
+        value=$(printf '%s' "$value" | tr A-Z a-z)
+        case "$value" in
+            yes)
+                if [ "$ar_mode" = bios-raid-imsm ]; then
+                    serial=$(sed -n '2p' "$ar_bios_row")
+                    bios_members=$(sed -n '9p' "$ar_bios_row")
+                    confirmation="ERASE BIOSRAID $serial $bios_members"
+                    members_json=$(json_string "$serial")
+                    for ms in $bios_members; do
+                        members_json="$members_json,$(json_string "$ms")"
+                    done
+                    storage_plan=$(printf ',"storage_plan":{"mode":"bios-raid-imsm","disk_serials":[%s]}' "$members_json")
+                else
+                    serial=$ar_ser1
+                    confirmation="ERASE RAID1 $ar_ser1 $ar_ser2"
+                    storage_plan=$(printf ',"storage_plan":{"mode":"raid1-lvm","disk_serials":["%s","%s"]}' "$ar_ser1" "$ar_ser2")
+                fi
+                ar_accepted=yes
+                return 0;;
+            m)
+                printf 'Switching to manual disk selection menu. Nothing has been erased.\n' >&9
+                return 0;;
+            no|q) fail 'Installation canceled at the console';;
+        esac
+        printf 'Please type yes, m, no or q. Empty Enter does not confirm. Nothing has been erased.\n' >&9
+        attempt=$((attempt + 1))
+    done
+    fail 'Erase confirmation did not match after 3 attempts'
+}
 choose_disk() {
     open_console
+    ar_accepted=no
+    propose_auto_raid
+    if [ "$ar_accepted" = yes ]; then
+        return
+    fi
+    if [ -n "$ar_status" ]; then
+        printf 'RAID Status: %s\n' "$ar_status" >&9
+    fi
     printf 'Select the installation disk. Kernel will be locked; automatic updates disabled.\n' >&9
     index=1
     while [ "$index" -le "$disk_count" ]; do
@@ -592,6 +794,11 @@ ticket=$(sed -n 's/^ticket=//p' "$work/response")
 serial=$(sed -n 's/^preset_disk=//p' "$work/response")
 automatic=$(sed -n 's/^automatic_disk=//p' "$work/response")
 policy=$(sed -n 's/^disk_policy=//p' "$work/response")
+server_has_rec=no
+if grep -q '^recommended_mode=' "$work/response"; then server_has_rec=yes; fi
+server_rec_mode=$(sed -n 's/^recommended_mode=//p' "$work/response")
+server_rec_disks=$(sed -n 's/^recommended_disks=//p' "$work/response")
+server_raid_status=$(sed -n 's/^raid_status=//p' "$work/response")
 case "$policy" in single-internal|single-or-console) ;; *) fail 'Disk policy changed; boot the current entry again';; esac
 printf '%s\n' "$ticket" | grep -Eq '^[0-9a-f]{48}$' || fail 'Invalid authorization ticket'
 confirmation=

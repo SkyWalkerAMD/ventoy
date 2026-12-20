@@ -1,5 +1,13 @@
 # 开发记录
 
+## 0.3.0-alpha.81 — 2026-12-20
+
+- Add automatic RAID status detection and confirmation-gated auto-proposal across all `single-or-console` Linux Server PXE entries (Ubuntu Server, EL7–10, Debian 10–13; all Ubuntu Desktop profiles including `ubuntu-26.04-desktop` excluded via `p.Desktop` / `auto_raid="no"`):
+  - **Server & client dual-checked recommendation (`storage_plan.go`, `pxe.go`, `pxe_staging.go`, `pxe-client.py`, `pxe-debian.sh`)**: Return additive ASCII string fields `recommended_mode`, `recommended_disks`, and `raid_status` from `/discover` (both JSON and Debian `text/x-ventoy-preseed`; `state.json` schema unchanged for rollback compatibility). Automatically detect healthy single-volume Intel IMSM BIOS RAID (with zero extra internal disks) to propose `bios-raid-imsm`, or when no onboard RAID exists and **exactly 2** eligible internal physical disks have similar capacity (`hi - lo <= lo / 10`, <= 10% spread, zero `unknown`-location disks, zero `isw_raid_member`/`ddf_raid_member` metadata, globally unique serials) to propose software `raid1-lvm`.
+  - **Explicit `tty9` `yes`/`m` confirmation (never silent auto-erase)**: Present detected RAID status, member models/serials, and partition preview directly on `tty9`, requiring `yes` to confirm, `m` to switch seamlessly into the full manual disk menu, or `no`/`q` to cancel; any server/client disagreement fails safe to the manual menu without misleading eligibility messages.
+  - **Hardening**: Prioritize `UNSUPPORTED_STORAGE` (`isw_raid_member`, `ddf_raid_member`, etc.) ahead of `Active swap` in `pxe-client.py` physical disk classification so unassembled onboard RAID disks with active swap are never misclassified as bare disks; keep `set -eu` active across `propose_auto_raid()` in `pxe-debian.sh` via an explicit `ar_accepted` flag; enforce `<= 16` IMSM member symmetry across Go/Python/Debian.
+- Add comprehensive Go (`TestSimilarDiskCapacity`, `TestRecommendedStoragePlanAndDiscover`), Python (`validate_pxe.py`), Debian shell (`validate_pxe_debian.py`), and mutation verification tests covering exact 10% boundaries, `yes`/`m`/`no`/empty-Enter flows, positive server agreement, reverse disagreement, `[SWAP]` + `isw_raid_member`, `ubuntu-26.04-desktop`, 3-disk fallback, unknown-location disks, and duplicate USB serials.
+
 ## 0.3.0-alpha.80 — 2026-12-17
 
 - Add native automatic PXE installation support for **Intel IMSM onboard BIOS RAID logical volumes** (`storage_plan.mode = "bios-raid-imsm"`) across all three Linux installer families: **Ubuntu Server 22.04+** (UEFI only; `ubuntu-20.04` and Legacy BIOS rejected fail-closed), **EL7–10** (CentOS / Rocky / AlmaLinux / RHEL, UEFI & Legacy BIOS), and **Debian 10–13** (UEFI & Legacy BIOS):

@@ -618,6 +618,17 @@ func (s *Server) pxeDiscover(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
+		recMode, recDisks, raidStatus := "", "", ""
+		if selection.PresetJob == "" && selection.AutomaticDisk == "" {
+			if p, perr := pxeProfile(e.Profile); perr == nil {
+				var recPlan *StoragePlan
+				recPlan, raidStatus = recommendedStoragePlan(inv, p, policy)
+				if recPlan != nil {
+					recMode = recPlan.Mode
+					recDisks = strings.Join(recPlan.DiskSerials, " ")
+				}
+			}
+		}
 		kept := make([]PXETicket, 0, len(st.PXETickets))
 		for _, t := range st.PXETickets {
 			if time.Now().Before(t.Expires) && !(t.EntryID == e.ID && t.Inventory.MAC == inv.MAC) {
@@ -629,7 +640,7 @@ func (s *Server) pxeDiscover(w http.ResponseWriter, r *http.Request) {
 		}
 		t := PXETicket{ID: randomID(24), EntryID: e.ID, Inventory: inv, DiskPolicy: policy, Selection: &selection, Expires: time.Now().UTC().Add(15 * time.Minute)}
 		st.PXETickets = append(kept, t)
-		response = map[string]any{"ticket": t.ID, "label": e.Label, "preset_job": selection.PresetJob, "preset_disk": selection.PresetDisk, "automatic_disk": selection.AutomaticDisk, "disk_policy": policy, "filesystem": selection.Filesystem, "preset_filesystem": selection.PresetFilesystem, "expires": t.Expires}
+		response = map[string]any{"ticket": t.ID, "label": e.Label, "preset_job": selection.PresetJob, "preset_disk": selection.PresetDisk, "automatic_disk": selection.AutomaticDisk, "disk_policy": policy, "filesystem": selection.Filesystem, "preset_filesystem": selection.PresetFilesystem, "recommended_mode": recMode, "recommended_disks": recDisks, "raid_status": raidStatus, "expires": t.Expires}
 		return nil
 	})
 	if err != nil {
@@ -638,7 +649,7 @@ func (s *Server) pxeDiscover(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Header.Get("Accept") == "text/x-ventoy-preseed" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		for _, key := range []string{"ticket", "preset_job", "preset_disk", "automatic_disk", "disk_policy", "filesystem", "preset_filesystem"} {
+		for _, key := range []string{"ticket", "preset_job", "preset_disk", "automatic_disk", "disk_policy", "filesystem", "preset_filesystem", "recommended_mode", "recommended_disks", "raid_status"} {
 			fmt.Fprintf(w, "%s=%s\n", key, response[key])
 		}
 		return

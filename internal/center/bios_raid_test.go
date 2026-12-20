@@ -1,7 +1,9 @@
 package center
 
 import (
+	"bytes"
 	"encoding/json"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -334,5 +336,202 @@ func TestBIOSRAIDInstallerFiles(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestSimilarDiskCapacity(t *testing.T) {
+	const gb = int64(1000 * 1000 * 1000)
+	for _, tc := range []struct {
+		name string
+		a, b int64
+		want bool
+	}{
+		{"equal-480g", 480 * gb, 480 * gb, true},
+		{"480g-vs-500g", 480 * gb, 500 * gb, true},
+		{"480g-vs-512g", 480 * gb, 512 * gb, true},
+		{"exact-10pct", 480 * gb, 528 * gb, true},
+		{"over-10pct-1b", 480 * gb, 528*gb + 1, false},
+		{"960g-vs-1tb", 960 * gb, 1000 * gb, true},
+		{"960g-vs-1024g", 960 * gb, 1024 * gb, true},
+		{"480g-vs-960g", 480 * gb, 960 * gb, false},
+		{"480g-vs-4tb", 480 * gb, 4000 * gb, false},
+		{"reversed-order", 512 * gb, 480 * gb, true},
+		{"huge-100tb-no-overflow", 100000 * gb, 105000 * gb, true},
+		{"zero", 0, 480 * gb, false},
+		{"negative", -1, 480 * gb, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := similarDiskCapacity(tc.a, tc.b); got != tc.want {
+				t.Fatalf("similarDiskCapacity(%d, %d) = %v, want %v", tc.a, tc.b, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRecommendedStoragePlanAndDiscover(t *testing.T) {
+	const gb = int64(1000 * 1000 * 1000)
+	barePair := func(s1, s2 int64, blk1, blk2 string) PXEInventory {
+		return PXEInventory{
+			Version:  pxeInventoryVersion,
+			MAC:      "52:54:00:44:55:77",
+			Firmware: "uefi",
+			Disks: []PXEDisk{
+				{Name: "sda", Serial: "DISK-A", Model: "SSD-A", Size: s1, Location: "internal", Blocked: blk1},
+				{Name: "sdb", Serial: "DISK-B", Model: "SSD-B", Size: s2, Location: "internal", Blocked: blk2},
+				{Name: "sdc", Serial: "USB-KEEP", Model: "USB", Size: 64 * gb, Location: "external", Blocked: "External disk or unverified internal connection"},
+			},
+		}
+	}
+	u22, _ := pxeProfile("ubuntu-22.04")
+	u20, _ := pxeProfile("ubuntu-20.04")
+	u22Desk, _ := pxeProfile("ubuntu-22.04-desktop")
+	u26Desk, _ := pxeProfile("ubuntu-26.04-desktop")
+	rocky9, _ := pxeProfile("rocky-9")
+	deb12, _ := pxeProfile("debian-12")
+
+	// 1. Healthy Intel IMSM BIOS RAID (with USB) auto-recommends bios-raid-imsm.
+	imsm := biosRAIDInventory("uefi")
+	for _, p := range []Profile{u22, rocky9, deb12} {
+		plan, status := recommendedStoragePlan(imsm, p, pxeLocalSelection)
+		if plan == nil || plan.Mode != storageBIOSRAIDIMSM || !strings.Contains(status, "Intel IMSM BIOS RAID") {
+			t.Fatalf("%s: expected bios-raid-imsm recommendation, got plan=%+v status=%q", p.ID, plan, status)
+		}
+	}
+	// IMSM with old LVM/swap on the logical volume still recommends bios-raid-imsm.
+	imsmOld := biosRAIDInventory("uefi")
+	imsmOld.Disks[0].Blocked = "Active swap"
+	if plan, _ := recommendedStoragePlan(imsmOld, u22, pxeLocalSelection); plan == nil || plan.Mode != storageBIOSRAIDIMSM {
+		t.Fatalf("expected bios-raid-imsm for old-swap IMSM volume, got %+v", plan)
+	}
+	// IMSM on ubuntu-20.04, Ubuntu Legacy BIOS, or any Desktop must NOT auto-recommend.
+	for _, tc := range []struct {
+		p   Profile
+		inv PXEInventory
+	}{
+		{u20, imsm},
+		{u22, biosRAIDInventory("bios")},
+		{u22Desk, imsm},
+		{u26Desk, imsm},
+	} {
+		if plan, _ := recommendedStoragePlan(tc.inv, tc.p, pxeLocalSelection); plan != nil {
+			t.Fatalf("%s/%s unexpectedly recommended %+v", tc.p.ID, tc.inv.Firmware, plan)
+		}
+	}
+	// IMSM + extra internal disk, degraded IMSM, or 2 IMSM volumes must NOT auto-recommend.
+	imsmExtra := biosRAIDInventory("uefi")
+	imsmExtra.Disks = append(imsmExtra.Disks, PXEDisk{Name: "nvme0n1", Serial: "EXTRA-NVME", Size: 480 * gb, Location: "internal"})
+	if plan, status := recommendedStoragePlan(imsmExtra, u22, pxeLocalSelection); plan != nil || !strings.Contains(status, "additional internal") {
+		t.Fatalf("IMSM with extra internal disk must not auto-recommend: plan=%+v status=%q", plan, status)
+	}
+	imsmDeg := biosRAIDInventory("uefi")
+	imsmDeg.Disks[0].Blocked = "BIOS RAID volume is degraded or inactive"
+	if plan, _ := recommendedStoragePlan(imsmDeg, u22, pxeLocalSelection); plan != nil {
+		t.Fatalf("degraded IMSM must not auto-recommend: %+v", plan)
+	}
+	imsmTwo := biosRAIDInventory("uefi")
+	vol2 := imsmTwo.Disks[0]
+	vol2.Name = "md125"
+	vol2.Serial = "imsm:99999999:88888888:77777777:66666666"
+	imsmTwo.Disks = append([]PXEDisk{vol2}, imsmTwo.Disks...)
+	if plan, _ := recommendedStoragePlan(imsmTwo, u22, pxeLocalSelection); plan != nil {
+		t.Fatalf("multi-volume IMSM must not auto-recommend: %+v", plan)
+	}
+
+	// 2. No BIOS RAID + exactly 2 matching internal disks (<= 10% capacity diff) -> raid1-lvm.
+	for _, pair := range []PXEInventory{
+		barePair(480*gb, 480*gb, "", ""),
+		barePair(480*gb, 512*gb, "", ""),
+		barePair(960*gb, 1000*gb, "Existing LVM/RAID: prepare storage separately", "Active swap"),
+	} {
+		for _, p := range []Profile{u22, u20, rocky9, deb12} {
+			plan, status := recommendedStoragePlan(pair, p, pxeLocalSelection)
+			if plan == nil || plan.Mode != storageRAID1LVM || strings.Join(plan.DiskSerials, " ") != "DISK-A DISK-B" {
+				t.Fatalf("%s: expected raid1-lvm recommendation, got plan=%+v status=%q", p.ID, plan, status)
+			}
+		}
+	}
+	// Non-matching policies or any Desktop profile must never auto-recommend raid1-lvm.
+	for _, dp := range []Profile{u22Desk, u26Desk} {
+		if plan, _ := recommendedStoragePlan(barePair(480*gb, 480*gb, "", ""), dp, pxeLocalSelection); plan != nil {
+			t.Fatalf("%s must not auto-recommend raid1-lvm: %+v", dp.ID, plan)
+		}
+	}
+	for _, pol := range []string{pxeConsole, pxeSingleInternal} {
+		if plan, _ := recommendedStoragePlan(barePair(480*gb, 480*gb, "", ""), u22, pol); plan != nil {
+			t.Fatalf("policy %s must not auto-recommend raid1-lvm: %+v", pol, plan)
+		}
+	}
+
+	// 3. Negative cases that MUST NOT auto-recommend software RAID1.
+	negatives := []struct {
+		name       string
+		inv        PXEInventory
+		wantStatus string
+	}{
+		{"size-mismatch-480g-vs-4tb", barePair(480*gb, 4000*gb, "", ""), ">10%"},
+		{"size-mismatch-480g-vs-960g", barePair(480*gb, 960*gb, "", ""), ">10%"},
+		{"unassembled-isw-raid", barePair(480*gb, 480*gb, "Unsupported storage metadata: isw_raid_member", "Unsupported storage metadata: isw_raid_member"), "Onboard RAID metadata"},
+		{"ddf-raid", barePair(480*gb, 480*gb, "Unsupported storage metadata: ddf_raid_member", ""), "Onboard RAID metadata"},
+		{"mounted-disk", barePair(480*gb, 480*gb, "Mounted disk", ""), "not both eligible"},
+		{"small-disk", barePair(100*gb, 100*gb, "", ""), "not both eligible"},
+		{"three-internal-disks", func() PXEInventory {
+			i := barePair(480*gb, 480*gb, "", "")
+			i.Disks = append(i.Disks, PXEDisk{Name: "nvme0n1", Serial: "DISK-C", Size: 480 * gb, Location: "internal"})
+			return i
+		}(), "only to 2 matching disks"},
+		{"unknown-location-third-disk", func() PXEInventory {
+			i := barePair(480*gb, 480*gb, "", "")
+			i.Disks = append(i.Disks, PXEDisk{Name: "sdd", Serial: "ISCSI-D", Size: 480 * gb, Location: "unknown"})
+			return i
+		}(), "unknown-location"},
+		{"duplicate-serial-with-usb", func() PXEInventory {
+			i := barePair(480*gb, 480*gb, "", "")
+			i.Disks[2].Serial = "DISK-A"
+			return i
+		}(), "distinct verified serials"},
+		{"single-internal-disk", PXEInventory{
+			Version: pxeInventoryVersion, MAC: "52:54:00:44:55:77", Firmware: "uefi",
+			Disks: []PXEDisk{{Name: "sda", Serial: "DISK-A", Size: 480 * gb, Location: "internal"}},
+		}, ""},
+	}
+	for _, tc := range negatives {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, status := recommendedStoragePlan(tc.inv, u22, pxeLocalSelection)
+			if plan != nil {
+				t.Fatalf("%s unexpectedly recommended %+v (status=%q)", tc.name, plan, status)
+			}
+			if tc.wantStatus != "" && !strings.Contains(status, tc.wantStatus) {
+				t.Fatalf("%s status=%q, want substring %q", tc.name, status, tc.wantStatus)
+			}
+		})
+	}
+
+	// 4. End-to-end /discover returns recommended_mode & recommended_disks for both JSON and Debian text formats,
+	// while keeping automatic_disk empty (never silent auto-erase).
+	s, e := pxeFixture(t, "ubuntu-22.04")
+	ticket := pxeTicket(t, s, e, barePair(480*gb, 500*gb, "", ""))
+	if ticket["automatic_disk"] != "" || ticket["recommended_mode"] != storageRAID1LVM || ticket["recommended_disks"] != "DISK-A DISK-B" {
+		t.Fatalf("unexpected JSON discover recommendation: %+v", ticket)
+	}
+	ticketIMSM := pxeTicket(t, s, e, imsm)
+	if ticketIMSM["automatic_disk"] != "" || ticketIMSM["recommended_mode"] != storageBIOSRAIDIMSM ||
+		ticketIMSM["recommended_disks"] != imsm.Disks[0].Serial+" MEMBER-A MEMBER-B" {
+		t.Fatalf("unexpected JSON IMSM discover recommendation: %+v", ticketIMSM)
+	}
+	sd, ed := pxeFixture(t, "debian-12")
+	raw, _ := json.Marshal(barePair(480*gb, 500*gb, "", ""))
+	req := httptest.NewRequest("POST", "/pxe/"+ed.ID+"/discover", bytes.NewReader(raw))
+	req.Header.Set("Authorization", "Bearer "+ed.Token)
+	req.Header.Set("Accept", "text/x-ventoy-preseed")
+	w := httptest.NewRecorder()
+	sd.Handler().ServeHTTP(w, req)
+	mustCode(t, w, 200)
+	fields := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(w.Body.String()), "\n") {
+		k, v, _ := strings.Cut(line, "=")
+		fields[k] = v
+	}
+	if fields["automatic_disk"] != "" || fields["recommended_mode"] != storageRAID1LVM || fields["recommended_disks"] != "DISK-A DISK-B" {
+		t.Fatalf("unexpected Debian discover recommendation: %+v", fields)
 	}
 }

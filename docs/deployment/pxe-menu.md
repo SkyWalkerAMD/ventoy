@@ -92,6 +92,19 @@ Ubuntu 安装器发生致命错误时，使用本次任务专属凭据回报 `fa
 
 单盘使用 GPT 直接分区；双盘保留 RAID1 + LVM 结构，只有 home 使用余下空间。UEFI 双盘各有独立 1 GiB ESP；传统 BIOS 使用 BIOS 引导分区，不挂载 `/boot/efi`。普通 ISO 手动分区仍由用户在安装器中选择，setup 不会改变分区。发布新规则不会重分区已经安装的机器。
 
+### 自动识别 RAID 状态与软 RAID1 自动推荐（`single-or-console`）
+
+从 `0.3.0-alpha.81` 起，服务端 `/discover` 与 Python / Debian PXE 客户端协同自动识别当前机器的 RAID 状态，对所有支持软 RAID1 的 Linux Server 自动入口（Ubuntu Server、CentOS / Rocky / AlmaLinux / RHEL 7–10、Debian 10–13；Ubuntu Desktop 保持单盘不自动推荐）生效，且**始终要求 `tty9` 上一次 `yes` 人工确认（绝不静默清盘），按 `m` 可随时切回完整手动选盘菜单**：
+
+- **检测到健康板载 Intel IMSM BIOS RAID 单卷（且无额外内置物理盘、无未知位置磁盘）**：直接在 `tty9` 展示识别结果、逻辑卷与全部底层成员盘序列号及分区预览；输入 `yes` 保留板载 RAID 元数据直接安装，无需手动输盘号。
+- **未检测到板载 RAID，且恰好存在 2 块合格内置物理盘（均 ≥ 120 GB、序列号唯一且非 `imsm:`、无挂载/只读/板载 RAID/ZFS/btrfs 等不安全元数据、容量相差 ≤ 10% 即 `hi - lo <= lo / 10`，兼容 480 GB vs 500/512 GB、960 GB vs 1 TB）**：直接在 `tty9` 推荐双盘软 **RAID1 + LVM** 并展示两盘型号、序列号与分区预览；输入 `yes` 直接创建双盘软 RAID1 + LVM 安装（无需手动输入 `r` 与 `1 2`），输入 `m` 切回手动选盘菜单。
+- **单块可用内置盘（含独立硬件 RAID 卡呈现的单逻辑卷）**：继续沿用原单盘自动安装规则，不叠加软 RAID。
+- **以下场景不自动推荐，自动输出明确 `RAID Status` 原因并进入完整手动 `tty9` 菜单**：
+  - 检测到 ≥ 3 块内置物理盘（防止误清数据盘）；
+  - 2 块内置盘容量差距超过 10%（如 480 GB + 960 GB / 4 TB）；
+  - 板载 RAID 卷旁边还有额外内置盘、多卷/降级/异常 IMSM、或仅检测到未组装的 `isw_raid_member` / `ddf_raid_member` 元数据（含同时存在活动 swap 的情况，元数据优先级高于 `Active swap`）；
+  - 存在位置不明（`unknown`）的磁盘、外置盘与内置盘序列号冲突、Ubuntu 20.04 / Legacy BIOS 下的 IMSM 卷，或服务端与客户端推荐结果不一致（双端不一致自动 fail-safe 回退手动菜单）。
+
 ### 主板板载 Intel IMSM BIOS RAID 逻辑卷（`bios-raid-imsm`）
 
 主板 BIOS 开启 Intel VMD / RSTe / IMSM 板载 RAID 并创建单一逻辑卷后，安装环境会将底层物理盘识别为 `isw_raid_member`，并由 Linux `mdadm` 组装出外部 IMSM 容器（如 `/dev/md127`，`external:imsm`）与逻辑卷（如 `/dev/md126`，`external:/md127/0`）。

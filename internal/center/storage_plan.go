@@ -209,3 +209,121 @@ func storageConfirmation(plan StoragePlan) string {
 	// identifies the primary boot disk and cannot silently change after yes.
 	return "ERASE RAID1 " + plan.DiskSerials[0] + " " + plan.DiskSerials[1]
 }
+
+// similarDiskCapacity allows up to 10% capacity spread (e.g. 480 GB vs 512 GB,
+// 960 GB vs 1 TB) using overflow-free integer arithmetic.
+func similarDiskCapacity(a, b int64) bool {
+	if a <= 0 || b <= 0 {
+		return false
+	}
+	lo, hi := a, b
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	return hi-lo <= lo/10
+}
+
+// recommendedStoragePlan automatically detects onboard Intel IMSM BIOS RAID vs
+// bare internal disks and returns an advisory plan that still requires explicit
+// operator yes confirmation on tty9 (never silent auto-erase).
+func recommendedStoragePlan(inv PXEInventory, p Profile, policy string) (*StoragePlan, string) {
+	if policy != pxeLocalSelection || !raidInstaller(p) || p.Desktop {
+		return nil, ""
+	}
+	var biosVols []PXEDisk
+	var internalPhys []PXEDisk
+	hasUnknown := false
+	hasOnboardRAIDMeta := false
+	serialCount := map[string]int{}
+	for _, d := range inv.Disks {
+		if d.Serial != "" {
+			serialCount[d.Serial]++
+		}
+		if d.Kind == storageBIOSRAIDIMSM {
+			biosVols = append(biosVols, d)
+			continue
+		}
+		if d.Kind != "" {
+			hasUnknown = true
+			continue
+		}
+		switch d.Location {
+		case "internal":
+			internalPhys = append(internalPhys, d)
+			if strings.Contains(d.Blocked, "isw_raid_member") || strings.Contains(d.Blocked, "ddf_raid_member") {
+				hasOnboardRAIDMeta = true
+			}
+		case "external":
+			// External/USB disks never participate in or block RAID auto-detection.
+		default:
+			hasUnknown = true
+		}
+	}
+	if len(biosVols) > 0 {
+		if len(biosVols) > 1 {
+			return nil, "Multiple BIOS RAID volumes detected; select target manually."
+		}
+		if hasUnknown {
+			return nil, "BIOS RAID detected alongside unverified storage; select target manually."
+		}
+		if !biosRAIDInstaller(p) {
+			return nil, "BIOS IMSM RAID detected, but this OS profile does not support automatic BIOS RAID."
+		}
+		if p.Installer == "autoinstall" && inv.Firmware != "uefi" {
+			return nil, "BIOS IMSM RAID detected, but Ubuntu automatic BIOS RAID requires UEFI firmware."
+		}
+		vol := biosVols[0]
+		plan := &StoragePlan{
+			Mode:        storageBIOSRAIDIMSM,
+			DiskSerials: append([]string{vol.Serial}, vol.MemberSerials...),
+		}
+		if err := validateStoragePlan(plan, inv.Disks); err != nil {
+			return nil, "BIOS RAID detected, but target is not eligible for automatic selection."
+		}
+		if len(internalPhys) != len(vol.MemberSerials) {
+			return nil, "BIOS RAID detected with additional internal disk(s); select target manually."
+		}
+		memberSet := map[string]bool{}
+		for _, m := range vol.MemberSerials {
+			memberSet[m] = true
+		}
+		for _, d := range internalPhys {
+			if !memberSet[d.Serial] {
+				return nil, "BIOS RAID detected with additional internal disk(s); select target manually."
+			}
+		}
+		return plan, "Onboard Intel IMSM BIOS RAID detected; will preserve RAID metadata."
+	}
+	if hasUnknown {
+		return nil, "Unverified or unknown-location storage detected; select target manually."
+	}
+	if hasOnboardRAIDMeta {
+		return nil, "Onboard RAID metadata detected without a healthy logical volume; check BIOS RAID settings."
+	}
+	if len(internalPhys) == 1 {
+		return nil, ""
+	}
+	if len(internalPhys) > 2 {
+		return nil, fmt.Sprintf("No onboard BIOS RAID detected (%d internal disks found; auto software RAID1 applies only to 2 matching disks).", len(internalPhys))
+	}
+	if len(internalPhys) != 2 {
+		return nil, ""
+	}
+	d1, d2 := internalPhys[0], internalPhys[1]
+	if d1.Serial == "" || d2.Serial == "" || d1.Serial == d2.Serial ||
+		strings.HasPrefix(d1.Serial, "imsm:") || strings.HasPrefix(d2.Serial, "imsm:") ||
+		serialCount[d1.Serial] != 1 || serialCount[d2.Serial] != 1 {
+		return nil, "No onboard BIOS RAID detected (2 internal disks lack distinct verified serials)."
+	}
+	plan := &StoragePlan{
+		Mode:        storageRAID1LVM,
+		DiskSerials: []string{d1.Serial, d2.Serial},
+	}
+	if err := validateStoragePlan(plan, inv.Disks); err != nil {
+		return nil, "No onboard BIOS RAID detected (2 internal disks are not both eligible for automatic software RAID1)."
+	}
+	if !similarDiskCapacity(d1.Size, d2.Size) {
+		return nil, "No onboard BIOS RAID detected (2 internal disks differ in capacity by >10%; select manually or press r for RAID1 + LVM)."
+	}
+	return plan, "No onboard BIOS RAID detected; 2 matching internal disks eligible for automatic software RAID1 + LVM."
+}

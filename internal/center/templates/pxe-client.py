@@ -353,10 +353,10 @@ def inventory(mac):
             else:
                 if any(mount != '[SWAP]' for mount in mounts):
                     blocked = 'Mounted disk'
-                elif mounts:
-                    blocked = 'Active swap'
                 elif signatures & UNSUPPORTED_STORAGE:
                     blocked = 'Unsupported storage metadata: ' + ', '.join(sorted(signatures & UNSUPPORTED_STORAGE))
+                elif mounts:
+                    blocked = 'Active swap'
                 elif signatures & {'LVM2_member', 'linux_raid_member'}:
                     blocked = 'Existing LVM/RAID: prepare storage separately'
         disks.append(dict(name=name,serial=serial,model=row['MODEL'],size=int(row['SIZE']),blocked=blocked,location=location))
@@ -541,11 +541,173 @@ def choose_raid(inv, console, filesystem='ext4'):
         return serials[0], 'ERASE RAID1 ' + ' '.join(serials), dict(mode='raid1-lvm', disk_serials=serials)
     raise RuntimeError('No valid RAID member pair selected after 3 attempts')
 
-def choose(inv, info, console, filesystem='ext4'):
+def similar_disk_capacity(a, b):
+    if a <= 0 or b <= 0:
+        return False
+    lo, hi = (a, b) if a <= b else (b, a)
+    return (hi - lo) <= (lo // 10)
+
+def detect_auto_raid(inv, info):
+    if (info.get('disk_policy') != 'single-or-console' or
+            SETTINGS.get('installer') not in ('autoinstall', 'kickstart', 'preseed') or
+            SETTINGS.get('auto_raid', 'yes') != 'yes'):
+        return '', [], ''
+    allowed = ('', 'Existing LVM/RAID: prepare storage separately', 'Active swap')
+    bios_vols = []
+    internal_phys = []
+    has_unknown = False
+    has_onboard_meta = False
+    serial_counts = {}
+    for d in inv['disks']:
+        s = d.get('serial', '')
+        if s:
+            serial_counts[s] = serial_counts.get(s, 0) + 1
+        kind = d.get('kind', '')
+        if kind == 'bios-raid-imsm':
+            bios_vols.append(d)
+            continue
+        if kind:
+            has_unknown = True
+            continue
+        loc = d.get('location')
+        if loc == 'internal':
+            internal_phys.append(d)
+            blk = d.get('blocked', '')
+            if 'isw_raid_member' in blk or 'ddf_raid_member' in blk:
+                has_onboard_meta = True
+        elif loc != 'external':
+            has_unknown = True
+    if bios_vols:
+        if len(bios_vols) > 1:
+            return '', [], 'Multiple BIOS RAID volumes detected; select target manually.'
+        if has_unknown:
+            return '', [], 'BIOS RAID detected alongside unverified storage; select target manually.'
+        if SETTINGS.get('bios_raid', 'yes' if SETTINGS.get('installer') in ('autoinstall', 'kickstart', 'preseed') else 'no') != 'yes':
+            return '', [], 'BIOS IMSM RAID detected, but this OS profile does not support automatic BIOS RAID.'
+        if SETTINGS.get('installer') == 'autoinstall' and inv.get('firmware') != 'uefi':
+            return '', [], 'BIOS IMSM RAID detected, but Ubuntu automatic BIOS RAID requires UEFI firmware.'
+        vol = bios_vols[0]
+        vserial = vol.get('serial', '')
+        members = list(vol.get('member_serials') or [])
+        if (vol.get('location') != 'internal' or vol.get('size', 0) < 120000000000 or
+                vol.get('blocked', '') not in allowed or
+                not re.match(r'^imsm:[0-9a-f:]{8,80}$', vserial) or
+                serial_counts.get(vserial, 0) != 1 or
+                len(members) < 2 or len(members) > 16 or members != sorted(set(members))):
+            return '', [], 'BIOS RAID detected, but target is not eligible for automatic selection.'
+        member_set = set(members)
+        if len(internal_phys) != len(members):
+            return '', [], 'BIOS RAID detected with additional internal disk(s); select target manually.'
+        for d in internal_phys:
+            ms = d.get('serial', '')
+            if (ms not in member_set or serial_counts.get(ms, 0) != 1 or
+                    d.get('blocked', '') not in ('', 'Unsupported storage metadata: isw_raid_member')):
+                return '', [], 'BIOS RAID detected, but physical member verification failed; select target manually.'
+        return 'bios-raid-imsm', [vol], 'Onboard Intel IMSM BIOS RAID detected; will preserve RAID metadata.'
+    if has_unknown:
+        return '', [], 'Unverified or unknown-location storage detected; select target manually.'
+    if has_onboard_meta:
+        return '', [], 'Onboard RAID metadata detected without a healthy logical volume; check BIOS RAID settings.'
+    if len(internal_phys) == 1:
+        return '', [], ''
+    if len(internal_phys) > 2:
+        return '', [], 'No onboard BIOS RAID detected (%d internal disks found; auto software RAID1 applies only to 2 matching disks).' % len(internal_phys)
+    if len(internal_phys) != 2:
+        return '', [], ''
+    d1, d2 = internal_phys[0], internal_phys[1]
+    for d in (d1, d2):
+        ms = d.get('serial', '')
+        if (d.get('blocked', '') not in allowed or d.get('size', 0) < 120000000000 or
+                not re.match(r'^[A-Za-z0-9_.:/-]{1,120}$', ms) or ms.startswith('imsm:') or
+                serial_counts.get(ms, 0) != 1):
+            return '', [], 'No onboard BIOS RAID detected (2 internal disks are not both eligible for automatic software RAID1).'
+    if d1['serial'] == d2['serial']:
+        return '', [], 'No onboard BIOS RAID detected (2 internal disks lack distinct verified serials).'
+    if not similar_disk_capacity(d1['size'], d2['size']):
+        return '', [], 'No onboard BIOS RAID detected (2 internal disks differ in capacity by >10%; select manually or press r for RAID1 + LVM).'
+    return 'raid1-lvm', [d1, d2], 'No onboard BIOS RAID detected; 2 matching internal disks eligible for automatic software RAID1 + LVM.'
+
+def resolve_auto_raid(inv, info):
+    mode, disks, status = detect_auto_raid(inv, info)
+    if 'recommended_mode' in info:
+        srv_mode = info.get('recommended_mode') or ''
+        srv_disks = (info.get('recommended_disks') or '').split()
+        if mode == 'bios-raid-imsm':
+            local_serials = [disks[0]['serial']] + list(disks[0]['member_serials'])
+        elif mode == 'raid1-lvm':
+            local_serials = [d['serial'] for d in disks]
+        else:
+            local_serials = []
+        if srv_mode != mode or srv_disks != local_serials:
+            orig_mode = mode
+            mode, disks = '', []
+            if not srv_mode:
+                status = info.get('raid_status') or status or 'Controller and client RAID recommendation differed; select target manually.'
+            elif not orig_mode and status:
+                pass
+            else:
+                status = 'Controller and client RAID recommendation differed; select target manually.'
+    return mode, disks, status
+
+def confirm_auto_raid(inv, info, console, filesystem='ext4'):
+    mode, disks, status = resolve_auto_raid(inv, info)
+    if not mode:
+        return None, status
     print('\nVentoy Center - PXE automatic installation', file=console)
     print('System: ' + SETTINGS['iso'], file=console)
     print('Boot MAC: ' + inv['mac'], file=console)
-    print('Kernel will be locked; automatic package updates will be disabled.\n', file=console)
+    print('Kernel will be locked; automatic package updates will be disabled.', file=console)
+    print('RAID Status: ' + status + '\n', file=console)
+    if mode == 'bios-raid-imsm':
+        vol = disks[0]
+        print('Proposed Plan: BIOS RAID (Intel IMSM) volume (preserves RAID metadata)', file=console)
+        print('Target: /dev/%s  %.1f GiB  %s  SERIAL=%s' % (
+            vol['name'], vol['size']/float(1024**3), vol['model'], vol['serial']), file=console)
+        print('Members (IMSM metadata preserved): ' + ', '.join(vol['member_serials']), file=console)
+        if vol.get('blocked'):
+            print('Old partitions, swap and LVM/RAID on this BIOS RAID volume will be removed after membership checks.', file=console)
+        print(partition_preview([vol], filesystem, inv.get('firmware', 'uefi')), file=console)
+        print('ALL DATA ON THIS BIOS RAID VOLUME WILL BE ERASED. The Intel IMSM RAID container and member metadata will be preserved.', file=console)
+        ask = 'Type yes to erase this BIOS RAID volume and install, m for manual disk menu, or no / q to cancel. Attempt %d/3:'
+    else:
+        print('Proposed Plan: Software RAID1 mirror + LVM (2 matching internal disks)', file=console)
+        for d in disks:
+            note = ('  [' + d['blocked'] + ']') if d.get('blocked') else ''
+            print('Member: /dev/%s  %.1f GiB  %s  SERIAL=%s%s' % (
+                d['name'], d['size']/float(1024**3), d['model'], d['serial'], note), file=console)
+        print(partition_preview(disks, filesystem, inv.get('firmware', 'uefi')), file=console)
+        print('ALL DATA ON BOTH SELECTED DISKS WILL BE ERASED.\nRebuild: RAID1 mirror + LVM. Usable capacity is approximately the smaller disk.\nStorage spanning any unselected disk will stop this installation.', file=console)
+        ask = 'Type yes to erase BOTH disks and install RAID1 + LVM, m for manual disk menu, or no / q to cancel. Attempt %d/3:'
+    for attempt in range(1, 4):
+        print(ask % attempt, file=console)
+        console.flush()
+        answer = prompt(console, 'erase confirmation').lower()
+        if answer in ('no', 'q'):
+            raise RuntimeError('Installation canceled at the console')
+        if answer == 'm':
+            print('Switching to manual disk selection menu. Nothing has been erased.', file=console)
+            return None, status
+        if answer == 'yes':
+            if mode == 'bios-raid-imsm':
+                vol = disks[0]
+                serials = [vol['serial']] + list(vol['member_serials'])
+                return (vol['serial'], 'ERASE BIOSRAID ' + ' '.join(serials), dict(mode='bios-raid-imsm', disk_serials=serials)), status
+            serials = [d['serial'] for d in disks]
+            return (serials[0], 'ERASE RAID1 ' + ' '.join(serials), dict(mode='raid1-lvm', disk_serials=serials)), status
+        print('Please type yes, m, no or q. Empty Enter does not confirm. Nothing has been erased.', file=console)
+    raise RuntimeError('Erase confirmation did not match after 3 attempts; stopped')
+
+def choose(inv, info, console, filesystem='ext4'):
+    proposed, raid_status = confirm_auto_raid(inv, info, console, filesystem)
+    if proposed is not None:
+        return proposed
+    print('\nVentoy Center - PXE automatic installation', file=console)
+    print('System: ' + SETTINGS['iso'], file=console)
+    print('Boot MAC: ' + inv['mac'], file=console)
+    print('Kernel will be locked; automatic package updates will be disabled.', file=console)
+    if raid_status:
+        print('RAID Status: ' + raid_status, file=console)
+    print('', file=console)
     for index, disk in enumerate(inv['disks'], 1):
         status = disk['blocked']
         if disk.get('kind') == 'bios-raid-imsm':
@@ -673,7 +835,7 @@ def current_ticket(work, inv, info, issued_at):
     if uptime_seconds() - issued_at < TICKET_REFRESH_AFTER:
         return info['ticket']
     refreshed = api(work, 'discover', inv)
-    for field in ('disk_policy', 'preset_job', 'preset_disk', 'automatic_disk', 'filesystem', 'preset_filesystem'):
+    for field in ('disk_policy', 'preset_job', 'preset_disk', 'automatic_disk', 'filesystem', 'preset_filesystem', 'recommended_mode', 'recommended_disks'):
         if refreshed.get(field) != info.get(field):
             raise RuntimeError('PXE authorization changed while waiting at the console; boot the entry again')
     return refreshed['ticket']
