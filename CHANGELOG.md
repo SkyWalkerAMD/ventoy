@@ -1,5 +1,9 @@
 # 开发记录
 
+## Unreleased
+
+- Rewrite commented `# deb` / `# deb-src` cache lines (e.g., `# deb-src http://192.168.1.2:26081/installer-cache/...`) back to official Ubuntu mirrors in `internal/center/templates/ubuntu-restore-apt.sh` while leaving unrelated prose comments untouched and ignoring unrewritten commented lines when deciding whether to remove `90ventoy-installer-cache`. Extend `scripts/validate_ubuntu_restore_apt.py` (2/2 tests + 2/2 mutations verified on Linux).
+
 ## 0.3.0-alpha.84 — 2026-12-21
 
 - Fix missing onboard NIC drivers (e.g., Intel `I226-V` / `igc.ko`) after Ubuntu Server `auto:1` and manual PXE installs by updating `internal/center/templates/ubuntu-kernel.py` to append and lock `linux-modules-extra-<release>` alongside `linux-image-<release>` whenever the media provides a version-matched extra modules package (`packages[extra] == packages[image]`). Refuses symlinked `config_path`, preserves existing `config["packages"]` entries without duplicates, validates `list[str]`, and omits `sort_keys` for Ubuntu 20.04.3 PyYAML compatibility.

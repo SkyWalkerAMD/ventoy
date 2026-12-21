@@ -81,12 +81,16 @@ def _rewrite_list_text(text):
     for raw in text.splitlines(keepends=True):
         ending = "\n" if raw.endswith("\n") else ""
         line = raw[:-1] if ending else raw
-        m = re.match(r"^([ \t]*deb(?:-src)?[ \t]+(?:\[[^\]]*\][ \t]+)?)(\S+)(.*)$", line)
+        m = re.match(
+            r"^([ \t]*)(#[ \t]*)?(deb(?:-src)?[ \t]+(?:\[[^\]]*\][ \t]+)?)(\S+)(.*)$",
+            line,
+        )
         if m:
-            updated_uri = _rewrite_uri(m.group(2))
-            if _has_cache_uri(updated_uri):
+            is_comment = bool(m.group(2))
+            updated_uri = _rewrite_uri(m.group(4))
+            if not is_comment and _has_cache_uri(updated_uri):
                 remaining_cache = True
-            line = m.group(1) + updated_uri + m.group(3)
+            line = m.group(1) + (m.group(2) or "") + m.group(3) + updated_uri + m.group(5)
         out.append(line + ending)
     return "".join(out), remaining_cache
 

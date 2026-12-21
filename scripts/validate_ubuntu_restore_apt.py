@@ -35,6 +35,10 @@ class UbuntuRestoreAPTTests(unittest.TestCase):
             src.write_bytes(
                 b'# comment http://192.168.1.2:26081/installer-cache/ubuntu \xff\xfe\n'
                 b'deb http://192.168.1.2:26081/installer-cache/ubuntu jammy main restricted\n'
+                b'# deb-src http://192.168.1.2:26081/installer-cache/ubuntu jammy main restricted\n'
+                b'#deb-src [arch=amd64] http://192.168.1.2:26081/installer-cache/ubuntu-security/ jammy-security main\n'
+                b'# deb http://[240e:0001:0002::2]:26081/installer-cache/ubuntu jammy universe\n'
+                b'# deb-src http://example.com:26081/installer-cache/ubuntu jammy multiverse\n'
                 b'deb-src [arch=amd64] http://192.168.1.2:26081/installer-cache/ubuntu/ jammy-updates main\n'
                 b'deb http://192.168.1.2:26081/installer-cache/ubuntu-security jammy-security main\n'
                 b'deb http://[240e:0001:0002::2]:26081/installer-cache/ubuntu jammy universe\n'
@@ -61,6 +65,10 @@ class UbuntuRestoreAPTTests(unittest.TestCase):
             got = src.read_bytes()
             self.assertIn(b'# comment http://192.168.1.2:26081/installer-cache/ubuntu \xff\xfe\n', got)
             self.assertIn(b'deb https://archive.ubuntu.com/ubuntu jammy main restricted\n', got)
+            self.assertIn(b'# deb-src https://archive.ubuntu.com/ubuntu jammy main restricted\n', got)
+            self.assertIn(b'#deb-src [arch=amd64] https://security.ubuntu.com/ubuntu/ jammy-security main\n', got)
+            self.assertIn(b'# deb https://archive.ubuntu.com/ubuntu jammy universe\n', got)
+            self.assertIn(b'# deb-src http://example.com:26081/installer-cache/ubuntu jammy multiverse\n', got)
             self.assertIn(b'deb-src [arch=amd64] https://archive.ubuntu.com/ubuntu/ jammy-updates main\n', got)
             self.assertIn(b'deb https://security.ubuntu.com/ubuntu jammy-security main\n', got)
             self.assertIn(b'deb https://archive.ubuntu.com/ubuntu jammy universe\n', got)
@@ -70,8 +78,14 @@ class UbuntuRestoreAPTTests(unittest.TestCase):
             self.assertTrue(cache_conf.exists())
             self.assertTrue(keep.exists())
 
-            # Once no /installer-cache/ URI remains, 90ventoy-installer-cache is removed.
-            src.write_bytes(got.replace(b'http://example.com:26081/installer-cache/ubuntu', b'https://example.com/ubuntu'))
+            # Once no active /installer-cache/ URI remains (even with an unrewritten commented # deb-src),
+            # 90ventoy-installer-cache is removed.
+            src.write_bytes(
+                got.replace(
+                    b'deb http://example.com:26081/installer-cache/ubuntu jammy multiverse\n',
+                    b'deb https://example.com/ubuntu jammy multiverse\n',
+                )
+            )
             self._run_restore(apt, archived=False, cache_url='http://192.168.1.2:26081/installer-cache')
             self.assertFalse(cache_conf.exists())
             self.assertTrue(keep.exists())
