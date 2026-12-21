@@ -59,4 +59,13 @@ with tempfile.TemporaryDirectory() as tmp:
         manual.prepare(answer, release, packages, kernel['lock_installer_kernel'], version)
         apt = yaml.safe_load(answer.read_text())['apt']
         assert set(apt) == {'conf', 'preferences'}
-print('PASS: all manual screens remain interactive, stock APT mirror preserved, exact kernel policy, idempotency and external answer preservation')
+    extra_pkg = 'linux-modules-extra-' + release
+    extra_dir = root / 'with-extra'
+    extra_dir.mkdir()
+    extra_answer = extra_dir / 'autoinstall.yaml'
+    manual.prepare(extra_answer, release, packages + extra_pkg + '\t5.15.0-78.85\tinstalled\n', kernel['lock_installer_kernel'], '22.04')
+    extra_cfg = yaml.safe_load(extra_answer.read_text())
+    assert set(extra_cfg) == {'version', 'interactive-sections', 'refresh-installer', 'apt', 'kernel', 'packages'}
+    assert extra_cfg['packages'] == [extra_pkg]
+    assert set(extra_cfg['apt']) == {'conf', 'preferences'}
+print('PASS: all manual screens remain interactive, stock APT mirror preserved, exact kernel policy, extra modules installed, idempotency and external answer preservation')

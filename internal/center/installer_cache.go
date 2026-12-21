@@ -98,6 +98,9 @@ func (s *Server) cacheRenderSettingsAt(d *renderData, ipv6 bool) {
 	if d.Target.Archived {
 		d.CacheDirectory += "-archive"
 	}
+	if alt := s.installerCacheEndpoint(!ipv6); alt != nil {
+		d.AltInstallerCache = alt.String()
+	}
 }
 
 func installerUpstream(origin, name string) (string, error) {

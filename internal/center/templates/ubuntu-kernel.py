@@ -52,6 +52,8 @@ def lock_installer_kernel(config_path, release, package_output):
     if image not in packages:
         raise ValueError("Live media does not contain its booted kernel package; refusing to substitute a newer kernel")
     path = Path(config_path)
+    if path.is_symlink():
+        raise ValueError("Refusing symlinked autoinstall configuration")
     document = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(document, dict):
         raise ValueError("Invalid autoinstall configuration")
@@ -62,6 +64,19 @@ def lock_installer_kernel(config_path, release, package_output):
     if not isinstance(apt, dict) or "preferences" in apt or "kernel" in config:
         raise ValueError("Unexpected custom kernel/apt preferences; review before installation")
     config["kernel"] = {"package": image}
+    extra = "linux-modules-extra-" + release
+    if extra in packages:
+        if packages[extra] != packages[image]:
+            raise ValueError("Mismatched linux-modules-extra version; refusing inconsistent kernel lock")
+        if "packages" in config:
+            pkg_list = config["packages"]
+            if not isinstance(pkg_list, list) or not all(isinstance(item, str) for item in pkg_list):
+                raise ValueError("Invalid packages configuration; expected a list of package names")
+        else:
+            pkg_list = []
+        if extra not in pkg_list:
+            pkg_list.append(extra)
+        config["packages"] = pkg_list
     apt["preferences"] = [
         {"package": name, "pin": "version " + version, "pin-priority": 1001}
         for name, version in sorted(packages.items())

@@ -38,8 +38,9 @@ type renderData struct {
 	UbuntuSizes     string
 	StorageSizing   string
 	StoragePreview  string
-	InstallerCache  string
-	CacheHost       string
+	InstallerCache    string
+	AltInstallerCache string
+	CacheHost         string
 	CacheDirectory  string
 	StorageGuard    string
 	StorageRecipe   string
@@ -60,6 +61,7 @@ type renderData struct {
 	ServerInit      string
 	UbuntuKernel    string
 	UbuntuReboot    string
+	RestoreAPT      string
 	PXEMenu         bool
 	PXESettings     string
 	PXEISO          string
@@ -314,6 +316,12 @@ func (s *Server) renderJobFiles(j PrivateJob, origin string, ipv6, includeMedia 
 		}
 		if j.OS == "ubuntu" {
 			name = "user-data"
+			if d.InstallerCache != "" || d.AltInstallerCache != "" {
+				d.RestoreAPT, err = render("ubuntu-restore-apt.sh", d)
+				if err != nil {
+					return nil, err
+				}
+			}
 			d.UbuntuReboot, err = render("ubuntu-reboot.sh", d)
 			if err != nil {
 				return nil, err

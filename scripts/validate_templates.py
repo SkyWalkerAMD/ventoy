@@ -174,6 +174,18 @@ for release in ("20.04", "22.04", "24.04", "24.10", "25.04", "26.04"):
         assert "/etc/profile.d/80-systemd-osc-context.sh" in late
         check_bootstrap_unit(late, f"ubuntu-{release}/{firmware}")
         assert late.index("systemctl enable ventoy-center-bootstrap.service") < late.index("/bin/sh /run/ventoy-center-ubuntu-reboot.sh")
+        if "/usr/local/sbin/ventoy-restore-apt" in late:
+            if "copy-to-target.sh --automatic /target" in late:
+                assert late.index("copy-to-target.sh --automatic /target") < late.index("/usr/local/sbin/ventoy-restore-apt")
+            assert late.index("/usr/local/sbin/ventoy-restore-apt") < late.index("/bin/sh /run/ventoy-center-ubuntu-reboot.sh")
+            restore_b64 = re.search(r"printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d > /target/usr/local/sbin/ventoy-restore-apt", late)
+            assert restore_b64, f"Missing restore-apt script in ubuntu-{release}/{firmware}"
+            restore_src = decode_script(restore_b64.group(1))
+            shell_check(restore_src)
+            if release in ("24.10", "25.04"):
+                assert "python3 - 'archived'" in restore_src
+            else:
+                assert "python3 - 'active'" in restore_src
         assert config["shutdown"] == "reboot"
         if True:
             with tarfile.open(path.parent / "ubuntu-iventoy.tar.gz", "r:gz") as archive:
@@ -261,6 +273,9 @@ for directory in sorted((root / "password-policy").iterdir()):
             shell_check(decoded)
             nested_late = decode_script(re.search(r"printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d > /target/root/ventoy-center-late\.sh", decoded).group(1))
             check_bootstrap_unit(nested_late, f"password-policy/{directory.name}")
+            if "/target/root/ventoy-restore-apt.sh" in decoded:
+                assert decoded.index("apt-get install -y --no-install-recommends") < decoded.index("/target/root/ventoy-restore-apt.sh")
+                assert decoded.index("/target/root/ventoy-restore-apt.sh") < decoded.index("/bin/sh /run/ventoy-center-ubuntu-reboot.sh")
         else:
             assert "passwd/root-password-crypted password " + policy_hash in text
         assert "passwd/user-password-crypted password " + policy_hash in text

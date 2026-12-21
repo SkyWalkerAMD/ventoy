@@ -132,7 +132,11 @@ autoinstall:
       printf '%s' {{sh (b64 .UpdatePolicy)}} | base64 -d > /target/usr/local/sbin/ventoy-center-update-policy
       chmod 0700 /target/usr/local/sbin/ventoy-center-update-policy
       curtin in-target --target=/target -- /bin/sh /usr/local/sbin/ventoy-center-update-policy --apply --offline
-      curtin in-target --target=/target -- /bin/sh -eu -c '
+{{if .RestoreAPT}}      printf '%s' {{sh (b64 .RestoreAPT)}} | base64 -d > /target/usr/local/sbin/ventoy-restore-apt
+      chmod 0700 /target/usr/local/sbin/ventoy-restore-apt
+      curtin in-target --target=/target -- /bin/sh /usr/local/sbin/ventoy-restore-apt
+      rm -f -- /target/usr/local/sbin/ventoy-restore-apt
+{{end}}      curtin in-target --target=/target -- /bin/sh -eu -c '
         vc_osc=/etc/profile.d/80-systemd-osc-context.sh
         vc_mask=/etc/tmpfiles.d/20-systemd-osc-context.conf
         if [ ! -L /etc/profile.d ] && [ ! -L /etc/tmpfiles.d ] && { [ -L "$vc_osc" ] || [ -f /usr/lib/tmpfiles.d/20-systemd-osc-context.conf ] || [ -f /lib/tmpfiles.d/20-systemd-osc-context.conf ]; }; then

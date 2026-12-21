@@ -1,6 +1,7 @@
 package center
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -60,13 +62,15 @@ func TestInstallerCacheConfigAndInstallerRouting(t *testing.T) {
 		}
 	}
 	s.config = valid
+	s.config.PXEIPv6URL = "https://[240e:1:2::2]:26080"
 	s.ca, _ = syntheticServicePEM(t)
 	j := createFixtureJob(t, s, "ubuntu", false)
-	for _, tc := range []struct{ profile, os, file, want string }{
-		{"ubuntu-22.04", "ubuntu", "user-data", "/installer-cache/ubuntu"},
-		{"ubuntu-24.10", "ubuntu", "user-data", "/installer-cache/ubuntu-archive"},
-		{"debian-12", "debian", "preseed.cfg", "/installer-cache/debian"},
-		{"debian-10", "debian", "preseed.cfg", "/installer-cache/debian-archive"},
+	restoreRE := regexp.MustCompile(`printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d > /target/usr/local/sbin/ventoy-restore-apt`)
+	for _, tc := range []struct{ profile, os, file, want, mode string }{
+		{"ubuntu-22.04", "ubuntu", "user-data", "/installer-cache/ubuntu", "active"},
+		{"ubuntu-24.10", "ubuntu", "user-data", "/installer-cache/ubuntu-archive", "archived"},
+		{"debian-12", "debian", "preseed.cfg", "/installer-cache/debian", ""},
+		{"debian-10", "debian", "preseed.cfg", "/installer-cache/debian-archive", ""},
 	} {
 		j.Profile, j.OS = tc.profile, tc.os
 		files, err := s.renderFiles(j)
@@ -78,6 +82,20 @@ func TestInstallerCacheConfigAndInstallerRouting(t *testing.T) {
 		}
 		if strings.Contains(files[tc.file], "trusted=yes") || strings.Contains(files[tc.file], "AllowInsecureRepositories \"true\"") {
 			t.Fatal("signature validation bypassed", tc.profile)
+		}
+		if tc.os == "ubuntu" {
+			m := restoreRE.FindStringSubmatch(files[tc.file])
+			if m == nil {
+				t.Fatal("missing ventoy-restore-apt in", tc.profile)
+			}
+			raw, err := base64.StdEncoding.DecodeString(m[1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			script := string(raw)
+			if !strings.Contains(script, "python3 - '"+tc.mode+"' 'http://127.0.0.1:26081/installer-cache' 'http://[240e:1:2::2]:26081/installer-cache'") {
+				t.Fatalf("unexpected restore-apt args for %s: %s", tc.profile, strings.SplitN(script, "\n", 4)[2])
+			}
 		}
 	}
 }

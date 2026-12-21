@@ -100,7 +100,11 @@ in-target env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-rec
 {{end}}printf '%s' {{sh (b64 .DebianLate)}} | base64 -d > /target/root/ventoy-center-late.sh
 in-target /bin/sh /root/ventoy-center-late.sh
 rm -f /target/root/ventoy-center-late.sh
-uname -r > /target/var/lib/ventoy-center/kernel-policy/expected-release
+{{if .RestoreAPT}}printf '%s' {{sh (b64 .RestoreAPT)}} | base64 -d > /target/root/ventoy-restore-apt.sh
+chmod 0700 /target/root/ventoy-restore-apt.sh
+in-target /bin/sh /root/ventoy-restore-apt.sh
+rm -f -- /target/root/ventoy-restore-apt.sh
+{{end}}uname -r > /target/var/lib/ventoy-center/kernel-policy/expected-release
 test -f "/target/boot/vmlinuz-$(uname -r)"
 printf '%s' {{sh (b64 .UbuntuReboot)}} | base64 -d > /run/ventoy-center-ubuntu-reboot.sh
 /bin/sh /run/ventoy-center-ubuntu-reboot.sh

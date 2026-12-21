@@ -1,4 +1,5 @@
 """Test kernel selection before the destructive claim, using temporary YAML."""
+import ast
 import copy
 from pathlib import Path
 import re
@@ -87,3 +88,84 @@ def check_kernel_binding(config):
             else:
                 raise AssertionError("Overwrote an unexpected kernel policy")
             assert path.read_bytes() == before
+        # When linux-modules-extra-<release> is available, install and pin it
+        # without duplicating entries, overwriting existing packages, or adding headers.
+        extra_pkg = "linux-modules-extra-" + release
+        headers_pkg = "linux-headers-" + release
+        packages_with_extra = (
+            packages
+            + extra_pkg + "\t5.15.0-78.85\tinstalled\n"
+            + headers_pkg + "\t5.15.0-78.85\tinstalled\n"
+        )
+        # 1) Existing packages list preserved + extra appended once.
+        base_doc = copy.deepcopy(config)
+        base_doc["packages"] = ["curl", "mdadm", "lvm2"]
+        path.write_text(yaml.safe_dump(base_doc), encoding="utf-8")
+        lock(path, release, packages_with_extra)
+        got = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert got["packages"] == ["curl", "mdadm", "lvm2", extra_pkg]
+        assert headers_pkg not in got["packages"]
+        assert any(p["package"] == extra_pkg and p["pin-priority"] == 1001 for p in got["apt"]["preferences"])
+        # 2) Already contains extra_pkg -> no duplicate.
+        path.write_text(yaml.safe_dump(got), encoding="utf-8")
+        got2_input = yaml.safe_load(path.read_text(encoding="utf-8"))
+        got2_input.pop("kernel")
+        got2_input["apt"].pop("preferences")
+        path.write_text(yaml.safe_dump(got2_input), encoding="utf-8")
+        lock(path, release, packages_with_extra)
+        assert yaml.safe_load(path.read_text(encoding="utf-8"))["packages"].count(extra_pkg) == 1
+        # 3) No packages key -> created only when extra_pkg is present.
+        no_pkg = copy.deepcopy(config)
+        no_pkg.pop("packages", None)
+        path.write_text(yaml.safe_dump(no_pkg), encoding="utf-8")
+        lock(path, release, packages)
+        assert "packages" not in yaml.safe_load(path.read_text(encoding="utf-8"))
+        path.write_text(yaml.safe_dump(no_pkg), encoding="utf-8")
+        lock(path, release, packages_with_extra)
+        assert yaml.safe_load(path.read_text(encoding="utf-8"))["packages"] == [extra_pkg]
+        # 4) Invalid packages type fails closed leaving file unchanged.
+        for bad_pkgs in ("curl", ["curl", 123], None):
+            bad_doc = copy.deepcopy(config)
+            bad_doc["packages"] = bad_pkgs
+            path.write_text(yaml.safe_dump(bad_doc), encoding="utf-8")
+            before = path.read_bytes()
+            try:
+                lock(path, release, packages_with_extra)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"Accepted invalid packages field: {bad_pkgs!r}")
+            assert path.read_bytes() == before
+        # 5) PyYAML compatibility (Ubuntu 20.04.3 lacks sort_keys keyword).
+        tree = ast.parse(source[1])
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "safe_dump":
+                assert all(kw.arg != "sort_keys" for kw in node.keywords), "safe_dump must not pass sort_keys"
+        # 6) Mismatched linux-modules-extra version fails closed.
+        mismatch_pkgs = packages + extra_pkg + "\t5.15.0-78.99\tinstalled\n"
+        path.write_text(yaml.safe_dump(no_pkg), encoding="utf-8")
+        before = path.read_bytes()
+        try:
+            lock(path, release, mismatch_pkgs)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Accepted mismatched linux-modules-extra version")
+        assert path.read_bytes() == before
+        # 7) Symlinked config_path is refused.
+        sym = Path(directory) / "autoinstall-link.yaml"
+        sym.symlink_to(path)
+        try:
+            lock(sym, release, packages_with_extra)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Accepted symlinked autoinstall.yaml")
+        # 8) media_kernel_metadata includes linux-modules-extra-<release> when present.
+        extra_deb = pool / (extra_pkg + "_5.15.0-78.85_amd64.deb")
+        mod_deb = pool / ("linux-modules-" + release + "_5.15.0-78.85_amd64.deb")
+        mod_deb.touch()
+        extra_deb.touch()
+        with patch.object(namespace['subprocess'], 'check_output', side_effect=metadata):
+            media_extra = media_metadata(release, pool)
+            assert extra_pkg + "\t5.15.0-78.85\tinstalled" in media_extra
