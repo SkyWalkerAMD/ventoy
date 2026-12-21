@@ -1,5 +1,16 @@
 # Ventoy Center 当前进度
 
+## 2026-12-22 · alpha.85 已发布
+
+生产中心 `192.168.1.2` 已更新至 `0.3.0-alpha.85`（功能提交 [`12b11af`](https://github.com/SkyWalkerAMD/ventoy/commit/12b11af)，升版提交 [`b0ddb33`](https://github.com/SkyWalkerAMD/ventoy/commit/b0ddb33)，发布名 `alpha85-apt-comment-restore-20261222`）。`ventoy-center.service` 与 `iventoy.service` 均为 `active`，`/healthz` 返回 `{"status":"ok","version":"0.3.0-alpha.85"}`，`POST /api/operations/audit` 返回 `"ok": true`、`tools_deb_matches: true`、`tools_rpm_matches: true`、`54/54` 入口全部通过（`entries_bad: []`），`/api/linux-manual-setup?format=run` 返回 `400`。`/` 可用 `47G`（`33%`），`/home` 可用 `292G`（`65%`）。运行中的 `ventoy-center` 摘要为 `259083e72668ba2e40e19c0617e3cda0b4f37db58e23800e4da5b91d19115488`（`16,448,235` 字节）；线上接口与中心 `tools/` 目录一致：
+
+- `ventoy-linux-setup.deb`：`47,009,762` 字节，SHA-256 `dc744dfd5f74811436abb33ddff0fb3ab87ca20b312457de147922530d289b67`
+- `ventoy-linux-setup.rpm`：`47,139,346` 字节，SHA-256 `4835d8253bf77b7e6a65c7ca72fc2f9ce0dd2f8ab9b861f1932956d82723cf96`
+
+- **改动与验证**：合入 [`12b11af`](https://github.com/SkyWalkerAMD/ventoy/commit/12b11af)，`ubuntu-restore-apt.sh` 一并将注释行 `# deb` / `# deb-src`（含 `#deb-src`、`[arch=...]`）缓存源还原为官方 Ubuntu 源，保留普通注释行且不因注释行阻塞移除 `90ventoy-installer-cache`。隔离 Linux 环境通过 `go test -race -count=1 ./...`（`103.915s`）、全部 8 项核心 Python 验证器（含 `validate_ubuntu_restore_apt.py` `2/2` 及 `2/2` 变异）、`sh -n` 与线上 `54/54` 审计。
+- **中心清理**：已删除无效/截断的 `/home/ventoy-center/iventoy/iso/RHEL/rhel-8.8-x86_64-dvd.iso`（`3,199,656,810` B，`iventoy` 日志已报 `Invalid iso file size` 且无发布引用）、`/mnt/rhel-8.8-x86_64-dvd.iso`（`1,111,397,742` B，`checkisomd5` 于 `8.9%` 失败）及首次预演回滚留存的 `alpha84-ubuntu-extra-apt-uefi-tpm-20261221` 目录。
+- **未实机验证边界**：`alpha.85` 尚未在物理机重跑 `ubuntu-22.04.5` 验证注释行改写（仅完成隔离单测与 `2/2` 变异验证）；GitHub Actions CI 待推送后运行（未运行，等 CI）。
+
 ## 2026-12-21 · alpha.84 已发布并完成全量 Linux ISO 兼容与 Ubuntu 22.04.5 实机验收
 
 生产中心 `192.168.1.2` 已更新至 `0.3.0-alpha.84`（功能提交 [`1c95ced`](https://github.com/SkyWalkerAMD/ventoy/commit/1c95ced6b8076c5966857c27e9e9494f31d7b03e)，发布名 `alpha84b-ubuntu-extra-apt-uefi-tpm-20261221`）。`ventoy-center.service` 与 `iventoy.service` 均为 `active`，`/healthz` 返回 `{"status":"ok","version":"0.3.0-alpha.84"}`，`POST /api/operations/audit` 返回 `"ok": true`、`tools_deb_matches: true`、`tools_rpm_matches: true`、`54/54` 入口全部通过（`entries_bad: []`），`/api/linux-manual-setup?format=run` 返回 `400`。`/home` 剩余 `289G`（`65%`；批量补丁完成瞬时为 `298.5 GiB`）。运行中的 `ventoy-center` 摘要为 `9d8fcac5f8ce23bb212ea33b8d7643ef3eb9155813fc528e403803c08b082f4c`（`16,448,235` 字节）；线上接口与中心 `tools/` 目录一致：

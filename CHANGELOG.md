@@ -1,8 +1,10 @@
 # 开发记录
 
-## Unreleased
+## 0.3.0-alpha.85 — 2026-12-22
 
 - Rewrite commented `# deb` / `# deb-src` cache lines (e.g., `# deb-src http://192.168.1.2:26081/installer-cache/...`) back to official Ubuntu mirrors in `internal/center/templates/ubuntu-restore-apt.sh` while leaving unrelated prose comments untouched and ignoring unrewritten commented lines when deciding whether to remove `90ventoy-installer-cache`. Extend `scripts/validate_ubuntu_restore_apt.py` (2/2 tests + 2/2 mutations verified on Linux).
+- Verified with Linux `go test -race -count=1 ./...` (`103.915s`), all core Python validators (`validate_templates.py`, `validate_pxe.py`, `validate_raid.py`, `validate_storage_layouts.py`, `validate_manual_update.py`, `validate_setup_preload.py`, `validate_install_support.py`, `validate_ubuntu_restore_apt.py`), `sh -n`, and production audit (`54/54` entries passed).
+- Center cleanup: removed truncated `/home/ventoy-center/iventoy/iso/RHEL/rhel-8.8-x86_64-dvd.iso` (`3,199,656,810` B, rejected by iVentoy as invalid), deleted aborted pre-rescan directory `alpha84-ubuntu-extra-apt-uefi-tpm-20261221`, and deleted truncated `/mnt/rhel-8.8-x86_64-dvd.iso` (`1,111,397,742` B).
 
 ## 0.3.0-alpha.84 — 2026-12-21
 
