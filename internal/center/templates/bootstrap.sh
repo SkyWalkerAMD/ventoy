@@ -33,7 +33,7 @@ stop_completion() {
     mv -f "$state/completion-rejected.next" "$state/completion-rejected"
     printf 'Ventoy center completion requires operator review: %s.\n' "$1" >&2
     if [ -f /usr/local/lib/ventoy-install-support/support-report.sh ]; then
-        /bin/sh /usr/local/lib/ventoy-install-support/support-report.sh || true
+        /bin/sh /usr/local/lib/ventoy-install-support/support-report.sh --finalize || true
     fi
     return 1
 }
@@ -60,12 +60,12 @@ finish_completion() {
             fi
         fi
         if [ -f "$state/completion-confirmed" ]; then
-            if [ -f /usr/local/lib/ventoy-install-support/support-report.sh ]; then
-                /bin/sh /usr/local/lib/ventoy-install-support/support-report.sh || true
-            fi
             systemctl disable ventoy-center-bootstrap.service
             rm -f -- "$work/connection.json" "$work/node.rpm" "$work/node.deb" "$work/ca.crt"
             rm -f -- /usr/local/sbin/ventoy-center-bootstrap
+            if [ -f /usr/local/lib/ventoy-install-support/support-report.sh ]; then
+                /bin/sh /usr/local/lib/ventoy-install-support/support-report.sh --finalize || true
+            fi
             return 0
         fi
         case "$transport" in

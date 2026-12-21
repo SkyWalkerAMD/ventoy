@@ -3,10 +3,23 @@
 set -eu
 export LC_ALL=C
 umask 077
+finalize=no
+if [ "$#" -gt 0 ]; then
+    if [ "$#" = 1 ] && [ "$1" = --finalize ]; then
+        finalize=yes
+    else
+        printf 'usage: %s [--finalize]\n' "$0" >&2
+        exit 2
+    fi
+fi
 state=/var/lib/ventoy-center
 mkdir -p "$state" /run/lock
 exec 9>/run/lock/ventoy-install-report.lock
-flock -n 9 || exit 0
+if [ "$finalize" = yes ]; then
+    flock -w 50 9 || exit 1
+else
+    flock -n 9 || exit 0
+fi
 boot=$(cat /proc/sys/kernel/random/boot_id)
 tmp=$(mktemp /run/ventoy-install-report.XXXXXX)
 trap 'rm -f "$tmp"' EXIT HUP INT TERM
@@ -16,12 +29,30 @@ kernel=$(uname -r)
 rootfs=$(findmnt -n -o FSTYPE / 2>/dev/null || printf unknown)
 case "$rootfs" in overlay|squashfs|iso9660|tmpfs|unknown) exit 0;; esac
 initializing=no
-for unit in cloud-init.service cloud-config.service cloud-final.service ventoy-center-bootstrap.service; do
+for unit in cloud-init.service cloud-config.service cloud-final.service; do
     status=$(systemctl show "$unit" -p ActiveState 2>/dev/null | sed -n 's/^ActiveState=//p')
     [ "$status" != activating ] || initializing=yes
 done
+bs_retrying=no
+if [ "$finalize" = no ]; then
+    bs_props=$(systemctl show ventoy-center-bootstrap.service -p ActiveState -p SubState 2>/dev/null || true)
+    bs_active=$(printf '%s\n' "$bs_props" | sed -n 's/^ActiveState=//p' | head -n 1)
+    bs_sub=$(printf '%s\n' "$bs_props" | sed -n 's/^SubState=//p' | head -n 1)
+    case "$bs_active:$bs_sub" in
+        active:*) initializing=yes ;;
+        activating:auto-restart)
+            if [ -f "$state/automatic-checks" ] && [ ! -f "$state/completion-confirmed" ] && [ ! -f "$state/completion-rejected" ]; then
+                bs_retrying=yes
+            else
+                initializing=yes
+            fi
+            ;;
+        activating:*) initializing=yes ;;
+    esac
+fi
 # A queued cloud-final/bootstrap must also settle before the final report.
-if systemctl list-jobs --no-legend --no-pager 2>/dev/null | grep -Eq 'cloud-(init|config|final)|ventoy-center-bootstrap'; then initializing=yes; fi
+if systemctl list-jobs --no-legend --no-pager 2>/dev/null | grep -Eq 'cloud-(init|config|final)'; then initializing=yes; fi
+if [ "$finalize" = no ] && [ "$bs_retrying" = no ] && systemctl list-jobs --no-legend --no-pager 2>/dev/null | grep -q 'ventoy-center-bootstrap'; then initializing=yes; fi
 {
     printf '\nVentoy installation report | %s | %s\n' "$release" "$mode"
     printf 'Booted installed system: %s | kernel %s | root filesystem %s\n' "$(hostname)" "$kernel" "$rootfs"

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import hashlib
 
 from pykickstart.parser import KickstartParser
@@ -49,6 +50,74 @@ def decode_script(encoded):
     return data.decode("utf-8")
 
 
+EL7_PROFILES = ("centos-7.6", "centos-7.9", "rhel-7")
+
+
+def check_bootstrap_unit(source, label, is_el7=False):
+    match = re.search(
+        r"cat > (?:/target)?/etc/systemd/system/ventoy-center-bootstrap\.service <<'VCUNIT'\n(.*?)\n[ \t]*VCUNIT",
+        source,
+        re.DOTALL,
+    )
+    assert match, f"{label}: missing ventoy-center-bootstrap.service heredoc"
+    unit = match.group(1) + "\n"
+    sections = {}
+    current = None
+    for lineno, line in enumerate(unit.splitlines(), 1):
+        if not line or line.startswith("#"):
+            continue
+        assert line == line.lstrip(), f"{label}: unexpected leading whitespace in unit line {lineno}: {line!r}"
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1]
+            assert current not in sections, f"{label}: duplicate unit section [{current}]"
+            sections[current] = []
+        else:
+            assert current is not None and "=" in line, f"{label}: invalid unit line {lineno}: {line!r}"
+            key, val = line.split("=", 1)
+            sections[current].append((key, val))
+    assert set(sections) == {"Unit", "Service", "Install"}, f"{label}: unexpected unit sections {sorted(sections)}"
+    svc_keys = [k for k, _ in sections["Service"]]
+    assert len(svc_keys) == len(set(svc_keys)), f"{label}: duplicate keys in [Service]: {svc_keys}"
+    svc = dict(sections["Service"])
+    unit_sec = dict(sections["Unit"])
+    inst = dict(sections["Install"])
+    assert svc.get("Type") != "oneshot", f"{label}: ventoy-center-bootstrap.service must not use Type=oneshot with RestartForceExitStatus"
+    assert svc.get("Type") == "simple", f"{label}: unexpected Type={svc.get('Type')!r}"
+    assert svc.get("Restart") == "no", f"{label}: unexpected Restart={svc.get('Restart')!r}"
+    assert svc.get("RestartForceExitStatus") == "75", f"{label}: unexpected RestartForceExitStatus"
+    assert svc.get("RestartSec") == "5min", f"{label}: unexpected RestartSec"
+    assert svc.get("UMask") == "0077", f"{label}: unexpected UMask"
+    assert "network-online.target" in unit_sec.get("After", ""), f"{label}: missing network-online.target in After="
+    assert inst.get("WantedBy") == "multi-user.target", f"{label}: unexpected WantedBy"
+    if is_el7:
+        assert "RuntimeMaxSec" not in svc, f"{label}: EL7 systemd 219 does not support RuntimeMaxSec"
+        assert svc.get("ExecStart") == "/usr/bin/timeout --kill-after=30s 30m /usr/local/sbin/ventoy-center-bootstrap", f"{label}: EL7 ExecStart missing timeout cap"
+    else:
+        assert svc.get("RuntimeMaxSec") == "30min", f"{label}: missing RuntimeMaxSec=30min"
+        assert svc.get("ExecStart") == "/usr/local/sbin/ventoy-center-bootstrap", f"{label}: unexpected ExecStart"
+    verifier = shutil.which("systemd-analyze")
+    if not verifier:
+        if os.environ.get("VENTOY_REQUIRE_SYSTEMD_ANALYZE") == "1":
+            raise AssertionError(f"{label}: systemd-analyze is required")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        unit_path = Path(tmp) / "ventoy-center-bootstrap.service"
+        unit_path.write_text(unit, encoding="utf-8")
+        proc = subprocess.run([verifier, "verify", str(unit_path)], capture_output=True, text=True)
+        allowed_missing = re.compile(
+            r"ventoy-center-bootstrap\.service: Command /usr/local/sbin/ventoy-center-bootstrap is not executable:"
+        )
+        # Ignore unrelated host unit warnings and only the absent fixture ExecStart binary.
+        relevant = [
+            line for line in (proc.stdout + proc.stderr).splitlines()
+            if "ventoy-center-bootstrap.service" in line
+        ]
+        bad = [line for line in relevant if not allowed_missing.search(line)]
+        assert not bad, f"{label}: systemd-analyze verify failed: {bad}"
+        if proc.returncode != 0 and not relevant:
+            raise AssertionError(f"{label}: systemd-analyze verify exited {proc.returncode} without expected fixture diagnostic: {proc.stdout + proc.stderr}")
+
+
 root = Path(sys.argv[1])
 check_update_policy_guard((root / "ubuntu-24.04" / "uefi" / "linux-update-policy.sh").read_text(encoding="utf-8"))
 check_ubuntu_reboot((root / "ubuntu-24.04" / "uefi" / "ubuntu-reboot.sh").read_text(encoding="utf-8"))
@@ -83,6 +152,7 @@ for profile, version in kickstart_versions.items():
         ks_text = path.read_text(encoding="utf-8")
         assert "/etc/tmpfiles.d/20-systemd-osc-context.conf" in ks_text
         assert "/etc/profile.d/80-systemd-osc-context.sh" in ks_text
+        check_bootstrap_unit(ks_text, f"{profile}/{firmware}", is_el7=(profile in EL7_PROFILES))
         for script in handler.scripts:
             shell_check(script.script)
         count += 1
@@ -102,6 +172,7 @@ for release in ("20.04", "22.04", "24.04", "24.10", "25.04", "26.04"):
         assert base64.b64encode(reboot_source.encode()).decode() in late
         assert "/etc/tmpfiles.d/20-systemd-osc-context.conf" in late
         assert "/etc/profile.d/80-systemd-osc-context.sh" in late
+        check_bootstrap_unit(late, f"ubuntu-{release}/{firmware}")
         assert late.index("systemctl enable ventoy-center-bootstrap.service") < late.index("/bin/sh /run/ventoy-center-ubuntu-reboot.sh")
         assert config["shutdown"] == "reboot"
         if True:
@@ -140,6 +211,7 @@ for release in ("10", "11", "12", "13"):
                     decoded_late = "\n".join(decoded_parts)
                     assert "/etc/tmpfiles.d/20-systemd-osc-context.conf" in decoded_late
                     assert "/etc/profile.d/80-systemd-osc-context.sh" in decoded_late
+                    check_bootstrap_unit(decoded_late, f"debian-{release}/{firmware}")
                 commands += 1
         assert commands == 2
         count += 1
@@ -160,6 +232,7 @@ for directory in sorted((root / "password-policy").iterdir()):
         assert handler.user.userList[0].name == "admin"
         for script in handler.scripts:
             shell_check(script.script)
+        check_bootstrap_unit((directory / "kickstart.cfg").read_text(encoding="utf-8"), f"password-policy/{profile}", is_el7=(profile in EL7_PROFILES))
     elif (directory / "user-data").exists():
         config = yaml.safe_load((directory / "user-data").read_text(encoding="utf-8"))["autoinstall"]
         assert "identity" not in config
@@ -176,6 +249,7 @@ for directory in sorted((root / "password-policy").iterdir()):
         assert "usermod --password '" + policy_hash + "' root" in config["late-commands"][0]
         for script in config["late-commands"]:
             shell_check(script)
+        check_bootstrap_unit("\n".join(config["late-commands"]), f"password-policy/{directory.name}")
     else:
         text = (directory / "preseed.cfg").read_text(encoding="utf-8").replace("\\\n", " ")
         if directory.name == "ubuntu-22.04-desktop":
@@ -185,13 +259,24 @@ for directory in sorted((root / "password-policy").iterdir()):
             decoded = decode_script(re.search(r"printf '%s' '([A-Za-z0-9+/=]+)'", command).group(1))
             assert "usermod --password '" + policy_hash + "' root" in decoded
             shell_check(decoded)
+            nested_late = decode_script(re.search(r"printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d > /target/root/ventoy-center-late\.sh", decoded).group(1))
+            check_bootstrap_unit(nested_late, f"password-policy/{directory.name}")
         else:
             assert "passwd/root-password-crypted password " + policy_hash in text
         assert "passwd/user-password-crypted password " + policy_hash in text
         assert "passwd/username string vcinstall" in text
         for line in text.splitlines():
             if line.startswith("d-i preseed/late_command string"):
-                shell_check(line.split(" string ", 1)[1])
+                cmd_text = line.split(" string ", 1)[1]
+                shell_check(cmd_text)
+                decoded_parts = [
+                    re.sub(r"\\0([0-7]{3})", lambda match: chr(int(match.group(1), 8)), m)
+                    for m in re.findall(r"printf '%b' '([^']*)'", cmd_text)
+                ]
+                decoded_parts.extend(
+                    decode_script(m) for m in re.findall(r"printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d", cmd_text)
+                )
+                check_bootstrap_unit("\n".join(decoded_parts), f"password-policy/{directory.name}")
     policy_count += 1
 assert policy_count == 28
 print(f"Validated shared administrator/root policy for {policy_count} Linux profiles.")

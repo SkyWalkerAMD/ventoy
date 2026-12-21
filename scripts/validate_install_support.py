@@ -177,6 +177,66 @@ with tempfile.TemporaryDirectory() as directory:
     saved.unlink()
     console = target/'dev/tty1'
     console.write_text('operator console content\n')
+    # Type=simple stays ActiveState=active while bootstrap executes; the timer
+    # must defer uploads and keep running until bootstrap finalizes.
+    orig_systemctl = (target/'fake-bin/systemctl').read_text()
+    (target/'fake-bin/systemctl').write_text(
+        '#!/bin/sh\necho "$*" >> "'+str(commands)+'"\n'
+        'case "$1:$2" in show:ventoy-center-bootstrap.service) printf "ActiveState=active\\nSubState=running\\n";; '
+        'show:*) echo ActiveState=inactive;; esac\n'
+    )
+    active_commands_before = len(commands.read_text().splitlines()) if commands.exists() else 0
+    run(script, env=env)
+    active_report = (target/'run/ventoy-install-report.txt').read_text()
+    assert 'First-boot initialization: yes' in active_report, active_report
+    assert not uploads.exists(), 'premature upload while bootstrap ActiveState=active'
+    active_cmds = commands.read_text().splitlines()[active_commands_before:]
+    assert 'stop ventoy-install-report.timer' not in active_cmds, active_cmds
+    assert active_cmds[-1] == 'start --no-block ventoy-install-report.timer', active_cmds
+    # --finalize overrides ActiveState=active and waits for the report lock.
+    (target/'var/lib/ventoy-center/automatic-checks').write_text('boot=boot-one\ncompletion=installed\n')
+    (target/'var/lib/ventoy-center/completion-confirmed').write_text('installed\n')
+    lock_ready = target/'lock-ready'
+    lock_holder = subprocess.Popen(
+        ['sh', '-c', 'exec 9>"$1"; flock 9; : >"$2"; sleep 1.2', '_', str(target/'run/lock/ventoy-install-report.lock'), str(lock_ready)]
+    )
+    try:
+        for _ in range(50):
+            if lock_ready.exists():
+                break
+            import time
+            time.sleep(0.05)
+        assert lock_ready.exists(), 'lock holder did not acquire lock'
+        run(script, '--finalize', env=env)
+    finally:
+        lock_holder.wait(timeout=5)
+        if lock_ready.exists():
+            lock_ready.unlink()
+    final_report = (target/'run/ventoy-install-report.txt').read_text()
+    assert 'First-boot initialization: no' in final_report and 'Center completion: CONFIRMED.' in final_report, final_report
+    assert uploads.read_text().splitlines() == ['attempt']
+    (target/'var/lib/ventoy-center/automatic-checks').unlink()
+    (target/'var/lib/ventoy-center/completion-confirmed').unlink()
+    (target/'run/ventoy-install-report-uploaded').unlink()
+    uploads.unlink()
+    # auto-restart after automatic-checks passed reports PENDING once and stops the timer.
+    (target/'var/lib/ventoy-center/automatic-checks').write_text('boot=boot-one\ncompletion=installed\n')
+    (target/'fake-bin/systemctl').write_text(
+        '#!/bin/sh\necho "$*" >> "'+str(commands)+'"\n'
+        'case "$1:$2" in show:ventoy-center-bootstrap.service) printf "ActiveState=activating\\nSubState=auto-restart\\n";; '
+        'show:*) echo ActiveState=inactive;; '
+        'list-jobs:*) echo "42 ventoy-center-bootstrap.service start waiting";; esac\n'
+    )
+    retry_cmds_before = len(commands.read_text().splitlines())
+    run(script, env=env)
+    retry_report = (target/'run/ventoy-install-report.txt').read_text()
+    assert 'First-boot initialization: no' in retry_report and 'Center completion: PENDING.' in retry_report, retry_report
+    assert 'stop ventoy-install-report.timer' in commands.read_text().splitlines()[retry_cmds_before:]
+    (target/'var/lib/ventoy-center/automatic-checks').unlink()
+    (target/'run/ventoy-install-report-uploaded').unlink()
+    uploads.unlink()
+    (target/'fake-bin/systemctl').write_text(orig_systemctl)
+    commands.write_text('')
     reported = run(script, env=env)
     assert not reported.stdout
     report = (target/'run/ventoy-install-report.txt').read_text()

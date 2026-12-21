@@ -61,11 +61,12 @@ Wants=network-online.target
 After=network-online.target
 ConditionPathExists=/usr/local/sbin/ventoy-center-bootstrap
 [Service]
-Type=oneshot
+Type=simple
 ExecStart=/usr/local/sbin/ventoy-center-bootstrap
+Restart=no
 RestartForceExitStatus=75
 RestartSec=5min
-TimeoutStartSec=30min
+RuntimeMaxSec=30min
 UMask=0077
 [Install]
 WantedBy=multi-user.target
