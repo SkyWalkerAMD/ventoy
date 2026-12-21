@@ -38,3 +38,10 @@ python3 scripts/validate_rocky_uefi_compat.py
 Keep reflink rollback backups outside `iso/`, replace the canonical ISO atomically preserving owner/mode, regenerate prepared PXE bindings via `deploy/release.py stage`, and restart `iventoy` via `deploy/release.py activate --apply` so iVentoy picks up the updated ISO metadata.
 
 Note on live console UX: during `auto:1` boot on Z790 HERO, the installer console may remain on `tty1`; press `Ctrl+Alt+F9` to interact with the `tty9` disk selection prompt.
+
+## Live acceptance status (2026-12-21, `0.3.0-alpha.83`)
+
+- **Published ISOs on `192.168.1.2`**:
+  - `Rocky-9.6-x86_64-dvd.iso`: `12,854,689,792` B, SHA-256 `674b44a952bc30b6f2744b402a99bf65130f1abb52fcb44b6823fe5769b42f17` (static/checksum verified; physical boot not yet tested)
+  - `Rocky-9.7-x86_64-dvd.iso`: `13,364,101,120` B, SHA-256 `a67272b66592a9a499fc93f22cb2524de3a169e16e7e69558373c2c1cb1b0838` (static/checksum verified; physical boot not yet tested)
+  - `Rocky-9.8-x86_64-dvd.iso`: `15,197,601,792` B, SHA-256 `2f9ae67adbdc5a571b9ea2dd3d84cf9567051a925a8e6f1619c1089dc14fae3a` (**physically accepted**: `auto:1` job `b3fab86907ce7a393c8d49c9` on Z790 HERO / `192.168.1.102`, zero manual `rmmod tpm`, `state.json` transitioned automatically to `installed` in 3m40s, `0` failed units, `completion-confirmed=installed`, `installation-report.txt` `CONFIRMED`)
