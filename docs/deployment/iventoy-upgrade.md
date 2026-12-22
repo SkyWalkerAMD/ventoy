@@ -1,5 +1,17 @@
 # iVentoy 现场升级与回退记录
 
+## 1.0.52 专业版（2026-12-22）
+
+中心从 **1.0.51 Pro** 升级到 **1.0.52 Pro**，Ventoy Center 继续运行 **`0.3.0-alpha.85`**。安装包 `iventoy-1.0.52-linux-x86_64-pro.tar.gz`（`28,056,785` B）本机与上传后 SHA-256 一致（`3b8cec512476de89be0fe73e2b45c35d148ef6321304d827f9c273d1df488dd0`），`iventoy.sh` 与 `lib/update.sh` 相对 `1.0.51` 零差异；专业版程序包与授权文件仅保存在私有服务器。
+
+确认无活动安装任务与已建立 PXE/HTTP/iSCSI 连接后，原地保留 `/home/ventoy-center/iventoy` 根目录 inode、`iso/`、`user/`、`tools/`、`nvidia/`、`repo/`、`log/`、`data/config.dat` 及 `data/iventoy.lic`（避免影响 `ventoy-center.service` 的 `ReadWritePaths` 绑定挂载），仅原子替换程序目录（`lib/`、`doc/`、`driver/`、`version.txt`、`iventoy.sh`）及随包静态文件。首次演练因 `sysinfo.uuid` 实为每次进程启动随机生成的会话标识而触发自动回退（验证回退至 `1.0.51 Pro` 恢复正常）；修正断言后二次切换一次通过：
+
+- 启动日志确认 `iVentoy 1.0.52 Linux x86_64 (Pro Edition) is running now ...`，`edition=1`、`program_type=1`、`status=running`。
+- `get_config_all` 旧键零删除、零变更，仅新增默认关闭字段 `non_pxe_dhcp: false`（与[官方更新记录](https://www.iventoy.com/cn/doc_news.html)一致）。
+- **66 个镜像**原生绑定、**68 个 `iso/` 文件**元数据（inode/大小/mtime）、**121 个 `user/` 文件**与 **29 个 `tools/` 文件**摘要及权限、`data/iventoy.lic` 摘要、IPv4/IPv6 所选接口及 `matrix_boot: []` 全部逐项核对一致；`POST /api/operations/audit` 返回 `ok: true`、**`55/55` 入口通过**（`entries_bad: []`）。
+- 已知既有日志提示：`DHCP6` 报 `Failed to bind DHCPv6 proxy socket to 4011 error=98`（与升级前 `1.0.51` 行为完全一致）。
+- 私有备份与验收目录：`/home/ventoy-center/operations/iventoy52-20261222/`（含 `backup-1.0.51-pro/`、`before.json`、`upgrade-acceptance.json`）。回退前确认无活动安装与客户端连接，停止 `iventoy.service` 后从 `backup-1.0.51-pro/` 恢复成套程序及 `config.dat.stopped` 并重启核验。本次完成服务、授权与绑定验收，实机 PXE 安装待复测。
+
 ## 1.0.51 专业版（2026-12-01）
 
 中心从 **1.0.50 Pro** 升级到 **1.0.51 Pro**。升级前在隔离环境读取

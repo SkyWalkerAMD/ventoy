@@ -1,5 +1,13 @@
 # Ventoy Center 当前进度
 
+## 2026-12-22 · iVentoy 升级至 1.0.52 Pro 并通过 66 镜像与 55/55 审计
+
+生产中心 `192.168.1.2` 的 iVentoy 已由 **1.0.51 Pro** 升级至 **1.0.52 Pro**（管理端保持 `0.3.0-alpha.85`，详情与回退路径见 [iventoy-upgrade.md](../deployment/iventoy-upgrade.md#1052-专业版2026-12-22)）：
+
+- 安装包 `iventoy-1.0.52-linux-x86_64-pro.tar.gz`（`28,056,785` B，SHA-256 `3b8cec512476de89be0fe73e2b45c35d148ef6321304d827f9c273d1df488dd0`）上传后校验一致，`iventoy.sh` / `lib/update.sh` 零差异；按保留 `ReadWritePaths` 绑定挂载的方式原地原子替换程序文件，未改动 `iso/`、`user/`、`tools/`、`config.dat` 与 `iventoy.lic`。
+- 验收结果：`iVentoy 1.0.52 Linux x86_64 (Pro Edition)` 为 `running`（`edition=1`，`program_type=1`）；`get_config_all` 旧键零变更/零删除，仅新增默认关闭字段 `non_pxe_dhcp: false`；`66/66` 镜像原生绑定、`68/68` ISO 元数据、`121/121` `user/` 与 `29/29` `tools/` 摘要、`iventoy.lic` 摘要、IPv4/IPv6 接口及 `matrix_boot: []` 全部一致；`POST /api/operations/audit` 返回 `ok: true`、`55/55` 通过（`entries_bad: []`）。`ventoy-center.service` 与 `iventoy.service` 均为 `active`，`/` 可用 `36G`（`50%`），`/home` 可用 `280G`（`66%`）。
+- 已知注记：首次切换验证因 `sysinfo.uuid` 实为每次重启随机生成的会话标识而自动回退至 `1.0.51 Pro`（顺带实测回退流程可用）；修正后二次切换一次通过。`DHCP6` 日志中的 `Failed to bind DHCPv6 proxy socket to 4011 error=98` 与 `1.0.51` 一致。实机 PXE 装机为 `pending`。
+
 ## 2026-12-22 · 补入完整 RHEL 8.8 并通过 55/55 线上审计
 
 已将用户上传至 `/mnt/rhel-8.8-x86_64-dvd.iso` 的 Red Hat 官方完整原版镜像（`12,534,677,504` B，`checkisomd5 PASS`，SHA-256 `517abcc67ee3b7212f57e180f5d30be3e8269e7a99e127a3399b7935c7e00a09`）补入中心并完成两层兼容构建与 PXE 注册（操作目录 `/home/ventoy-center/operations/rhel88-20261222/`，健康 Linux ISO 覆盖增至 **`55/55`**，详见 [uefi-low-memory-all-linux.md](../deployment/uefi-low-memory-all-linux.md)）：
