@@ -32,12 +32,12 @@ python3 tools/linux-uefi-low-memory/build.py \
 VENTOY_REQUIRE_GRUB_CHECK=1 python3 scripts/validate_linux_uefi_low_memory.py
 ```
 
-## Coverage status on `192.168.1.2` (2026-12-21, `0.3.0-alpha.84`)
+## Coverage status on `192.168.1.2` (2026-12-22, `0.3.0-alpha.85`)
 
-- **Total healthy Linux ISOs covered: `54/54`**
-  - **`50/50` newly patched & atomically published** (`failed: []`; reflink backups under `/home/ventoy-center/operations/uefi-tpm-compat-20261221/backups/`, per-ISO logs under `results/*.json`, summary in `batch-summary.json`).
+- **Total healthy Linux ISOs covered: `55/55`**
+  - **`50/50` newly patched & atomically published on 2026-12-21** (`failed: []`; reflink backups under `/home/ventoy-center/operations/uefi-tpm-compat-20261221/backups/`, per-ISO logs under `results/*.json`, summary in `batch-summary.json`).
   - **`4/4` previously patched kept untouched**: `Rocky/Rocky-9.6-x86_64-dvd.iso`, `Rocky/Rocky-9.7-x86_64-dvd.iso`, `Rocky/Rocky-9.8-x86_64-dvd.iso`, `Ubuntu/ubuntu-24.04.3-live-server-amd64.iso`.
-  - **`1` corrupt/truncated ISO removed (2026-12-22)**: `RHEL/rhel-8.8-x86_64-dvd.iso` (`3,199,656,810` B; `xorriso` reported `6120053s` > `1562333s` readable blocks, rejected by iVentoy; official Red Hat SHA-256 is `517abcc67ee3b7212f57e180f5d30be3e8269e7a99e127a3399b7935c7e00a09`, ~`11.67 GiB`). An uploaded `/mnt/rhel-8.8-x86_64-dvd.iso` (`1,111,397,742` B, `checkisomd5` failed at `8.9%`) was also deleted; re-add and patch later if needed.
+  - **`1/1` RHEL 8.8 replaced, patched & registered on 2026-12-22**: official Red Hat `rhel-8.8-x86_64-dvd.iso` (`12,534,677,504` B, SHA-256 `517abcc67ee3b7212f57e180f5d30be3e8269e7a99e127a3399b7935c7e00a09`, `checkisomd5 PASS`) replaced the earlier truncated copy (`3,199,656,810` B) and `/mnt` partial upload (`1,111,397,742` B). Built in `/home/ventoy-center/operations/rhel88-20261222/` with `tools/linux-bmc-display/build.py` (intermediate SHA-256 `7a4d87cdca6d17ba33474d92517b94c7d6f42b773af8507a337db73601bffb05`, `12,535,988,224` B) followed by `tools/linux-uefi-low-memory/build.py` (published SHA-256 `d01fcf68830f05c514a0ff2c8ec9bf5b021142e56ec4c0342a8c6f30ccdb8d56`, `12,537,757,696` B, `ventoy-center:ventoy-center 0440`), registered as PXE entry `8a555c87f9f1e666cdca66aa` (`RHEL 8.8 CLI`, `rhel-8`, `username: user`, iVentoy `id=16`), bound to `kickstart.cfg` + `rocky-iventoy.tar.gz`, and verified `55/55` via `POST /api/operations/audit`. Note: stock Red Hat 8.8 media does not include embedded `/E610-MEDIA.json` (unlike sibling `rhel-8.0/8.1/8.6/8.10` built separately via the `E610` repo).
   - **`Windows/` (5 ISOs) and `memtest86/` (1 ISO)**: intentionally untouched.
 - **Operational note**: `Rocky/Rocky-9.4-x86_64-dvd.iso` hit a single transient `source changed during build` error; immediate verification showed live and backup both matched `ee246f5d4ec835c2682c010dea8cb8cafd9d8fa201943e050416b90a082145d9`, and the retry published cleanly in `217.4s`.
 
@@ -45,6 +45,7 @@ VENTOY_REQUIRE_GRUB_CHECK=1 python3 scripts/validate_linux_uefi_low_memory.py
 
 | ISO | Size (bytes) | Strategy | Candidate SHA-256 | Acceptance |
 | --- | ---: | --- | --- | --- |
+| `RHEL/rhel-8.8-x86_64-dvd.iso` | `12,537,757,696` | `reflink-grow` (AST/BMC + UEFI TPM) | `d01fcf68830f05c514a0ff2c8ec9bf5b021142e56ec4c0342a8c6f30ccdb8d56` | Static/checksum/`55/55` audit verified (no E610 baked; physical boot pending) |
 | `Ubuntu/ubuntu-22.04.5-live-server-amd64.iso` | `2,186,412,032` | `reflink-grow` | `8f015e5a28178170f0ff61914361c84aea16d66272eea99b7986754827e20c9e` | **Physically accepted** (`alpha.84`, job `5717f2c63b115ca445c49a48`) |
 | `Ubuntu/ubuntu-20.04.3-live-server-amd64.iso` | `1,472,397,312` | `reflink-grow` | `8f521e3fcae4ce4bd990d6000f55b8038abfcce6ed89a9178640a76412df137a` | Static/checksum verified |
 | `Debian/debian-12.15.0-amd64-DVD-1.iso` | `4,140,892,160` | `reflink-grow` | `2bb51266f9216cb28bb58fb958f7a059f9a3865ee4b2ed83bc338281f80acb4e` | Static/checksum verified |

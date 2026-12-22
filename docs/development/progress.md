@@ -1,5 +1,14 @@
 # Ventoy Center 当前进度
 
+## 2026-12-22 · 补入完整 RHEL 8.8 并通过 55/55 线上审计
+
+已将用户上传至 `/mnt/rhel-8.8-x86_64-dvd.iso` 的 Red Hat 官方完整原版镜像（`12,534,677,504` B，`checkisomd5 PASS`，SHA-256 `517abcc67ee3b7212f57e180f5d30be3e8269e7a99e127a3399b7935c7e00a09`）补入中心并完成两层兼容构建与 PXE 注册（操作目录 `/home/ventoy-center/operations/rhel88-20261222/`，健康 Linux ISO 覆盖增至 **`55/55`**，详见 [uefi-low-memory-all-linux.md](../deployment/uefi-low-memory-all-linux.md)）：
+
+- **Step 1（`AST/BMC` 显示兼容）**：`tools/linux-bmc-display/build.py`（`reflink-grow`），产物 `12,535,988,224` B，SHA-256 `7a4d87cdca6d17ba33474d92517b94c7d6f42b773af8507a337db73601bffb05`（BIOS 与 UEFI 菜单各新增 2 项）。
+- **Step 2（UEFI 低内存 TPM 兼容）**：`tools/linux-uefi-low-memory/build.py`（`reflink-grow`），最终发布至 `/home/ventoy-center/iventoy/iso/RHEL/rhel-8.8-x86_64-dvd.iso`（`ventoy-center:ventoy-center 0440`），`12,537,757,696` B，SHA-256 `d01fcf68830f05c514a0ff2c8ec9bf5b021142e56ec4c0342a8c6f30ccdb8d56`，`grub2-script-check` 通过。
+- **PXE 入口与审计**：创建并启用 `RHEL 8.8 CLI`（`8a555c87f9f1e666cdca66aa`，`profile=rhel-8`，`username=user`，iVentoy `id=16`，`default_auto=0`，`auto_timeout=0`），已绑定 `kickstart.cfg` 与 `rocky-iventoy.tar.gz`；`get_config_all` 与绑定前完全一致。`POST /api/operations/audit` 返回 `ok: true`、`tools_deb_matches: true`、`tools_rpm_matches: true`、**`55/55` 入口通过**（`entries_bad: []`）。`ventoy-center.service` 与 `iventoy.service` 均为 `active`，`/` 可用 `36G`（`50%`），`/home` 可用 `280G`（`66%`）。
+- **边界说明**：新入库的 `rhel-8.8` 为官方原版叠加上游显示与 UEFI TPM 兼容菜单，**未内置 `/E610-MEDIA.json`（Intel E610 驱动）**（不同于另由 `E610` 仓库制作的 `rhel-8.0/8.1/8.6/8.10`）；实机引导与安装验收为 `pending`；`/mnt/rhel-8.8-x86_64-dvd.iso` 暂留待用户决定是否清理（`/home` 已有独立原版备份）。
+
 ## 2026-12-22 · alpha.85 已发布
 
 生产中心 `192.168.1.2` 已更新至 `0.3.0-alpha.85`（功能提交 [`12b11af`](https://github.com/SkyWalkerAMD/ventoy/commit/12b11af)，升版提交 [`b0ddb33`](https://github.com/SkyWalkerAMD/ventoy/commit/b0ddb33)，发布名 `alpha85-apt-comment-restore-20261222`）。`ventoy-center.service` 与 `iventoy.service` 均为 `active`，`/healthz` 返回 `{"status":"ok","version":"0.3.0-alpha.85"}`，`POST /api/operations/audit` 返回 `"ok": true`、`tools_deb_matches: true`、`tools_rpm_matches: true`、`54/54` 入口全部通过（`entries_bad: []`），`/api/linux-manual-setup?format=run` 返回 `400`。`/` 可用 `47G`（`33%`），`/home` 可用 `292G`（`65%`）。运行中的 `ventoy-center` 摘要为 `259083e72668ba2e40e19c0617e3cda0b4f37db58e23800e4da5b91d19115488`（`16,448,235` 字节）；线上接口与中心 `tools/` 目录一致：
