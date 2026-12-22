@@ -1,5 +1,17 @@
 # Ventoy Center 当前进度
 
+## 2026-12-22 · RHEL 8.8 补打 E610 6.4.5 三层成品并清理 `/mnt`
+
+已删除 `/mnt/rhel-8.8-x86_64-dvd.iso`（`/` 恢复至可用 `48G` / `33%`，原版备份保留于 `/home/ventoy-center/operations/rhel88-20261222/stock/`），并基于官方原版完成 **E610 + AST/BMC 显示 + UEFI 低内存 TPM** 三层重建与重新发布（操作目录 `/home/ventoy-center/operations/rhel88-e610-20261222/`，详见 [uefi-low-memory-all-linux.md](../deployment/uefi-low-memory-all-linux.md)）：
+
+- **ABI 严格校验**：从 `E610-MultiOS-6.4.5-r4.tar.gz` 提取 `rocky-8-4.18.0-477.10.1.el8_8.x86_64`（`ixgbe.ko` SHA-256 `754b4f5ce2ee4c5ee35503f4bd65e0fff52d5575c19ca2c62c1df19ca46602ce`，`E610-MOK.der` SHA-256 `3cc17fe1f13cf40885835e98e820b182e8634054f6bb3bffee8149b9a393b02f`），与 RHEL 8.8 原版核对 `vermagic`、`rhelversion=8.8`、原版 `srcversion=AB25EE774E8B1B0755E0E7E` 及 **全部 `332/332` 个导入符号 CRC** 零缺失、零不匹配（vs `symvers.gz` `21,236` 项）。
+- **三层 `reflink-grow` 产物**：
+  - Step 1（E610 `single-main-cpio-v3` + `/E610-MEDIA.json`，不含旧版 `.run`）：`initrd.img` `89,085,008 → 112,378,512` B（`84a8c37d...`），ISO SHA-256 `be371f8e7d8ca80c323272c81e94e5921693429fe7ebd8cbaea129829e113ddd`（`checkisomd5 PASS`、`lsinitrd` 与双路径回读一致、`modprobe` 选中 `updates/e610/ixgbe.ko`）。
+  - Step 2（`AST/BMC` 显示兼容）：`12,650,151,936` B，SHA-256 `ec400ddfc5badc18a5e80ee8bb74df3ee0639aa0138656a73458cd0984961993`。
+  - Step 3（UEFI 低内存 TPM 兼容，已发布）：`12,651,921,408` B，SHA-256 `ed418574da424b18c99d3fa0890f7fd1f0b457dc682a807b56ab116079ef3b1e`（`ventoy-center:ventoy-center 0440`，`grub2-script-check` 通过，`/E610-MEDIA.json` 与双 `initrd.img` 逐字节保留）。
+- **PXE 入口与审计**：替换旧入口 `8a555c87f9f1e666cdca66aa`，新建并启用 `RHEL 8.8 CLI`（`648d3d60b124f31707bc02b6`，`profile=rhel-8`，`username=user`，iVentoy `id=16`，`default_auto=0`，`auto_timeout=0`），已绑定 `kickstart.cfg` 与 `rocky-iventoy.tar.gz`，`get_config_all` 与此前一致。`POST /api/operations/audit` 返回 `ok: true`、`tools_deb_matches: true`、`tools_rpm_matches: true`、**`55/55` 通过**（`entries_bad: []`）。`ventoy-center` `0.3.0-alpha.85` 与 `iventoy` `1.0.52 Pro Edition` 均为 `active` / `running`；`/` 可用 `48G`（`33%`），`/home` 可用 `279G`（`66%`）。上一版无 E610 成品已 reflink 备份至 `backup-no-e610-rhel-8.8.iso`。
+- **边界说明**：强制 Secure Boot 环境需登记 `E610-MOK.der`；无 E610 实卡，物理 E610 链路与实机引导装机验收为 `pending`。
+
 ## 2026-12-22 · iVentoy 升级至 1.0.52 Pro 并通过 66 镜像与 55/55 审计
 
 生产中心 `192.168.1.2` 的 iVentoy 已由 **1.0.51 Pro** 升级至 **1.0.52 Pro**（管理端保持 `0.3.0-alpha.85`，详情与回退路径见 [iventoy-upgrade.md](../deployment/iventoy-upgrade.md#1052-专业版2026-12-22)）：
